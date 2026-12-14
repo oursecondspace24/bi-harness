@@ -14,8 +14,14 @@ from openpyxl import load_workbook
 
 from bi_harness.core.errors import HarnessError, NotFoundError
 from bi_harness.core.events import emit_event
+from bi_harness.core.storage import replace_json
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
-from bi_harness.data.duckdb_conn import open_project_db, quote_ident, to_json_safe, validate_ident
+from bi_harness.data.duckdb_conn import (
+    open_project_db,
+    quote_ident,
+    to_json_safe,
+    validate_ident,
+)
 from bi_harness.data.ingest import _xlsx_to_temp_csv, ingest_data, profile_table
 from bi_harness.memory.manager import ProjectMemoryManager
 
@@ -151,7 +157,6 @@ class SourceManager:
     def __init__(self, workspace: Workspace, project: ProjectPaths) -> None:
         self.workspace = workspace
         self.project = project
-        self.project.sources_dir.mkdir(parents=True, exist_ok=True)
 
     def _load_manifest(self) -> list[dict[str, Any]]:
         if not self.project.sources_manifest_path.exists():
@@ -163,10 +168,7 @@ class SourceManager:
 
     def _save_manifest(self, sources: list[dict[str, Any]]) -> None:
         self.project.sources_dir.mkdir(parents=True, exist_ok=True)
-        self.project.sources_manifest_path.write_text(
-            json.dumps({"updated_at": utc_now_iso(), "sources": sources}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        replace_json(self.project.sources_manifest_path, {"updated_at": utc_now_iso(), "sources": sources})
 
     def add_uploaded_file(
         self,
@@ -187,6 +189,7 @@ class SourceManager:
 
         source_id = f"src_{uuid.uuid4().hex[:10]}"
         stored_name = f"{source_id}_{safe}"
+        self.project.sources_dir.mkdir(parents=True, exist_ok=True)
         dest = self.project.sources_dir / stored_name
         dest.write_bytes(data_bytes)
 
@@ -196,7 +199,7 @@ class SourceManager:
             "source_id": source_id,
             "filename": safe,
             "storage_mode": "copied",
-            "rel_path": f"sources/{stored_name}",
+            "rel_path": str(dest.relative_to(self.project.root)),
             "abs_path": str(dest.resolve()),
             "size_bytes": len(data_bytes),
             "sha256_prefix": sha,
@@ -209,11 +212,12 @@ class SourceManager:
         sources.insert(0, entry)
         self._save_manifest(sources)
 
-        ProjectMemoryManager(self.workspace, self.project).refresh_memory_md()
+        if not self.project.document_id:
+            ProjectMemoryManager(self.workspace, self.project).refresh_memory_md()
         emit_event(
             self.workspace,
             "source_updated",
-            {"project_id": self.project.project_id, "source_id": source_id, "filename": safe},
+            {"project_id": self.project.project_id, "document_id": self.project.document_id, "source_id": source_id, "filename": safe},
         )
         return entry
 
@@ -226,7 +230,10 @@ class SourceManager:
     ) -> dict[str, Any]:
         """Register a local file for Explore (by path reference for large files, or optional copy)."""
         p = Path(path).expanduser()
-        if not p.is_absolute():
+        if self.project.document_id:
+            from bi_harness.fs.manager import DirectorySandbox
+            p = DirectorySandbox(self.workspace,self.project).resolve_safe_path(path)
+        elif not p.is_absolute():
             p = p.resolve() if p.exists() else (self.workspace.root / p).resolve()
         if not p.exists():
             raise NotFoundError(f"Source path '{path}' not found.")
@@ -256,16 +263,30 @@ class SourceManager:
         sources.insert(0, entry)
         self._save_manifest(sources)
 
-        ProjectMemoryManager(self.workspace, self.project).refresh_memory_md()
+        if not self.project.document_id:
+            ProjectMemoryManager(self.workspace, self.project).refresh_memory_md()
         emit_event(
             self.workspace,
             "source_updated",
-            {"project_id": self.project.project_id, "source_id": source_id, "filename": p.name},
+            {"project_id": self.project.project_id, "document_id": self.project.document_id, "source_id": source_id, "filename": p.name},
         )
         return entry
 
     def list_sources(self) -> list[dict[str, Any]]:
-        return self._load_manifest()
+        sources = self._load_manifest()
+        if self.project.document_id and sources:
+            # Derive the materialization status from the published generation rather
+            # than committing a second manifest after its DB has already switched.
+            local = self.project.document_dir / "local.json"
+            bindings = json.loads(local.read_text("utf8")).get("files", {})
+            by_id = {s["source_id"]: s for s in sources}
+            for src in sources:
+                src["materialized_tables"] = {}
+            for table, specs in bindings.items():
+                for spec in specs:
+                    if source := by_id.get(spec.get("source_id")):
+                        source["materialized_tables"][spec.get("sheet_name") or "__default__"] = table
+        return sources
 
     def get_source(self, source_id: str) -> dict[str, Any]:
         for s in self._load_manifest():
@@ -376,6 +397,9 @@ class SourceManager:
 
     def materialize_sources(self, specs: list[dict[str, Any]]) -> dict[str, Any]:
         """BI-stage physical table materialization into `workspace.duckdb` (`replace` or `append`)."""
+        if self.project.document_id:
+            from bi_harness.page import models
+            return models.materialize(self.workspace, self.project, specs)
         if not specs:
             raise HarnessError("No source materialization specs provided.")
 

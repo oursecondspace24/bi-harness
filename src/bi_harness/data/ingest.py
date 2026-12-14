@@ -523,6 +523,9 @@ def ingest_data(
     null_strings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Ingest CSV/TSV/Parquet/JSON/Excel or SQL file into workspace.duckdb and profile it."""
+    if project.document_id:
+        from bi_harness.page import models
+        return models.ingest(workspace, project, source, table_name, sheet_name, null_strings=null_strings)
     validate_ident(table_name, "table name")
     effective_nulls = list(DEFAULT_NULL_STRINGS) if null_strings is None else list(null_strings)
     csv_safe_nulls = [s for s in effective_nulls if '"' not in s]
@@ -600,11 +603,12 @@ def ingest_data(
             temp_csv.unlink(missing_ok=True)
 
     _update_lineage_for_table(project, table_name, str(src_path), profile["row_count"])
-    emit_event(
-        workspace,
-        "data_ingested",
-        {"project_id": project.project_id, "table": table_name, "row_count": profile["row_count"]},
-    )
+    if not project.model_stage:
+        emit_event(
+            workspace,
+            "data_ingested",
+            {"project_id": project.project_id, "table": table_name, "row_count": profile["row_count"]},
+        )
     return {
         "status": "ok",
         "project_id": project.project_id,

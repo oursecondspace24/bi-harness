@@ -1,4 +1,4 @@
-"""BIHX v1. Materialized local datasets and an editable page, independent of UI sessions."""
+"""BIHX v2. Portable document-local models, dataset snapshots and editable pages, independent of UI sessions."""
 
 from __future__ import annotations
 
@@ -19,13 +19,14 @@ import duckdb
 
 from bi_harness.core.errors import HarnessError, NotFoundError
 from bi_harness.core.global_config import get_bih_home
+from bi_harness.core.macros import resolve_project_data_date
 from bi_harness.core.storage import RevisionConflict, fingerprint, replace_json
 from bi_harness.core.workspace import utc_now_iso
 from bi_harness.data.duckdb_conn import (
+    copy_table,
     get_relation_schema,
     list_relations,
     open_project_db,
-    quote_ident,
     validate_ident,
 )
 from bi_harness.page import changes
@@ -45,8 +46,12 @@ _RUNTIME_FILES = {
 
 
 def schema(p):
+    views = _json(p.document_dir / "local.json").get("views", {}) if p.document_id else {}
     with open_project_db(p, read_only=True) as con:
-        return [{**r, "columns": get_relation_schema(con, r["name"])} for r in list_relations(con)]
+        return [
+            {**r, "kind": "view" if r["name"] in views else r["kind"], "columns": get_relation_schema(con, r["name"])}
+            for r in list_relations(con)
+        ]
 
 
 def _hash(path):
@@ -71,7 +76,12 @@ def _revision(page, meta):
     # Pre-snapshot drafts only tracked page.json. Keep their saved revisions valid.
     if "dataset_hashes" not in meta:
         return fingerprint(page)
-    return fingerprint({"page": page, "datasets": meta["dataset_hashes"]})
+    content = {"page": page, "datasets": meta["dataset_hashes"]}
+    if meta.get("views") or meta.get("frozen"):
+        content.update(views=meta.get("views", {}), frozen=meta.get("frozen", []), macros=meta.get("macros", {}))
+    if meta.get("selected_datasets", meta["datasets"]) != meta["datasets"]:
+        content["selection"] = meta["selected_datasets"]
+    return fingerprint(content)
 
 
 def info(d):
@@ -87,22 +97,30 @@ def info(d):
         "path": meta.get("path", ""),
         "dirty": meta.get("saved") != revision,
         "revision": revision,
-        "can_refresh": bool(meta.get("bindings")),
+        "can_refresh": bool(meta.get("bindings") or meta.get("files") or meta.get("views")),
+        "selected_datasets": meta.get("selected_datasets", meta["datasets"]),
+        "frozen": meta.get("frozen", []),
     }
 
 
 def listing(p):
-    return [info(document(p, x.parent.name)) for x in sorted((p.runtime_dir / "documents").glob("*/local.json"))]
+    return [
+        info(document(p, x.parent.name))
+        for x in sorted((p.runtime_dir / "documents").glob("*/local.json"))
+        if not (x.parent / ".creating").is_file()
+    ]
 
 
 def _copy_tables(source, names, folder):
     # One consistent snapshot, including views. Paths never enter the archive metadata.
+    if not names:
+        return
     with open_project_db(source, read_only=True) as con:
         con.execute("BEGIN")
         for name in names:
             validate_ident(name)
             target = folder / (name + ".parquet")
-            con.table(quote_ident(name)).write_parquet(str(target))
+            copy_table(source, con, name, target)
         con.execute("COMMIT")
 
 
@@ -110,8 +128,8 @@ def _dataset_hashes(folder, names):
     return {name: _hash(folder / (name + ".parquet")) for name in names}
 
 
-def _materialize(folder, names, *, expected=None):
-    db = folder / "data.duckdb"
+def _materialize(folder, names, *, expected=None, database=None):
+    db = database or folder / "data.duckdb"
     with duckdb.connect(str(db)) as con:
         for name in names:
             validate_ident(name)
@@ -123,19 +141,30 @@ def _materialize(folder, names, *, expected=None):
 
 def _publish(d, db, meta, *, page=None):
     """Publish local.json last. A failed refresh must leave the previous DB addressable."""
+    from bi_harness.page import models
+
     sid = uuid.uuid4().hex
     dest = d.document_dir / f"snapshot-{sid}.duckdb"
     original = _json(d.page_path) if page is not None and d.page_path.exists() else None
-    os.replace(db, dest)
+    model_dir = d.document_dir / f"model-{sid}"
     try:
+        (model_dir / "views").mkdir(parents=True)
+        for name, view in meta.get("views", {}).items():
+            (model_dir / "views" / (validate_ident(name) + ".sql")).write_bytes(view["sql_text"].encode("utf8"))
+        replace_json(model_dir / "lineage.json", models.lineage(meta["datasets"], meta.get("views", {})))
+        os.replace(db, dest)
         if page is not None:
             replace_json(d.page_path, page)
         replace_json(d.document_dir / "local.json", {**meta, "snapshot_id": sid})
     except Exception:
+        shutil.rmtree(model_dir, ignore_errors=True)
         dest.unlink(missing_ok=True)
         if original is not None:
             replace_json(d.page_path, original)
         raise
+    for obsolete in d.document_dir.glob("model-*"):
+        if obsolete != model_dir and re.fullmatch(r"model-[a-f0-9]{32}", obsolete.name):
+            shutil.rmtree(obsolete, ignore_errors=True)
     # Windows may keep a busy file open. Retry cleanup on subsequent publications.
     for obsolete in [d.document_dir / "workspace.duckdb", *d.document_dir.glob("snapshot-*.duckdb")]:
         if obsolete != dest:
@@ -143,61 +172,68 @@ def _publish(d, db, meta, *, page=None):
                 obsolete.unlink(missing_ok=True)
 
 
-def create_draft(ws, p, title, datasets, widgets=None, legacy=False):
+def create_draft(ws, p, title, datasets, widgets=None, legacy=False, *, initialize_model=None):
+    from bi_harness.page import models
+
     source = replace(p, document_id="")
     d = replace(p, document_id=uuid.uuid4().hex)
+    if not isinstance(datasets, list):
+        raise HarnessError("请选择要复制的数据集")
+    names = list(dict.fromkeys(validate_ident(n) for n in datasets))
     d.document_dir.mkdir(parents=True)
-    names = list(dict.fromkeys(datasets))
     try:
+        # An implicit first import must not publish an empty or failed draft to other sessions.
+        pending = d.document_dir / ".creating"
+        if initialize_model:
+            pending.touch()
         with tempfile.TemporaryDirectory(dir=d.document_dir) as tmp:
             _copy_tables(p, names, Path(tmp))
             hashes = _dataset_hashes(Path(tmp), names)
             os.replace(_materialize(Path(tmp), names), d.duckdb_path)
         pm = PageManager(ws, d)
+        data_date = resolve_project_data_date(p) if p.document_id else resolve_project_data_date()
         if legacy:
-            page = _json(source.page_path)
+            old_page = source.page_path
+            if source.layout == "folder" and source.is_initialized and not old_page.is_file():
+                old_page = source.root / "page.json"
+            if not old_page.is_file():
+                raise HarnessError("未找到旧版看板 page.json")
+            page = _json(old_page)
+            if not isinstance(page, dict) or not isinstance(page.get("widgets"), list) or not page.get("title"):
+                raise HarnessError("未找到有效的旧版看板")
+            data_date = resolve_project_data_date(source, page)
+            page["data_date"] = data_date
             with changes.database(d, write=True):
                 pm._save_page(page)
         else:
-            pm.init_page(template="explore", theme="exec_brief", title=title or "未命名看板", subtitle="")
+            pm.init_page(
+                template="explore", theme="exec_brief", title=title or "未命名看板", subtitle="", data_date=data_date
+            )
             if widgets:
                 pm.insert_widgets([{**w, "id": w.get("id") or "w_" + uuid.uuid4().hex} for w in widgets])
-        replace_json(
-            d.document_dir / "local.json",
-            {
-                "datasets": names,
-                "bindings": names if not p.document_id else [],
-                "dataset_hashes": hashes,
-            },
-        )
+        model = models.seed(p, names, data_date, legacy)
+        meta = {
+            "datasets": names,
+            "bindings": [n for n in names if n not in model.get("views", {})] if not p.document_id else [],
+            "dataset_hashes": hashes,
+            **model,
+        }
+        with changes.database(d, write=True):
+            _publish(d, d.duckdb_path, meta)
+        if initialize_model:
+            result = initialize_model(d)
+            pending.unlink()
+            return result
         return info(d)
     except Exception:
         shutil.rmtree(d.document_dir, ignore_errors=True)
         raise
 
 
-def refresh(d):
-    with changes.database(d, write=True) as db:
-        meta = _json(d.document_dir / "local.json")
-        names = meta.get("bindings")
-        if not names:
-            raise HarnessError("未绑定项目数据源，继续使用文件快照")
-        try:
-            with tempfile.TemporaryDirectory(dir=d.document_dir) as tmp:
-                _copy_tables(replace(d, document_id=""), names, Path(tmp))
-                hashes = _dataset_hashes(Path(tmp), names)
-                changed = [name for name in names if hashes[name] != meta.get("dataset_hashes", {}).get(name)]
-                if not changed:
-                    return info(d)
-                expected = {table["name"]: table["columns"] for table in schema(d)}
-                staged = _materialize(Path(tmp), names, expected=expected)
-                _publish(d, staged, {**meta, "dataset_hashes": hashes})
-        except HarnessError:
-            raise
-        except Exception as exc:
-            raise HarnessError("源不可用，已保留快照") from exc
-        changes._record(db, {"kind": "datasets", "names": changed})
-    return info(d)
+def refresh(d, revision=None):
+    from bi_harness.page import models
+
+    return models.refresh(d, revision)
 
 
 def _runtime(ws, folder):
@@ -268,33 +304,65 @@ def _catalog(ws, d, page):
     return {"custom_theme": theme, "custom_components": components}
 
 
-def save(ws, d, path=None, revision=None):
+def save(ws, d, path=None, revision=None, datasets=None):
     from bi_harness.export.exporter import _default_global_filter_values
+    from bi_harness.page import models
 
     with changes.database(d, write=True) as db:
         meta = _json(d.document_dir / "local.json")
+        if path and str(path).startswith("@"):
+            from bi_harness.fs.manager import DirectorySandbox
+
+            path = DirectorySandbox(ws, d).resolve_safe_path(str(path))
         target = _target(d, meta, path)
         page = _json(d.page_path)
         rev = _revision(page, meta)
         if revision is not None and revision != rev:
             raise RevisionConflict("文档已更新，请检查最新草稿再保存")
+        names = meta.get("selected_datasets", meta["datasets"]) if datasets is None else datasets
+        if not isinstance(names, list) or not all(isinstance(n, str) and n in meta["datasets"] for n in names):
+            raise HarnessError("保存范围只能包含本看板的数据集")
+        names = list(dict.fromkeys(names))
+        required = set()
+        for w in page["widgets"]:
+            query = w.get("query") or {}
+            required.update([query.get("view"), *(query.get("extra_views") or [])])
+            required.update(item.get("sparkline_view") for item in w.get("items") or [] if isinstance(item, dict))
+        missing = (required - {None, ""}) - set(names)
+        if missing:
+            raise HarnessError("组件仍引用以下未选择的数据集：" + ", ".join(sorted(missing)))
         if not target.parent.is_dir():
             raise HarnessError("目标文件夹不存在")
         with tempfile.TemporaryDirectory(dir=target.parent, prefix=".bih-tmp-") as tmp:
             folder = Path(tmp)
             data = folder / "datasets"
             data.mkdir()
-            _copy_tables(d, meta["datasets"], data)
+            _copy_tables(d, names, data)
             _runtime(ws, folder)
             page.pop("project_id", None)
+            page["data_date"] = resolve_project_data_date(d, page)
+            lineage = models.write_package(folder, meta, page, names)
             replace_json(folder / "dashboard.json", page)
             defaults = _default_global_filter_values(page)
             pm = PageManager(ws, d)
-            with open_project_db(d, read_only=True) as con:
-                snaps = {
-                    w["id"]: pm.query_widget_data(w["id"], defaults, con=con, candidate=w, snapshot=page)
-                    for w in page["widgets"]
-                }
+            # Resolve queries against exactly the selected relations. A custom SQL
+            # widget may have forgotten to declare an extra relation in extra_views.
+            try:
+                # A temporary verification database never enters the package.
+                with tempfile.TemporaryDirectory(dir=folder) as verify:
+                    package_db = _materialize(data, names, database=Path(verify) / "package.duckdb")
+                    with duckdb.connect(
+                        str(package_db), read_only=True, config={"enable_external_access": "false"}
+                    ) as con:
+                        snaps = {
+                            w["id"]: pm.query_widget_data(w["id"], defaults, con=con, candidate=w, snapshot=page)
+                            for w in page["widgets"]
+                        }
+            except duckdb.Error as exc:
+                raise HarnessError(f"所选数据集无法支持看板查询，已保留草稿：{exc}") from exc
+            for snap in snaps.values():
+                if snap.get("kind") == "lineage":
+                    snap["lineage"] = lineage
             replace_json(
                 folder / "snapshot.json",
                 {
@@ -303,15 +371,12 @@ def save(ws, d, path=None, revision=None):
                     **_catalog(ws, d, page),
                 },
             )
-            tables = [
-                {"name": r["name"], "columns": [c["name"] for c in r["columns"]]}
-                for r in schema(d)
-                if r["name"] in meta["datasets"]
-            ]
+            columns = {r["name"]: [c["name"] for c in r["columns"]] for r in schema(d)}
+            tables = [{"name": name, "columns": columns[name]} for name in names]
             hashes = {f.relative_to(folder).as_posix(): _hash(f) for f in folder.rglob("*") if f.is_file()}
             manifest = {
                 "format": "BIHX",
-                "version": 1,
+                "version": 2,
                 "runtime": 1,
                 "document_id": d.document_id,
                 "saved_at": utc_now_iso(),
@@ -331,14 +396,22 @@ def save(ws, d, path=None, revision=None):
             _target(d, meta, path)
             digest = _hash(package)
             os.replace(package, target)
-        meta.update(path=str(target), digest=digest, saved=rev)
+        meta.update(path=str(target), digest=digest, selected_datasets=names)
+        meta["saved"] = _revision(_json(d.page_path), meta)
         replace_json(d.document_dir / "local.json", meta)
         changes._record(db, {"kind": "saved"})
     return info(d)
 
 
 def open_file(ws, path, p=None):
-    file = ((p.root if p else Path.cwd()) / Path(path).expanduser()).resolve()
+    from bi_harness.page import models
+
+    if p and str(path).startswith("@"):
+        from bi_harness.fs.manager import DirectorySandbox
+
+        file = DirectorySandbox(ws, p).resolve_safe_path(str(path))
+    else:
+        file = ((p.root if p else Path.cwd()) / Path(path).expanduser()).resolve()
     if not file.is_file() or file.suffix.lower() != ".bihx":
         raise NotFoundError("未找到 .bihx 文件")
     if p is None:
@@ -351,7 +424,7 @@ def open_file(ws, path, p=None):
         if entry["path"] == str(file):
             d = document(p, entry["document_id"])
             meta = _json(d.document_dir / "local.json")
-            if meta.get("digest") == digest:
+            if meta.get("digest") == digest and d.duckdb_path.is_file():
                 return {**entry, "project_id": p.project_id}
             if entry["dirty"]:
                 raise RevisionConflict("本地草稿与外部文件均已修改，请先另存草稿")
@@ -370,7 +443,7 @@ def open_file(ws, path, p=None):
             did = m["document_id"]
             if (
                 m.get("format") != "BIHX"
-                or m["version"] != 1
+                or m["version"] not in (1, 2)
                 or m["runtime"] != 1
                 or not re.fullmatch("[a-f0-9]{32}", did)
             ):
@@ -412,6 +485,9 @@ def open_file(ws, path, p=None):
             if set(snapshot["snapshots"]) != seen:
                 raise HarnessError("看板快照与组件 ID 不匹配")
             names = [validate_ident(t["name"]) for t in m["datasets"]]
+            if len(set(n.lower() for n in names)) != len(names):
+                raise HarnessError("重复的数据集名")
+            model = models.read_package(read, names, page) if m["version"] == 2 else {}
             d = replace(p, document_id=existing_id or did)
             if (d.document_dir / "local.json").exists() and _json(d.document_dir / "local.json").get("path") != str(
                 file
@@ -420,7 +496,7 @@ def open_file(ws, path, p=None):
             d.document_dir.mkdir(parents=True, exist_ok=True)
             with changes.database(d, write=True) as db, tempfile.TemporaryDirectory(dir=d.document_dir) as tmp:
                 local = d.document_dir / "local.json"
-                meta = {"path": str(file), "digest": digest, "datasets": names, "dataset_hashes": {}}
+                meta = {"path": str(file), "digest": digest, "datasets": names, "dataset_hashes": {}, **model}
                 if snapshot.get("custom_theme"):
                     theme = CustomThemeSpec.model_validate(snapshot["custom_theme"]).model_dump(mode="json")
                     meta["themes"] = [theme]
@@ -434,8 +510,10 @@ def open_file(ws, path, p=None):
                     current = _json(local)
                     if current.get("path") != str(file) or info(d)["dirty"]:
                         raise RevisionConflict("本地草稿已修改，请先另存草稿")
-                    if did == d.document_id and names == current.get("bindings"):
-                        meta["bindings"] = names
+                    if did == d.document_id:
+                        base = set(names) - set(model.get("views", {}))
+                        meta["bindings"] = [name for name in current.get("bindings", []) if name in base]
+                        meta["files"] = {k: v for k, v in current.get("files", {}).items() if k in base}
                 for name in names:
                     filename = name + ".parquet"
                     checksum = hashlib.sha256()

@@ -11,16 +11,14 @@ from typing import Any, Iterator
 import duckdb
 
 from bi_harness.core.errors import HarnessError
-from bi_harness.core.workspace import ProjectPaths
+from bi_harness.core.workspace import ProjectPaths, Workspace
 
 IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
 def validate_ident(name: str, kind: str = "identifier") -> str:
-    if not IDENT_RE.match(name):
-        raise HarnessError(
-            f"Invalid {kind} '{name}'. Must start with letter/underscore and contain only [a-zA-Z0-9_]."
-        )
+    if not isinstance(name, str) or not IDENT_RE.fullmatch(name):
+        raise HarnessError(f"Invalid {kind} '{name}'. Must start with letter/underscore and contain only [a-zA-Z0-9_].")
     return name
 
 
@@ -40,10 +38,7 @@ def attach_scratch_db(
         return False
 
     try:
-        attached = {
-            str(r[0]).lower()
-            for r in con.execute("SELECT database_name FROM duckdb_databases()").fetchall()
-        }
+        attached = {str(r[0]).lower() for r in con.execute("SELECT database_name FROM duckdb_databases()").fetchall()}
         if "scratch" in attached:
             return True
     except Exception:
@@ -66,7 +61,12 @@ def open_project_db(
     attach_scratch: bool = False,
 ) -> Iterator[duckdb.DuckDBPyConnection]:
     """Open workspace.duckdb safely; optionally attach scratch.duckdb (short-lived lock)."""
-    if read_only and not project.duckdb_path.exists():
+    path = project.duckdb_path
+    if project.document_id and not read_only:
+        raise HarnessError("看板快照不能直接写入，请使用文档导入或视图接口")
+    if read_only and not path.exists():
+        if project.document_id:
+            raise HarnessError("看板缓存不存在，请重新打开已保存的文件")
         # Never pollute uninitialized folders on read-only inspection
         con = duckdb.connect(":memory:")
         try:
@@ -75,50 +75,66 @@ def open_project_db(
             con.close()
         return
 
-    project.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(str(project.duckdb_path), read_only=read_only)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Read-only DuckDB still allows reading arbitrary files by default. BIHX
+    # queries use only the local materialized relations, never external resources.
+    config = {"enable_external_access": "false"} if project.document_id else {}
+    con = duckdb.connect(str(path), read_only=read_only, config=config)
     try:
-        if attach_scratch:
+        if attach_scratch and not project.document_id:
             attach_scratch_db(con, project, read_only=read_only, create_if_missing=False)
         yield con
     finally:
         con.close()
 
 
+def copy_table(project: ProjectPaths, con, name: str, target: Path, columns=None):
+    """Export only identifier-selected columns from a materialized document table.
+
+    Keep file access outside the connection used for user-supplied widget SQL.
+    """
+    fields = ", ".join(quote_ident(c) for c in columns) if columns else "*"
+    name = quote_ident(validate_ident(name))
+    filename = str(target).replace("'", "''")
+    if not project.document_id:
+        con.execute(f"COPY (SELECT {fields} FROM {name}) TO '{filename}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+        return
+    path = con.execute("SELECT path FROM duckdb_databases() WHERE database_name=current_database()").fetchone()[0]
+    with duckdb.connect(":memory:") as writer:
+        writer.execute("ATTACH '" + path.replace("'", "''") + "' AS snapshot (READ_ONLY)")
+        writer.execute(
+            f"COPY (SELECT {fields} FROM snapshot.main.{name}) TO '{filename}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+
+
+def macro_files(project: ProjectPaths) -> list[Path]:
+    from bi_harness.skills.manager import SkillManager
+
+    ws = Workspace(project.workspace_root)
+    paths = [project.workspace_root / "shared" / "macros.sql"]
+    enabled = set()
+    if project.state_path.is_file():
+        enabled = set(json.loads(project.state_path.read_text("utf8")).get("enabled_skills") or [])
+    for skill in SkillManager(ws, project).list_skills():
+        if not skill["has_macros"] or (enabled and skill["name"] not in enabled):
+            continue
+        folder = Path(skill["path"])
+        spec = folder / "skill.json"
+        meta = json.loads(spec.read_text("utf8")) if spec.is_file() else {}
+        paths.append(folder / meta.get("macros_file", "macros.sql"))
+    return [p for p in paths if p.is_file()]
+
+
 def load_all_macros(con: duckdb.DuckDBPyConnection, project: ProjectPaths) -> list[str]:
-    """Load shared/macros.sql and all installed skills' macros.sql into DuckDB connection."""
-    loaded: list[str] = []
-    shared_macros = project.workspace_root / "shared" / "macros.sql"
-    if shared_macros.exists():
-        sql = shared_macros.read_text(encoding="utf-8").strip()
+    """Only active local macro providers; archive contents are never executed."""
+    if project.document_id:
+        return []
+    loaded = []
+    for path in macro_files(project):
+        sql = path.read_text(encoding="utf8").strip()
         if sql:
             con.execute(sql)
-            loaded.append(str(shared_macros))
-
-    # Load macros from all installed skills (or enabled skills if explicitly constrained)
-    skills_root = project.workspace_root / "skills"
-    enabled: set[str] | None = None
-    if project.state_path.exists():
-        try:
-            st = json.loads(project.state_path.read_text(encoding="utf-8"))
-            en = st.get("enabled_skills") or []
-            if en:
-                enabled = set(en)
-        except Exception:
-            pass
-
-    if skills_root.exists():
-        for skill_dir in sorted(skills_root.iterdir()):
-            if not skill_dir.is_dir():
-                continue
-            if enabled is not None and skill_dir.name not in enabled:
-                continue
-            mf = skill_dir / "macros.sql"
-            if mf.exists():
-                sql = mf.read_text(encoding="utf-8").strip()
-                if sql:
-                    con.execute(sql)
-                    loaded.append(str(mf))
+            loaded.append(str(path))
     return loaded
 
 

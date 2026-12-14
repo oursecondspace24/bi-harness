@@ -10,10 +10,20 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from bi_harness.core.errors import HarnessError, NotFoundError, PIIGuardError, SizeCircuitBreakerError
+from bi_harness.core.errors import (
+    HarnessError,
+    NotFoundError,
+    PIIGuardError,
+    SizeCircuitBreakerError,
+)
 from bi_harness.core.macros import resolve_filter_defaults, resolve_project_data_date
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
-from bi_harness.data.duckdb_conn import get_relation_schema, open_project_db, quote_ident
+from bi_harness.data.duckdb_conn import (
+    copy_table,
+    get_relation_schema,
+    open_project_db,
+    quote_ident,
+)
 from bi_harness.page.manager import PageManager
 from bi_harness.query.compiler import (
     extract_extra_view_columns_for_pruning,
@@ -248,15 +258,10 @@ def export_page(
         if mode == "wasm":
             for view, cols in sorted(view_to_columns.items()):
                 col_list = sorted(cols)
-                select_sql = ", ".join(quote_ident(c) for c in col_list)
                 with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as tf:
                     tmp_p = Path(tf.name)
                 try:
-                    esc = str(tmp_p).replace("'", "''")
-                    con.execute(
-                        f"COPY (SELECT {select_sql} FROM {quote_ident(view)}) "
-                        f"TO '{esc}' (FORMAT PARQUET, COMPRESSION ZSTD)"
-                    )
+                    copy_table(project, con, view, tmp_p, col_list)
                     raw_bytes = tmp_p.read_bytes()
                     row_cnt = int(con.execute(f"SELECT COUNT(*) FROM {quote_ident(view)}").fetchone()[0])
                 finally:
@@ -286,7 +291,7 @@ def export_page(
         lineage_data = json.loads(project.lineage_path.read_text(encoding="utf-8"))
 
     metric_tree_data = None
-    mt_path = project.root / "metric_tree.json"
+    mt_path = project.metric_tree_path
     if mt_path.exists():
         metric_tree_data = json.loads(mt_path.read_text(encoding="utf-8"))
 

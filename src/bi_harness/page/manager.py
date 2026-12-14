@@ -144,7 +144,7 @@ class PageManager:
             "updated_at": utc_now_iso(),
         }
         self._save_page(page)
-        if data_date:
+        if data_date and not self.project.document_id:
             st["data_date"] = data_date
             self.state_mgr.save_state(st)
         emit_event(
@@ -251,8 +251,14 @@ class PageManager:
             page["nav_groups"] = nav_groups
             updated_fields.append("nav_groups")
 
-        self._save_page(page)
-        if data_date is not None:
+        if self.project.document_id and data_date is not None:
+            from bi_harness.page import models
+
+            page["updated_at"] = utc_now_iso()
+            models.rebuild(self.workspace, self.project, page=page)
+        else:
+            self._save_page(page)
+        if data_date is not None and not self.project.document_id:
             st = self.state_mgr.load_state()
             st["data_date"] = data_date
             self.state_mgr.save_state(st)
@@ -376,7 +382,7 @@ class PageManager:
         """Validate and upsert full metric_tree.json or an individual metric entry by ID."""
         if not isinstance(payload, dict):
             raise HarnessError("Metric tree payload must be a JSON object.")
-        mt_path = self.project.root / "metric_tree.json"
+        mt_path = self.project.metric_tree_path
         page = self._load_page_or_none() or {}
         eff_date = resolve_project_data_date(self.project, page)
 
@@ -455,13 +461,15 @@ class PageManager:
                     raise HarnessError(f"无效数据源：{exc}") from exc
 
     @serialized
-    def insert_widgets(self, specs: list[dict[str, Any]]) -> list[str]:
+    def insert_widgets(self, specs: list[dict[str, Any]], *, title: str | None = None) -> list[str]:
         """One module insertion is one gesture. Validate every component before publishing."""
         self.state_mgr.enforce_patch_scope_for_page_init()
         page = self._load_page()
         widgets = [validate_widget_spec(w) for w in specs]
         for w in widgets:
             self._check_widget(None, w, {})
+        if title:
+            page["title"] = title
         page["widgets"].extend(widgets)
         self._save_page(page)
         return [w["id"] for w in widgets]

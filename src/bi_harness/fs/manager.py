@@ -5,16 +5,21 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import duckdb
+import sqlglot
+from sqlglot import exp
 
 from bi_harness.assets.manager import AssetManager
 from bi_harness.core.errors import HarnessError, NotFoundError
@@ -62,17 +67,21 @@ def classify_file(path: Path) -> str:
 
 
 def _json_safe(val: Any) -> Any:
-    if val is None or isinstance(val, (bool, int, float, str)):
+    if isinstance(val, (float, Decimal)):
+        number = float(val)
+        return number if math.isfinite(number) else None
+    if val is None or isinstance(val, (bool, int, str)):
         return val
+    if isinstance(val, (tuple, list)):
+        return [_json_safe(v) for v in val]
+    if isinstance(val, dict):
+        return {str(k): _json_safe(v) for k, v in val.items()}
     if hasattr(val, "isoformat"):
         try:
             return val.isoformat()
         except Exception:
             pass
-    try:
-        return float(val) if type(val).__name__ == "Decimal" else str(val)
-    except Exception:
-        return str(val)
+    return str(val)
 
 
 class DirectorySandbox:
@@ -157,6 +166,76 @@ class DirectorySandbox:
                     continue
             return rp.name
 
+    def file_references(self, refs: list[str] | None) -> list[str]:
+        """Resolve only project-relative or @mount paths. Never read referenced content here."""
+        if refs is None:
+            return []
+        if not isinstance(refs, list) or len(refs) > 32:
+            raise HarnessError("最多可引用 32 个文件或目录")
+        out = []
+        for raw in refs:
+            if (
+                not isinstance(raw, str)
+                or not raw.strip()
+                or len(raw) > 2048
+                or Path(raw).is_absolute()
+                or raw.startswith("~")
+                or "\0" in raw
+                or ".." in Path(raw).parts
+            ):
+                raise HarnessError("请从主目录和已挂载的附加目录中选择路径")
+            target = self.resolve_safe_path(raw, allow_root=True)
+            if not any(target.is_relative_to(base) for base in (self.root, *self.extra_map.values())):
+                raise HarnessError("引用的文件不在当前项目中")
+            if not (target.is_file() or target.is_dir()):
+                raise NotFoundError(f"引用的路径已失效：{raw}")
+            path = self.rel_posix(target)
+            if path not in out:
+                out.append(path)
+        return out
+
+    def search_paths(self, query: str, limit: int = 20):
+        """Bounded breadth-first name search, including mounted roots without following symlinks."""
+        q = query.strip().casefold()
+        pending = deque([(self.root, ""), *((base, f"@{alias}/") for alias, base in self.extra_map.items())])
+        matches = []
+        scanned = 0
+
+        def consider(name, rel, kind):
+            if q in rel.casefold():
+                rank = 0 if name.casefold().startswith(q) else 1 if q in name.casefold() else 2
+                matches.append((rank, kind != "dir", len(rel), rel, name, kind))
+
+        for alias in self.extra_map:
+            consider(alias, "@" + alias, "dir")
+        while pending and scanned < 8000:
+            root, prefix = pending.popleft()
+            try:
+                with os.scandir(root) as files:
+                    for child in files:
+                        scanned += 1
+                        if scanned > 8000:
+                            break
+                        if child.name.startswith(".") or child.name in IGNORED_DIRS or child.is_symlink():
+                            continue
+                        rel = prefix + child.name
+                        if child.is_dir(follow_symlinks=False):
+                            if (
+                                root == self.root
+                                and self.project.layout == "legacy"
+                                and child.name in ("sessions", "documents")
+                            ):
+                                continue
+                            pending.append((Path(child.path), rel + "/"))
+                            consider(child.name, rel, "dir")
+                        elif child.is_file(follow_symlinks=False):
+                            consider(child.name, rel, classify_file(Path(child.name)))
+            except OSError:
+                continue
+            if not q and len(matches) >= limit:
+                break
+        return [{"name": name, "path": rel, "kind": kind} for _, _, _, rel, name, kind in sorted(matches)[:limit]]
+
     def list_tree(self, *, max_depth: int = 5, include_hidden: bool = False) -> dict[str, Any]:
         """Return nested directory tree of primary + all extra mounted directories."""
         file_count = 0
@@ -233,17 +312,25 @@ class DirectorySandbox:
             "extra_dirs": [str(b) for b in self.extra_map.values()],
         }
 
-    def inspect_duckdb_file(self, rel_path: str) -> dict[str, Any]:
+    def inspect_duckdb_file(self, rel_path: str, table: str | None = None) -> dict[str, Any]:
         """Read-only schema & table summary for a .duckdb file (prevents opening binary DB in code editor)."""
         target = self.resolve_safe_path(rel_path)
         if not target.exists() or not target.is_file():
             raise NotFoundError(f"Database file not found: {rel_path}")
-        con = duckdb.connect(str(target), read_only=True)
+        con = duckdb.connect(str(target), read_only=True, config={"enable_external_access": "false"})
         try:
             rels = con.execute(
                 "SELECT table_name, table_type FROM information_schema.tables "
                 "WHERE table_schema = 'main' ORDER BY table_type, table_name"
             ).fetchall()
+            if table is not None:
+                if not any(name == table for name, _ in rels):
+                    raise NotFoundError(f"找不到表或视图：{table}")
+                cur = con.execute(f"SELECT * FROM main.{quote_ident(table)} LIMIT 100")
+                return {
+                    "columns": [c[0] for c in cur.description],
+                    "rows": [[_json_safe(value) for value in row] for row in cur.fetchall()],
+                }
             items: list[dict[str, Any]] = []
             for name, kind in rels:
                 q = '"' + name.replace('"', '""') + '"'
@@ -539,35 +626,105 @@ class DirectorySandbox:
         finally:
             con.close()
 
-    # --- Direct SQL Execution against Project DuckDB (cwd = opened folder) ---
+    # --- File preview uses an ephemeral connection, document queries use a read-only snapshot. ---
 
-    def run_sql(self, sql_text: str, *, limit: int = 500, read_only: bool = False) -> dict[str, Any]:
+    def _preview_sql(self, con, sql: str) -> str:
+        """Translate only file arguments, preserving other strings, comments and DuckDB syntax."""
+        statements = con.extract_statements(sql)
+        if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
+            raise HarnessError("文件直查仅支持一条 SELECT 查询")
+        query = sqlglot.parse_one(sql, read="duckdb")
+        replacements = []
+        allowed = []
+        readers = {
+            "read_csv",
+            "read_csv_auto",
+            "read_json",
+            "read_json_auto",
+            "read_ndjson",
+            "read_ndjson_auto",
+            "read_parquet",
+            "parquet_scan",
+        }
+        for table in query.find_all(exp.Table):
+            fn = table.this
+            if isinstance(fn, exp.Func):
+                name = fn.name if isinstance(fn, exp.Anonymous) else fn.sql_name()
+                if name.lower() not in readers:
+                    continue
+                arg = fn.this if isinstance(fn.this, exp.Expression) else next(iter(fn.expressions), None)
+                args = arg.expressions if isinstance(arg, exp.Array) else [arg]
+                if any(not isinstance(a, exp.Literal) or not a.is_string for a in args):
+                    raise HarnessError("请使用文件路径字符串，例如 read_csv_auto('@目录/data.csv')")
+            elif (
+                isinstance(fn, exp.Identifier)
+                and fn.args.get("quoted")
+                and Path(fn.name).suffix.lower() in DATA_EXTS | {".json"}
+            ):
+                args = [fn]  # DuckDB shorthand: FROM 'file.csv'
+            else:
+                continue
+            for literal in args:
+                file = self.resolve_safe_path(literal.name)
+                if not file.is_file() or file.suffix.lower() not in DATA_EXTS | {".json"}:
+                    raise HarnessError(f"未找到可直接查询的数据文件：{literal.name}")
+                absolute = str(file)
+                allowed.append(absolute)
+                replacements.append((literal.meta["start"], literal.meta["end"] + 1, absolute))
+        con.execute("SET allowed_paths=?", [allowed])
+        con.execute("SET enable_external_access=false")
+        for start, end, absolute in sorted(replacements, reverse=True):
+            sql = sql[:start] + "'" + absolute.replace("'", "''") + "'" + sql[end:]
+        return sql
+
+    def run_sql(
+        self,
+        sql_text: str,
+        *,
+        limit: int = 500,
+        read_only: bool = False,
+        file_preview: bool = False,
+    ) -> dict[str, Any]:
         sql = (sql_text or "").strip()
         if not sql:
             raise HarnessError("SQL text cannot be empty.")
 
+        read_only = read_only or bool(self.project.document_id) or file_preview
+        preview = file_preview or (read_only and not self.project.document_id and self.project.layout == "folder")
         if not read_only and not self.project.is_initialized:
             ensure_project_runtime_initialized(self.project)
 
         t0 = time.perf_counter()
         try:
-            with open_project_db(self.project, read_only=read_only, attach_scratch=True) as con:
-                con.execute("SET file_search_path=?", [str(self.root)])
-                try:
-                    load_all_macros(con, self.project)
-                except Exception:
-                    pass
+            connection = (
+                duckdb.connect(":memory:")
+                if preview
+                else open_project_db(self.project, read_only=read_only, attach_scratch=True)
+            )
+            with connection as con:
+                if preview:
+                    con.execute("SET file_search_path=?", [str(self.root)])
+                    sql = self._preview_sql(con, sql)
+                elif not self.project.document_id:
+                    con.execute("SET file_search_path=?", [str(self.root)])
+                    try:
+                        load_all_macros(con, self.project)
+                    except Exception:
+                        pass
                 cur = con.execute(sql)
                 cols = [d[0] for d in (cur.description or [])]
                 if cols:
-                    fetched = cur.fetchmany(max(1, min(limit, 2000)) + 1)
+                    limit = max(1, min(limit, 2000))
+                    fetched = cur.fetchmany(limit + 1)
                     truncated = len(fetched) > limit
                     rows = [{cols[i]: _json_safe(r[i]) for i in range(len(cols))} for r in fetched[:limit]]
                 else:
                     truncated = False
                     rows = []
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-            mutated = bool(re.search(r"\b(CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|COPY)\b", sql, re.IGNORECASE))
+            mutated = not read_only and bool(
+                re.search(r"\b(CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|COPY)\b", sql, re.IGNORECASE)
+            )
             if mutated:
                 emit_event(
                     self.workspace,

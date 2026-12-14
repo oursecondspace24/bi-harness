@@ -22,8 +22,9 @@ from bi_harness.data.ingest import ingest_data
 from bi_harness.doc.manager import DataDocManager
 from bi_harness.explore.manager import ExploreManager
 from bi_harness.export.exporter import export_page
+from bi_harness.fs.manager import DirectorySandbox
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
-from bi_harness.page import changes, documents
+from bi_harness.page import changes, documents, models
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
 from bi_harness.sandbox.runner import run_python_sandbox
@@ -81,13 +82,25 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         return _safe_json(_run)
 
     @exposed
-    def data_ingest(source: str, table_name: str, project_id: str | None = None, sheet_name: str | None = None) -> str:
-        """Ingest CSV/Parquet/JSON/Excel/SQL into project workspace.duckdb and return single-table profiling."""
-        return _safe_json(
-            lambda: ingest_data(
-                ws, ws.get_project(project_id), source=source, table_name=table_name, sheet_name=sheet_name
-            )
-        )
+    def data_ingest(
+        source: str,
+        table_name: str,
+        project_id: str | None = None,
+        sheet_name: str | None = None,
+        document_id: str = "",
+        mode: str = "replace",
+        revision: str | None = None,
+    ) -> str:
+        """Import a project-relative file into the selected document. Pass its current revision."""
+
+        def run():
+            p = models.scope(ws, project_id, document_id)
+            if p.document_id:
+                src = DirectorySandbox(ws, p).resolve_safe_path(source)
+                return models.ingest(ws, p, src, table_name, sheet_name, mode, revision)
+            return ingest_data(ws, p, source=source, table_name=table_name, sheet_name=sheet_name)
+
+        return _safe_json(run)
 
     @exposed
     def view_upsert(
@@ -96,18 +109,24 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         sql_file: str | None = None,
         strict: bool = False,
         project_id: str | None = None,
+        document_id: str = "",
+        revision: str | None = None,
     ) -> str:
-        """Create/replace a layered DuckDB view with SQL contract header audit (`@grain`, `@parent`, `@conserve`)."""
-        return _safe_json(
-            lambda: upsert_view(
-                ws, ws.get_project(project_id), view_name=view_name, sql_text=sql_text, sql_file=sql_file, strict=strict
-            )
-        )
+        """Create/replace a document-local view with contract checks (@grain, @parent, @conserve)."""
+
+        def run():
+            p = models.scope(ws, project_id, document_id)
+            if p.document_id:
+                sql = DirectorySandbox(ws, p).resolve_safe_path(sql_file).read_text("utf8") if sql_file else sql_text
+                return models.upsert(ws, p, view_name, sql, strict, revision)
+            return upsert_view(ws, p, view_name=view_name, sql_text=sql_text, sql_file=sql_file, strict=strict)
+
+        return _safe_json(run)
 
     @exposed
-    def view_list(project_id: str | None = None) -> str:
+    def view_list(project_id: str | None = None, document_id: str = "") -> str:
         """List saved DuckDB views and their contract metadata."""
-        return _safe_json(lambda: {"views": list_views(ws.get_project(project_id))})
+        return _safe_json(lambda: {"views": list_views(models.scope(ws, project_id, document_id))})
 
     @exposed
     def audit_discover(tables: list[str] | None = None, project_id: str | None = None) -> str:
@@ -177,9 +196,9 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         return _safe_json(lambda: get_block_schema(block_type))
 
     @exposed
-    def page_inspect(project_id: str | None = None) -> str:
+    def page_inspect(project_id: str | None = None, document_id: str = "") -> str:
         """Inspect current page.json configuration, widgets, insights, phase, and active patch lock."""
-        return _safe_json(lambda: PageManager(ws, ws.get_project(project_id)).inspect_page())
+        return _safe_json(lambda: PageManager(ws, models.scope(ws, project_id, document_id)).inspect_page())
 
     @exposed
     def page_init(
@@ -202,8 +221,32 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         return _safe_json(lambda: documents.listing(ws.get_project(project_id)))
 
     @exposed
-    def document_create(project_id: str, title: str, datasets: list[str], widgets: list[dict[str, Any]]) -> str:
-        return _safe_json(lambda: documents.create_draft(ws, ws.get_project(project_id), title, datasets, widgets))
+    def document_create(
+        project_id: str,
+        title: str,
+        datasets: list[str] | None = None,
+        widgets: list[dict[str, Any]] | None = None,
+        legacy: bool = False,
+    ) -> str:
+        """Create a blank draft, or explicitly copy selected legacy datasets/board."""
+        return _safe_json(
+            lambda: documents.create_draft(ws, ws.get_project(project_id), title, datasets or [], widgets, legacy)
+        )
+
+    @exposed
+    def document_model(project_id: str, document_id: str) -> str:
+        """Inspect document-local schemas, SQL, dependencies, lineage and revision."""
+        return _safe_json(lambda: models.describe(documents.document(ws.get_project(project_id), document_id)))
+
+    @exposed
+    def document_open(project_id: str, path: str) -> str:
+        """Open a project-relative .bihx from this project or a mounted directory."""
+
+        def run():
+            p = ws.get_project(project_id)
+            return documents.open_file(ws, DirectorySandbox(ws, p).resolve_safe_path(path), p)
+
+        return _safe_json(run)
 
     def manager(project_id, did):
         p = ws.get_project(project_id)
@@ -241,20 +284,28 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         return _safe_json(read)
 
     @exposed
-    def document_save(project_id: str, document_id: str, revision: str, path: str | None = None) -> str:
+    def document_save(
+        project_id: str, document_id: str, revision: str, path: str | None = None, datasets: list[str] | None = None
+    ) -> str:
         return _safe_json(
-            lambda: documents.save(ws, documents.document(ws.get_project(project_id), document_id), path, revision)
+            lambda: documents.save(
+                ws, documents.document(ws.get_project(project_id), document_id), path, revision, datasets
+            )
         )
 
     @exposed
-    def document_refresh(project_id: str, document_id: str) -> str:
-        return _safe_json(lambda: documents.refresh(documents.document(ws.get_project(project_id), document_id)))
+    def document_refresh(project_id: str, document_id: str, revision: str | None = None) -> str:
+        return _safe_json(
+            lambda: documents.refresh(documents.document(ws.get_project(project_id), document_id), revision)
+        )
 
     @exposed
-    def insight_set(slot_id: str, markdown: str, project_id: str | None = None) -> str:
+    def insight_set(slot_id: str, markdown: str, project_id: str | None = None, document_id: str = "") -> str:
         """Update markdown content in a named insight slot."""
         return _safe_json(
-            lambda: PageManager(ws, ws.get_project(project_id)).set_insight(slot_id=slot_id, markdown=markdown)
+            lambda: PageManager(ws, models.scope(ws, project_id, document_id)).set_insight(
+                slot_id=slot_id, markdown=markdown
+            )
         )
 
     @exposed
@@ -263,11 +314,16 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         with_lineage: bool = False,
         wasm_runtime: str = "inline",
         project_id: str | None = None,
+        document_id: str = "",
     ) -> str:
         """Export page to standalone offline HTML (`snapshot` or `wasm` with column pruning & PII guard)."""
         return _safe_json(
             lambda: export_page(
-                ws, ws.get_project(project_id), mode=mode, with_lineage=with_lineage, wasm_runtime=wasm_runtime
+                ws,
+                models.scope(ws, project_id, document_id),
+                mode=mode,
+                with_lineage=with_lineage,
+                wasm_runtime=wasm_runtime,
             )
         )
 
@@ -340,34 +396,45 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         return _safe_json(_run)
 
     @exposed
-    def source_add(path: str, copy: bool = False, description: str = "", project_id: str | None = None) -> str:
+    def source_add(
+        path: str, copy: bool = False, description: str = "", project_id: str | None = None, document_id: str = ""
+    ) -> str:
         """Register an Excel/CSV/Parquet/JSON file for zero-table Explore (by reference or copied into sources/)."""
         return _safe_json(
-            lambda: SourceManager(ws, ws.get_project(project_id)).register_local_path(
+            lambda: SourceManager(ws, models.scope(ws, project_id, document_id)).register_local_path(
                 path=path, copy=copy, description=description
             )
         )
 
     @exposed
-    def source_list(project_id: str | None = None) -> str:
+    def source_list(project_id: str | None = None, document_id: str = "") -> str:
         """List raw Explore sources, Excel sheet names, and BI materialization status."""
-        return _safe_json(lambda: {"sources": SourceManager(ws, ws.get_project(project_id)).list_sources()})
+        return _safe_json(
+            lambda: {"sources": SourceManager(ws, models.scope(ws, project_id, document_id)).list_sources()}
+        )
 
     @exposed
     def source_preview(
-        source_id: str, sheet: str | None = None, limit: int = 80, offset: int = 0, project_id: str | None = None
+        source_id: str,
+        sheet: str | None = None,
+        limit: int = 80,
+        offset: int = 0,
+        project_id: str | None = None,
+        document_id: str = "",
     ) -> str:
         """Zero-table on-the-fly preview of any Excel sheet or CSV/Parquet/JSON file with quick column health badges."""
         return _safe_json(
-            lambda: SourceManager(ws, ws.get_project(project_id)).preview_source(
+            lambda: SourceManager(ws, models.scope(ws, project_id, document_id)).preview_source(
                 source_id=source_id, sheet=sheet, limit=limit, offset=offset
             )
         )
 
     @exposed
-    def source_materialize(specs: list[dict[str, Any]], project_id: str | None = None) -> str:
+    def source_materialize(specs: list[dict[str, Any]], project_id: str | None = None, document_id: str = "") -> str:
         """BI stage: truly create/refresh physical DuckDB tables from selected sources/sheets."""
-        return _safe_json(lambda: SourceManager(ws, ws.get_project(project_id)).materialize_sources(specs))
+        return _safe_json(
+            lambda: SourceManager(ws, models.scope(ws, project_id, document_id)).materialize_sources(specs)
+        )
 
     @exposed
     def explore_render(

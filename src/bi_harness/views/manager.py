@@ -178,7 +178,8 @@ def upsert_view(
     """Create or replace a layered DuckDB view with contract validation & audit summary."""
     validate_ident(view_name, "view name")
     state_mgr = StateManager(project)
-    state_mgr.enforce_view_layer_allowed(view_name)
+    if not project.document_id and not project.model_stage:
+        state_mgr.enforce_view_layer_allowed(view_name)
     state_mgr.enforce_patch_scope_for_view(view_name)
 
     if sql_file:
@@ -193,6 +194,9 @@ def upsert_view(
     else:
         raise HarnessError("Either sql_file or sql_text must be provided.")
 
+    if project.document_id:
+        from bi_harness.page import models
+        return models.upsert(workspace, project, view_name, raw_sql, strict=strict)
     effective_data_date = resolve_project_data_date(project)
     expanded_sql = expand_date_macros(raw_sql, effective_data_date)
 
@@ -212,7 +216,11 @@ def upsert_view(
     violations: list[str] = []
 
     with open_project_db(project, read_only=False, attach_scratch=bool(scratch_refs)) as con:
-        loaded_macros = load_all_macros(con, project)
+        if project.model_stage:
+            con.execute("SET enable_external_access=false")
+            loaded_macros = []  # loaded once from enabled document providers by the staging coordinator
+        else:
+            loaded_macros = load_all_macros(con, project)
 
         # Capture previous definition in case strict mode rolls back
         prev_sql_path = project.views_dir / f"{view_name}.sql"
@@ -232,7 +240,7 @@ def upsert_view(
                 con.execute(f"DROP TABLE IF EXISTS {qv}")
 
         try:
-            if contract.materialized:
+            if contract.materialized or project.model_stage:
                 _drop_existing_kind("TABLE")
                 con.execute(f"CREATE OR REPLACE TABLE {qv} AS\n{body_sql}")
             else:
@@ -367,15 +375,17 @@ def upsert_view(
             )
 
     # Persist view SQL source and update lineage DAG
+    project.views_dir.mkdir(parents=True, exist_ok=True)
     saved_sql_path = project.views_dir / f"{view_name}.sql"
     saved_sql_path.write_text(raw_sql, encoding="utf-8")
     _update_lineage_for_view(project, view_name, upstream_tables, contract, row_count, fan_out_ratio)
 
-    emit_event(
-        workspace,
-        "view_upserted",
-        {"project_id": project.project_id, "view": view_name, "row_count": row_count, "warnings": len(warnings)},
-    )
+    if not project.model_stage:
+        emit_event(
+            workspace,
+            "view_upserted",
+            {"project_id": project.project_id, "view": view_name, "row_count": row_count, "warnings": len(warnings)},
+        )
 
     return {
         "status": "ok",
@@ -421,6 +431,9 @@ def refresh_all_views(
     strict: bool = False,
 ) -> dict[str, Any]:
     """Topologically sort all saved views/*.sql by SQLGlot dependencies and re-materialize/recreate them."""
+    if project.document_id:
+        from bi_harness.page import models
+        return models.rebuild(workspace, project, strict=strict)
     if not project.views_dir.exists():
         return {
             "status": "ok",
@@ -500,6 +513,16 @@ def refresh_all_views(
 def list_views(project: ProjectPaths) -> list[dict[str, Any]]:
     """Return metadata for all saved SQL views in the project."""
     results: list[dict[str, Any]] = []
+    if project.document_id:
+        # The generation metadata and its SQL change atomically. Do not advertise
+        # project-relative paths for views belonging to a BIHX document.
+        metadata = json.loads((project.document_dir / "local.json").read_text("utf8"))
+        with open_project_db(project, read_only=True) as con:
+            for name, spec in metadata.get("views", {}).items():
+                row_count = con.execute(f"SELECT COUNT(*) FROM {quote_ident(name)}").fetchone()[0]
+                results.append({**spec, **spec["contract"], "row_count": row_count,
+                                "schema": get_relation_schema(con, name), "active_in_db": True})
+        return results
     if not project.views_dir.exists():
         return results
     with open_project_db(project, read_only=True) as con:

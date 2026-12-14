@@ -26,7 +26,7 @@ from bi_harness.export.exporter import export_page
 from bi_harness.export.verifier import verify_exported_html_in_browser
 from bi_harness.mcp_server.server import create_mcp_server
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
-from bi_harness.page import changes, documents
+from bi_harness.page import changes, documents, models
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
 from bi_harness.sandbox.runner import run_python_sandbox
@@ -79,6 +79,23 @@ def cmd_board_list(project: str = typer.Option(..., "--project", "-p")):
     _run_guarded(lambda: documents.listing(Workspace().get_project(project)))
 
 
+@board_app.command("create")
+def cmd_board_create(
+    project: str = typer.Option(..., "--project", "-p"),
+    title: str = "未命名看板",
+    dataset: Optional[list[str]] = typer.Option(None, "--dataset", help="Copy explicitly named legacy relations"),
+    legacy: bool = typer.Option(False, "--legacy", help="Copy the old page and selected view definitions"),
+):
+    ws = Workspace()
+    _run_guarded(lambda: documents.create_draft(ws, ws.get_project(project), title, dataset or [], legacy=legacy))
+
+
+@board_app.command("model")
+def cmd_board_model(document_id: str, project: str = typer.Option(..., "--project", "-p")):
+    """Inspect the document's datasets, view definitions, dependencies and revision."""
+    _run_guarded(lambda: models.describe(models.scope(Workspace(), project, document_id)))
+
+
 @board_app.command("open")
 def cmd_board_open(file: Path, project: str = typer.Option(..., "--project", "-p")):
     ws = Workspace()
@@ -87,15 +104,21 @@ def cmd_board_open(file: Path, project: str = typer.Option(..., "--project", "-p
 
 @board_app.command("save")
 def cmd_board_save(
-    document_id: str, revision: str, project: str = typer.Option(..., "--project", "-p"), path: Optional[str] = None
+    document_id: str,
+    revision: str,
+    project: str = typer.Option(..., "--project", "-p"),
+    path: Optional[str] = None,
+    dataset: Optional[list[str]] = typer.Option(None, "--dataset", help="Repeat to select packaged datasets"),
 ):
     ws = Workspace()
-    _run_guarded(lambda: documents.save(ws, documents.document(ws.get_project(project), document_id), path, revision))
+    _run_guarded(
+        lambda: documents.save(ws, documents.document(ws.get_project(project), document_id), path, revision, dataset)
+    )
 
 
 @board_app.command("refresh")
 def cmd_board_refresh(document_id: str, project: str = typer.Option(..., "--project", "-p")):
-    """Refresh a linked draft from project tables without overwriting the BIHX file."""
+    """Refresh linked sources and rebuild views without overwriting the BIHX file."""
     _run_guarded(lambda: documents.refresh(documents.document(Workspace().get_project(project), document_id)))
 
 
@@ -161,7 +184,7 @@ def cmd_project_use(project_id: str = typer.Argument(...)):
 @data_app.command("ingest")
 def cmd_data_ingest(
     source: str = typer.Argument(..., help="Path to CSV/Parquet/JSON/XLSX/SQL"),
-    table: str = typer.Option(..., "--table", help="Target table name in workspace.duckdb"),
+    table: str = typer.Option(..., "--table", help="Target table name"),
     sheet: Optional[str] = typer.Option(None, "--sheet", help="Worksheet name for Excel files"),
     null_strings: Optional[str] = typer.Option(
         None,
@@ -169,13 +192,29 @@ def cmd_data_ingest(
         help='Comma-separated null sentinel tokens (default: "", literal "", \\N, \\\\N; pass "none" to disable)',
     ),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
+    mode: str = "replace",
+    revision: Optional[str] = None,
 ):
     ws = Workspace()
     parsed_nulls = parse_null_strings_option(null_strings)
+    if document_id:
+        return _run_guarded(
+            lambda: models.ingest(
+                ws,
+                models.scope(ws, project, document_id),
+                source,
+                table,
+                sheet,
+                mode,
+                revision,
+                null_strings=parsed_nulls,
+            )
+        )
     _run_guarded(
         lambda: ingest_data(
             ws,
-            ws.get_project(project),
+            models.scope(ws, project, document_id),
             source=source,
             table_name=table,
             sheet_name=sheet,
@@ -193,27 +232,38 @@ def cmd_view_upsert(
     ),
     strict: bool = typer.Option(False, "--strict", help="Rollback and fail on contract violations"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
+    revision: Optional[str] = None,
 ):
     ws = Workspace()
+    if document_id:
+        return _run_guarded(
+            lambda: models.upsert(
+                ws, models.scope(ws, project, document_id), view_name, sql_file.read_text("utf8"), strict, revision
+            )
+        )
     _run_guarded(
-        lambda: upsert_view(ws, ws.get_project(project), view_name=view_name, sql_file=str(sql_file), strict=strict)
+        lambda: upsert_view(
+            ws, models.scope(ws, project, document_id), view_name=view_name, sql_file=str(sql_file), strict=strict
+        )
     )
 
 
 @view_app.command("list")
-def cmd_view_list(project: Optional[str] = typer.Option(None, "--project", "-p")):
+def cmd_view_list(project: Optional[str] = typer.Option(None, "--project", "-p"), document_id: Optional[str] = None):
     ws = Workspace()
-    _run_guarded(lambda: {"views": list_views(ws.get_project(project))})
+    _run_guarded(lambda: {"views": list_views(models.scope(ws, project, document_id))})
 
 
 @view_app.command("refresh-all")
 def cmd_view_refresh_all(
     strict: bool = typer.Option(False, "--strict", help="Rollback and fail on contract violations"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
 ):
     """Topologically sort all views/*.sql by dependencies and re-materialize/recreate in order."""
     ws = Workspace()
-    _run_guarded(lambda: refresh_all_views(ws, ws.get_project(project), strict=strict))
+    _run_guarded(lambda: refresh_all_views(ws, models.scope(ws, project, document_id), strict=strict))
 
 
 # --- audit ---
@@ -324,9 +374,9 @@ def cmd_schema_block(block_type: str = typer.Argument(...)):
 
 # --- page ---
 @page_app.command("inspect")
-def cmd_page_inspect(project: Optional[str] = typer.Option(None, "--project", "-p")):
+def cmd_page_inspect(project: Optional[str] = typer.Option(None, "--project", "-p"), document_id: Optional[str] = None):
     ws = Workspace()
-    _run_guarded(lambda: PageManager(ws, ws.get_project(project)).inspect_page())
+    _run_guarded(lambda: PageManager(ws, models.scope(ws, project, document_id)).inspect_page())
 
 
 @page_app.command("init")
@@ -341,11 +391,12 @@ def cmd_page_init(
     caliber_note: Optional[str] = typer.Option(None, "--caliber-note"),
     filters_file: Optional[Path] = typer.Option(None, "--filters-file", help="JSON array of global filter definitions"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
 ):
     ws = Workspace()
     gf = json.loads(filters_file.read_text(encoding="utf-8")) if filters_file else None
     _run_guarded(
-        lambda: PageManager(ws, ws.get_project(project)).init_page(
+        lambda: PageManager(ws, models.scope(ws, project, document_id)).init_page(
             template=template,
             theme=theme,
             title=title,
@@ -372,12 +423,13 @@ def cmd_page_set_meta(
     section_meta_file: Optional[Path] = typer.Option(None, "--section-meta-file", help="JSON object of section_meta"),
     nav_groups_file: Optional[Path] = typer.Option(None, "--nav-groups-file", help="JSON array of nav_groups"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
 ):
     ws = Workspace()
     sm = json.loads(section_meta_file.read_text(encoding="utf-8")) if section_meta_file else None
     ng = json.loads(nav_groups_file.read_text(encoding="utf-8")) if nav_groups_file else None
     _run_guarded(
-        lambda: PageManager(ws, ws.get_project(project)).set_meta(
+        lambda: PageManager(ws, models.scope(ws, project, document_id)).set_meta(
             title=title,
             subtitle=subtitle,
             org_badge=org_badge,
@@ -397,6 +449,7 @@ def cmd_page_set_filters(
     ),
     filters: Optional[str] = typer.Option(None, "--filters", help="Inline JSON array of global filter specs"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
 ):
     ws = Workspace()
 
@@ -407,7 +460,7 @@ def cmd_page_set_filters(
             raw = json.loads(filters)
         else:
             raise HarnessError("Either --filters-file or --filters must be provided.")
-        return PageManager(ws, ws.get_project(project)).set_global_filters(raw)
+        return PageManager(ws, models.scope(ws, project, document_id)).set_global_filters(raw)
 
     _run_guarded(_do)
 
@@ -422,6 +475,7 @@ def cmd_page_set_controls(
     ),
     controls: Optional[str] = typer.Option(None, "--controls", help="Inline JSON controls list or map"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
 ):
     ws = Workspace()
 
@@ -432,7 +486,9 @@ def cmd_page_set_controls(
             raw = json.loads(controls)
         else:
             raise HarnessError("Either --file or --controls must be provided.")
-        return PageManager(ws, ws.get_project(project)).set_section_controls(section=section, controls=raw)
+        return PageManager(ws, models.scope(ws, project, document_id)).set_section_controls(
+            section=section, controls=raw
+        )
 
     _run_guarded(_do)
 
@@ -451,13 +507,14 @@ def cmd_page_export(
         help="Run Headless Chrome smoke check (WASM ready, 0 console/NaN errors, filter interactivity)",
     ),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
 ):
     ws = Workspace()
 
     def _do():
         res = export_page(
             ws,
-            ws.get_project(project),
+            models.scope(ws, project, document_id),
             mode=mode,
             with_lineage=with_lineage,
             wasm_runtime=wasm_runtime,
@@ -497,11 +554,25 @@ def cmd_widget_upsert(
     widget_id: str = typer.Option(..., "--id", help="Widget ID"),
     spec_file: Path = typer.Option(..., "--spec-file", help="Path to widget JSON spec"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
+    revision: Optional[str] = None,
 ):
     ws = Workspace()
-    _run_guarded(
-        lambda: PageManager(ws, ws.get_project(project)).upsert_widget(widget_id=widget_id, spec_file=str(spec_file))
-    )
+
+    def run():
+        pm = PageManager(ws, models.scope(ws, project, document_id))
+        if document_id:
+            return changes.edit(
+                pm,
+                widget_id,
+                json.loads(spec_file.read_text("utf8")),
+                create=not revision,
+                replace=True,
+                revision=revision,
+            )
+        return pm.upsert_widget(widget_id=widget_id, spec_file=str(spec_file))
+
+    _run_guarded(run)
 
 
 @widget_app.command("patch")
@@ -765,19 +836,20 @@ def cmd_source_add(
     copy: bool = typer.Option(False, "--copy", help="Copy file into project sources/ (default: reference path)"),
     description: str = typer.Option("", "--description"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
 ):
     ws = Workspace()
     _run_guarded(
-        lambda: SourceManager(ws, ws.get_project(project)).register_local_path(
+        lambda: SourceManager(ws, models.scope(ws, project, document_id)).register_local_path(
             path=path, copy=copy, description=description
         )
     )
 
 
 @source_app.command("list")
-def cmd_source_list(project: Optional[str] = typer.Option(None, "--project", "-p")):
+def cmd_source_list(project: Optional[str] = typer.Option(None, "--project", "-p"), document_id: Optional[str] = None):
     ws = Workspace()
-    _run_guarded(lambda: {"sources": SourceManager(ws, ws.get_project(project)).list_sources()})
+    _run_guarded(lambda: {"sources": SourceManager(ws, models.scope(ws, project, document_id)).list_sources()})
 
 
 @source_app.command("preview")
@@ -786,24 +858,28 @@ def cmd_source_preview(
     sheet: Optional[str] = typer.Option(None, "--sheet"),
     limit: int = typer.Option(50, "--limit"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
 ):
     ws = Workspace()
     _run_guarded(
-        lambda: SourceManager(ws, ws.get_project(project)).preview_source(source_id=source_id, sheet=sheet, limit=limit)
+        lambda: SourceManager(ws, models.scope(ws, project, document_id)).preview_source(
+            source_id=source_id, sheet=sheet, limit=limit
+        )
     )
 
 
 @source_app.command("materialize")
 def cmd_source_materialize(
-    source_id: str = typer.Argument(..., help="Source ID to materialize into workspace.duckdb"),
+    source_id: str = typer.Argument(..., help="Source ID to materialize"),
     table: Optional[str] = typer.Option(None, "--table", help="Target table name"),
     sheet: Optional[str] = typer.Option(None, "--sheet", help="Excel sheet name"),
     mode: str = typer.Option("replace", "--mode", help="replace|append"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = None,
 ):
     ws = Workspace()
     spec = {"source_id": source_id, "table_name": table, "sheet": sheet, "mode": mode}
-    _run_guarded(lambda: SourceManager(ws, ws.get_project(project)).materialize_sources([spec]))
+    _run_guarded(lambda: SourceManager(ws, models.scope(ws, project, document_id)).materialize_sources([spec]))
 
 
 # --- explore (Zero-table Explore Feed) ---
@@ -942,7 +1018,7 @@ def cmd_prompt(project: Optional[str] = typer.Option(None, "--project", "-p")):
 def cmd_serve(
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8765, "--port", help="Port to bind (pass 0 for OS-assigned ephemeral port)"),
-    directory: Optional[str] = typer.Option(None, "--dir", "-d", help="Optional local folder to open immediately"),
+    directory: Optional[str] = typer.Option(None, "--dir", "-d", help="Open this folder or .bihx document on startup"),
     token_stdin: bool = typer.Option(False, "--token-stdin", help="Read sidecar auth token from stdin (for Tauri)"),
     sidecar: bool = typer.Option(False, "--sidecar", help="Emit single-line JSON readiness handshake to stdout"),
 ):
@@ -956,13 +1032,16 @@ def cmd_serve(
     ws = Workspace()
     opened_id = None
     if directory:
-        p = ws.open_folder(directory, initialize=False, record_recent=True)
-        opened_id = p.project_id
+        target = Path(directory).expanduser().resolve()
+        directory = str(target)
+        if not (target.is_file() and target.suffix.lower() == ".bihx"):
+            p = ws.open_folder(target, initialize=False, record_recent=True)
+            opened_id = p.project_id
 
     from bi_harness.core.events import GLOBAL_EVENT_BUS
 
     GLOBAL_EVENT_BUS.local_server = True
-    fastapi_app = create_app(ws, auth_token=auth_token or None)
+    fastapi_app = create_app(ws, auth_token=auth_token or None, initial_folder=directory)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

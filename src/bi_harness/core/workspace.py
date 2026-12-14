@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from bi_harness.core.errors import HarnessError, NotFoundError
+from bi_harness.core.storage import replace_json
 
 PROJECT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
@@ -42,10 +43,26 @@ class ProjectPaths:
     layout: str = "legacy"  # "legacy" (projects/<id>/) | "folder" (arbitrary opened dir with .bih/ runtime)
     extra_roots: tuple[Path, ...] = ()
     document_id: str = ""
+    model_stage: bool = False  # temporary, unpublished BIHX build; never emit project events
 
     @property
     def document_dir(self):
         return self.runtime_dir / "documents" / self.document_id if self.document_id else self.runtime_dir
+
+    @property
+    def snapshot_id(self) -> str:
+        if self.document_id:
+            meta = self.document_dir / "local.json"
+            if meta.is_file():
+                sid = json.loads(meta.read_text(encoding="utf8")).get("snapshot_id")
+                if isinstance(sid, str) and re.fullmatch("[0-9a-f]{32}", sid):
+                    return sid
+        return ""
+
+    @property
+    def model_dir(self) -> Path:
+        sid = self.snapshot_id
+        return self.document_dir / f"model-{sid}" if sid else self.document_dir
 
     @property
     def runtime_dir(self) -> Path:
@@ -74,17 +91,13 @@ class ProjectPaths:
     def duckdb_path(self) -> Path:
         # DuckDB reuses open connections by path. Publish each BIHX snapshot under a
         # fresh name, so readers already using the previous snapshot can finish.
-        if self.document_id:
-            meta = self.document_dir / "local.json"
-            if meta.is_file():
-                sid = json.loads(meta.read_text(encoding="utf8")).get("snapshot_id")
-                if sid and re.fullmatch("[0-9a-f]{32}", sid):
-                    return self.document_dir / f"snapshot-{sid}.duckdb"
+        if sid := self.snapshot_id:
+            return self.document_dir / f"snapshot-{sid}.duckdb"
         return self.document_dir / "workspace.duckdb"
 
     @property
     def scratch_duckdb_path(self) -> Path:
-        return self.runtime_dir / "scratch.duckdb"
+        return self.document_dir / "scratch.duckdb"
 
     @property
     def state_path(self) -> Path:
@@ -96,15 +109,19 @@ class ProjectPaths:
 
     @property
     def page_path(self) -> Path:
-        return self.document_dir / "page.json" if self.document_id else self.root / "page.json"
+        return self.document_dir / "page.json"
 
     @property
     def lineage_path(self) -> Path:
-        return self.runtime_dir / "lineage.json"
+        return self.model_dir / "lineage.json"
+
+    @property
+    def metric_tree_path(self) -> Path:
+        return self.runtime_dir / "metric_tree.json"
 
     @property
     def views_dir(self) -> Path:
-        return self.root / "views"
+        return self.model_dir / "views"
 
     @property
     def scripts_dir(self) -> Path:
@@ -144,7 +161,7 @@ class ProjectPaths:
 
     @property
     def sources_dir(self) -> Path:
-        return self.runtime_dir / "sources"
+        return self.document_dir / "sources"
 
     @property
     def sources_manifest_path(self) -> Path:
@@ -172,7 +189,28 @@ class ProjectPaths:
 
     @property
     def memory_dir(self) -> Path:
-        return self.root / "memory"
+        home = self.runtime_dir / "memory"
+        if self.layout != "folder" or home.exists() or not self.state_path.is_file():
+            return home
+        # Studio 3.0 used <folder>/memory. A directory or generic MEMORY.md alone
+        # is not evidence of ownership. Only reuse BI Harness generated memories
+        # belonging to a pre-existing folder project, without moving any files.
+        try:
+            state = json.loads(self.state_path.read_text("utf8"))
+            if not isinstance(state, dict) or state.get("memory_layout") or not state.get("project_id"):
+                return home
+            old = self.root / "memory"
+            if old.is_symlink() or (old / "MEMORY.md").is_symlink() or not (old / "MEMORY.md").is_file():
+                return home
+            with (old / "MEMORY.md").open(encoding="utf8") as f:
+                header = f.read(4096)
+            if header.startswith("# Project Memory — ") and any(
+                f"- **Project ID**: `{pid}`" in header.splitlines() for pid in (state["project_id"], self.project_id)
+            ):
+                return old
+        except (OSError, ValueError):
+            pass
+        return home
 
     @property
     def memory_md_path(self) -> Path:
@@ -212,8 +250,18 @@ def detect_folder_layout(folder_path: Path) -> str:
     """Detect whether an arbitrary local directory uses legacy (projects/<id>) or folder-first (.bih/) layout."""
     if (folder_path / ".bih").is_dir():
         return "folder"
-    if (folder_path / "state.json").exists() or (folder_path / "workspace.duckdb").exists():
-        return "legacy"
+    # An arbitrary folder may contain its own workspace.duckdb or state.json.
+    # Only a BI Harness project marker opts in to the historical root layout.
+    try:
+        state = json.loads((folder_path / "state.json").read_text(encoding="utf8"))
+        if (
+            isinstance(state, dict)
+            and state.get("project_id")
+            and state.get("phase") in ("phase_1_discovery", "phase_2_modeling")
+        ):
+            return "legacy"
+    except (OSError, ValueError):
+        pass
     return "folder"
 
 
@@ -231,7 +279,8 @@ def ensure_project_runtime_initialized(
     p.sources_dir.mkdir(parents=True, exist_ok=True)
     p.images_dir.mkdir(parents=True, exist_ok=True)
     p.explore_dir.mkdir(parents=True, exist_ok=True)
-    p.memory_notes_dir.mkdir(parents=True, exist_ok=True)
+    if p.layout != "folder":
+        p.memory_notes_dir.mkdir(parents=True, exist_ok=True)
 
     if p.layout == "folder":
         gi = p.runtime_dir / ".gitignore"
@@ -243,7 +292,7 @@ def ensure_project_runtime_initialized(
                 "chat_history.json\n"
                 "patch_lock.json\n"
                 ".studio-runtime/\n"
-                "artifacts/\nsessions/\ndocuments/\n",
+                "artifacts/\nsessions/\ndocuments/\nmemory/\n",
                 encoding="utf-8",
             )
     else:
@@ -258,6 +307,7 @@ def ensure_project_runtime_initialized(
             "description": description,
             "phase": "phase_1_discovery",
             "layout": p.layout,
+            **({"memory_layout": "runtime"} if p.layout == "folder" else {}),
             "folder_path": str(p.root),
             "inherit_global_calibers": True,
             "permission_mode": "inherit",
@@ -439,7 +489,7 @@ class Workspace:
         st = json.loads(project.state_path.read_text(encoding="utf-8"))
         st["extra_dirs"] = clean
         st["updated_at"] = utc_now_iso()
-        project.state_path.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+        replace_json(project.state_path, st)
         return ProjectPaths(
             project_id=project.project_id,
             root=project.root,

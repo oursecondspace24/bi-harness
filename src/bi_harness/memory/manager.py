@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from bi_harness.context.manager import ContextManager
 from bi_harness.core.errors import HarnessError, NotFoundError
 from bi_harness.core.events import emit_event
+from bi_harness.core.storage import replace_json, replace_text
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 
 CUSTOM_MARKER_START = "<!-- BIH_MANUAL_NOTES_START -->"
@@ -27,8 +29,11 @@ class ProjectMemoryManager:
 
     def __init__(self, workspace: Workspace, project: ProjectPaths) -> None:
         self.workspace = workspace
-        self.project = project
-        self.project.memory_notes_dir.mkdir(parents=True, exist_ok=True)
+        # Memory is shared across the project, not a particular board's sources.
+        self.project = replace(project, document_id="") if project.document_id else project
+
+    def _relative(self, path: Path) -> str:
+        return path.relative_to(self.project.root).as_posix()
 
     # --- Caliber Ledger (`memory/calibers.json`) ---
 
@@ -44,9 +49,7 @@ class ProjectMemoryManager:
     def _save_calibers(self, calibers: list[dict[str, Any]]) -> None:
         self.project.memory_dir.mkdir(parents=True, exist_ok=True)
         payload = {"updated_at": utc_now_iso(), "calibers": calibers}
-        self.project.calibers_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        replace_json(self.project.calibers_path, payload)
 
     def upsert_caliber(
         self,
@@ -109,7 +112,7 @@ class ProjectMemoryManager:
                 {
                     "note_id": p.stem,
                     "title": first,
-                    "path": f"memory/notes/{p.name}",
+                    "path": self._relative(p),
                     "content": text,
                 }
             )
@@ -147,7 +150,7 @@ class ProjectMemoryManager:
             "memory_updated",
             {"project_id": self.project.project_id, "kind": "note", "title": title.strip()},
         )
-        return {"note_id": target.stem, "title": title.strip(), "path": f"memory/notes/{fname}", "content": md}
+        return {"note_id": target.stem, "title": title.strip(), "path": self._relative(target), "content": md}
 
     # --- Project `MEMORY.md` Auto-Sync + Preserved Human/Agent Custom Section ---
 
@@ -232,7 +235,7 @@ class ProjectMemoryManager:
                 cap = f" ({a['caption']})" if a.get("caption") else ""
                 lines.append(f"- **[{a.get('tag', 'other')}] {a['filename']}** (`{a['asset_id']}`){cap}{note_snip}")
 
-        lines.extend(["", "## 3. Caliber Ledger (`memory/calibers.json`)"])
+        lines.extend(["", f"## 3. Caliber Ledger (`{self._relative(self.project.calibers_path)}`)"])
         if not calibers:
             lines.append("- *(暂无登记口径差异；探查阶段发现 A/B 口径差异时记入此处)*")
         else:
@@ -252,7 +255,7 @@ class ProjectMemoryManager:
             lines.extend(["", "## 5. Materialized BI Views (`views/`)"])
             lines.append("- " + ", ".join(f"`{v}`" for v in views))
 
-        lines.extend(["", "## 6. Pinned Exploration Notes (`memory/notes/`)"])
+        lines.extend(["", f"## 6. Pinned Exploration Notes (`{self._relative(self.project.memory_notes_dir)}/`)"])
         if not notes:
             lines.append("- *(暂无钉选笔记；可在探查卡片流中一键钉选)*")
         else:
@@ -271,18 +274,20 @@ class ProjectMemoryManager:
         )
 
         rendered = "\n".join(lines)
-        self.project.memory_md_path.write_text(rendered, encoding="utf-8")
+        replace_text(self.project.memory_md_path, rendered)
         return rendered
 
     def read_memory(self) -> dict[str, Any]:
-        if not self.project.memory_md_path.exists():
+        if self.project.layout == "legacy" and not self.project.memory_md_path.exists():
             self.refresh_memory_md()
-        md = self.project.memory_md_path.read_text(encoding="utf-8")
+        path = self.project.memory_md_path
+        md = path.read_text(encoding="utf-8") if path.is_file() else ""
         return {
             "status": "ok",
             "project_id": self.project.project_id,
+            "memory_path": self._relative(path),
             "memory_md": md,
-            "manual_notes": self._extract_manual_section(),
+            "manual_notes": self._extract_manual_section() if md else "",
             "calibers": self.list_calibers(),
             "notes": self.list_notes(),
         }
@@ -362,58 +367,41 @@ def search_workspace_memory(
             _score_and_collect(
                 p.read_text(encoding="utf-8", errors="ignore"),
                 scope="shared",
-                source_path=str(p.relative_to(workspace.root)),
+                source_path=(Path("shared") / p.relative_to(workspace.shared_dir)).as_posix(),
                 title=p.name,
             )
 
-    # 2. Search Tier-2 Project Memories & Explore Cards
-    if workspace.projects_dir.exists():
-        dirs = (
-            [workspace.projects_dir / project_id]
-            if project_id
-            else sorted(d for d in workspace.projects_dir.iterdir() if d.is_dir())
-        )
-        for pdir in dirs:
-            if not pdir.is_dir():
+    # Resolve folder and legacy memories through the same ownership check as
+    # reads and edits. Searching never creates a memory or scans arbitrary roots.
+    if project_id:
+        ids = {project_id}
+    else:
+        ids = set(workspace._folder_registry)
+        if workspace.projects_dir.is_dir():
+            ids.update(d.name for d in workspace.projects_dir.iterdir() if d.is_dir())
+    for pid in sorted(ids):
+        try:
+            project = workspace.get_project(pid)
+        except HarnessError:
+            continue
+        root = project.root
+        prefix = Path("projects") / pid if root.parent == workspace.projects_dir else Path()
+        targets = [
+            (project.memory_md_path, "project_memory", "MEMORY.md"),
+            (project.calibers_path, "caliber_ledger", "口径账本"),
+            (project.explore_cards_path, "explore_cards", "探查卡片流"),
+        ]
+        targets.extend((note, "project_note", note.stem) for note in sorted(project.memory_notes_dir.glob("*.md")))
+        for target, scope, title in targets:
+            if not target.is_file():
                 continue
-            pid = pdir.name
-            mem_md = pdir / "memory" / "MEMORY.md"
-            if mem_md.exists():
-                _score_and_collect(
-                    mem_md.read_text(encoding="utf-8", errors="ignore"),
-                    scope="project_memory",
-                    source_path=f"projects/{pid}/memory/MEMORY.md",
-                    title=f"{pid} / MEMORY.md",
-                    pid=pid,
-                )
-            cal_f = pdir / "memory" / "calibers.json"
-            if cal_f.exists():
-                _score_and_collect(
-                    cal_f.read_text(encoding="utf-8", errors="ignore"),
-                    scope="caliber_ledger",
-                    source_path=f"projects/{pid}/memory/calibers.json",
-                    title=f"{pid} / 口径账本",
-                    pid=pid,
-                )
-            notes_dir = pdir / "memory" / "notes"
-            if notes_dir.exists():
-                for nf in sorted(notes_dir.glob("*.md")):
-                    _score_and_collect(
-                        nf.read_text(encoding="utf-8", errors="ignore"),
-                        scope="project_note",
-                        source_path=f"projects/{pid}/memory/notes/{nf.name}",
-                        title=f"{pid} / {nf.stem}",
-                        pid=pid,
-                    )
-            cards_f = pdir / "explore" / "cards.json"
-            if cards_f.exists():
-                _score_and_collect(
-                    cards_f.read_text(encoding="utf-8", errors="ignore"),
-                    scope="explore_cards",
-                    source_path=f"projects/{pid}/explore/cards.json",
-                    title=f"{pid} / 探查卡片流",
-                    pid=pid,
-                )
+            _score_and_collect(
+                target.read_text(encoding="utf-8", errors="ignore"),
+                scope=scope,
+                source_path=(prefix / target.relative_to(root)).as_posix(),
+                title=f"{pid} / {title}",
+                pid=pid,
+            )
 
     hits.sort(key=lambda h: -h["score"])
     return {"status": "ok", "query": q, "hit_count": len(hits), "hits": hits[:limit]}
