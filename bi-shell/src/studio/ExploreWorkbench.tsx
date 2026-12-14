@@ -1,3 +1,4 @@
+import { Select } from '../components/ui';
 import { useEffect, useState, type ClipboardEvent, type DragEvent } from 'react';
 import type { EChartsOption } from 'echarts';
 import { getThemePalette } from '../themes/tokens';
@@ -8,9 +9,11 @@ import { InsightMarkdownBlock } from '../blocks/InsightMarkdownBlock';
 import { formatValue } from '../runtime/format';
 import { apiUrl, apiFetch, confirmAction } from '../platform/bridge';
 import { NativeDialog } from './NativeDialog';
+import { path } from './canvasStore';
 
 interface ExploreWorkbenchProps {
   projectId: string;
+  documentId?: string;
   phase: string;
   themeId: ThemeId;
   sources: SourceEntry[];
@@ -23,6 +26,7 @@ interface ExploreWorkbenchProps {
 
 export function ExploreWorkbench({
   projectId,
+  documentId,
   phase,
   themeId,
   sources,
@@ -62,14 +66,16 @@ export function ExploreWorkbench({
   const [qdBFormula, setQdBFormula] = useState('');
 
   useEffect(() => {
-    if (!sources.some((s) => s.source_id === selectedSourceId) && sources.length > 0) {
-      setSelectedSourceId(sources[0].source_id);
+    if (!sources.some((s) => s.source_id === selectedSourceId)) {
+      setSelectedSourceId(sources[0]?.source_id || null);
+      setActiveSheet(null);
     }
   }, [sources, selectedSourceId]);
 
   useEffect(() => {
     if (!selectedSourceId) {
       setPreview(null);
+      setPreviewLoading(false);
       return;
     }
     let cancelled = false;
@@ -77,7 +83,7 @@ export function ExploreWorkbench({
     setProblem('');
     setPreviewLoading(true);
     const qs = activeSheet ? `?sheet=${encodeURIComponent(activeSheet)}&limit=60` : '?limit=60';
-    fetch(`/api/projects/${encodeURIComponent(projectId)}/sources/${encodeURIComponent(selectedSourceId)}/preview${qs}`)
+    apiFetch(`${path(projectId, documentId)}/sources/${encodeURIComponent(selectedSourceId)}/preview${qs}`)
       .then((r) => {
         if (!r.ok) throw Error(`预览失败 (${r.status})`);
         return r.json();
@@ -94,7 +100,7 @@ export function ExploreWorkbench({
     return () => {
       cancelled = true;
     };
-  }, [projectId, selectedSourceId, activeSheet]);
+  }, [projectId, documentId, selectedSourceId, activeSheet]);
 
   const [writeProblem, showWriteProblem] = useState('');
   async function write(url: string, opts: RequestInit) {
@@ -126,7 +132,7 @@ export function ExploreWorkbench({
           )
             break;
         } else {
-          const r = await write(`/api/projects/${encodeURIComponent(projectId)}/sources/upload`, {
+          const r = await write(`${path(projectId, documentId)}/sources/upload`, {
             method: 'POST',
             body: fd,
           });
@@ -442,7 +448,7 @@ export function ExploreWorkbench({
         <button className="cdx-btn" aria-expanded={resources} onClick={() => setResources(!resources)}>
           数据源 · {sources.length} {resources ? '⌃' : '⌄'}
         </button>
-        <select
+        <Select
           aria-label="选择预览文件"
           className="cdx-select"
           value={selectedSourceId || ''}
@@ -457,7 +463,7 @@ export function ExploreWorkbench({
               {s.filename}
             </option>
           ))}
-        </select>
+        </Select>
         <button className="cdx-btn" onClick={() => setQuickDiffOpen(true)}>
           ＋ 对比口径
         </button>
@@ -558,7 +564,7 @@ export function ExploreWorkbench({
                   图片素材 ({assets.length})
                 </h2>
               </div>
-              <select
+              <Select
                 aria-label="默认图片用途标签"
                 className="bih-select"
                 style={{ fontSize: '11.5px', padding: '3px 6px' }}
@@ -570,7 +576,7 @@ export function ExploreWorkbench({
                     {lbl}
                   </option>
                 ))}
-              </select>
+              </Select>
             </div>
 
             {assets.length === 0 ? (
@@ -783,7 +789,7 @@ export function ExploreWorkbench({
             </div>
             <label style={{ fontSize: '13px', fontWeight: 600 }}>
               用途标签：
-              <select
+              <Select
                 className="bih-select"
                 style={{ width: '100%', marginTop: '4px' }}
                 value={assetTag}
@@ -794,7 +800,7 @@ export function ExploreWorkbench({
                     {lbl}
                   </option>
                 ))}
-              </select>
+              </Select>
             </label>
             <label style={{ fontSize: '13px', fontWeight: 600 }}>
               标题/说明：

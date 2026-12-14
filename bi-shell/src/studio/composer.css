@@ -1,0 +1,253 @@
+/* Shared chat composer. Keep labels compact in a split-pane project. */
+.cdx-agent-panel .bih-composer {
+  container-type: inline-size;
+  position: relative;
+  overflow: visible;
+  z-index: 3;
+}
+.bih-composer .cdx-composer-box {
+  border: 1px solid var(--ui-border);
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+}
+.bih-composer .cdx-composer-input {
+  field-sizing: content;
+  min-height: 58px;
+  max-height: min(28vh, 220px);
+  overflow: auto;
+}
+.bih-composer .cdx-composer-left {
+  flex: none;
+}
+.bih-composer .cdx-composer-right {
+  flex: 1;
+  justify-content: flex-end;
+}
+.bih-composer .cdx-send-circle,
+.bih-composer .cdx-ctx-ring-btn {
+  flex: none;
+}
+.bih-composer :is(.cdx-plus-btn, .bih-permissions, .bih-model-trigger, .bih-enqueue),
+.bih-model-menu button {
+  border: none;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ui-fg);
+  font-size: 13px;
+  line-height: 1.45;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  border-radius: 8px;
+  padding: 5px 6px;
+}
+.bih-composer :is(.bih-model-trigger, .bih-permissions),
+.bih-composer .bih-model-menu small {
+  color: var(--ui-muted);
+}
+.bih-model-trigger svg,
+.bih-permissions svg {
+  flex: none;
+}
+.bih-composer .bih-permissions.bih-unrestricted {
+  color: #b5520b;
+}
+html[data-ui-theme='dark'] .bih-composer .bih-permissions.bih-unrestricted {
+  color: #ffb777;
+}
+.bih-model-trigger small {
+  font: inherit;
+  color: var(--ui-muted);
+}
+.bih-composer :is(.cdx-plus-btn, .bih-permissions, .bih-model-trigger, .bih-enqueue):is(:hover, [aria-expanded='true']),
+.bih-model-menu button:hover,
+.bih-mentions .cdx-slash-item.active {
+  background: var(--ui-tint);
+  color: var(--ui-fg);
+}
+.bih-perm-copy {
+  display: grid;
+  gap: 2px;
+}
+.bih-perm-copy b {
+  font-weight: 500;
+}
+.bih-perm-copy small,
+.bih-perm-section {
+  color: var(--ui-muted);
+}
+.bih-perm-section {
+  display: block;
+  padding: 6px 10px;
+}
+.bih-perm-section:not(:first-child) {
+  border-top: 1px solid var(--ui-border);
+  padding-top: 9px;
+}
+.bih-model-wrap {
+  min-width: 0;
+  display: flex;
+}
+.bih-model-trigger {
+  max-width: 100%;
+}
+.bih-model-trigger span,
+.bih-model-options span,
+.bih-mentions :is(b, span),
+.bih-ref-chips span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bih-model-menu {
+  display: flex;
+  flex-direction: column;
+  position: absolute;
+  z-index: 60;
+  right: 14px;
+  bottom: 60px;
+  box-sizing: border-box;
+  width: min(330px, calc(100% - 28px));
+  max-height: min(440px, calc(100vh - 190px));
+  overflow-y: auto;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: 16px;
+  color: var(--ui-fg);
+  background: var(--ui-bg);
+  font-size: 13px;
+  box-shadow:
+    0 12px 36px rgba(12, 20, 35, 0.13),
+    0 2px 7px rgba(12, 20, 35, 0.04);
+}
+.bih-model-tabs,
+.bih-model-options button,
+.bih-model-setting,
+.bih-effort > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.bih-model-menu .bih-model-tabs button {
+  padding: 6px 11px;
+  color: var(--ui-muted);
+}
+.bih-model-menu button[aria-pressed='true'] {
+  color: var(--ui-primary);
+}
+.bih-model-menu .bih-model-tabs button[aria-pressed='true'] {
+  background: var(--ui-tint);
+}
+.bih-model-menu input[type='search'] {
+  font-size: 13px;
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  width: 100%;
+}
+.bih-model-options {
+  min-height: 52px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.bih-model-options button {
+  width: 100%;
+  padding: 8px 7px;
+}
+.bih-effort {
+  padding: 4px 8px;
+}
+.bih-effort b {
+  font-weight: 500;
+}
+.bih-effort span {
+  color: var(--ui-muted);
+}
+.bih-effort input.ui-slider {
+  width: 100%;
+  display: block;
+  touch-action: none;
+}
+.bih-effort .bih-effort-ticks button {
+  color: var(--ui-muted);
+  font-size: 11px;
+  padding: 2px;
+  justify-content: center;
+  min-width: 21px;
+}
+.bih-effort-ticks button[aria-pressed='true'] {
+  font-weight: 600;
+  color: var(--ui-primary);
+}
+.bih-composer .bih-mentions {
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+  border-color: var(--ui-border);
+}
+.bih-mentions small {
+  padding: 8px 12px;
+  color: var(--ui-muted);
+}
+.bih-mentions .cdx-slash-item {
+  min-height: 32px;
+  flex-shrink: 0;
+  color: inherit;
+}
+.bih-mentions .cdx-slash-item svg {
+  flex: none;
+}
+.bih-mentions b {
+  max-width: 55%;
+  font-size: 13px;
+  font-weight: 500;
+}
+.bih-mentions .cdx-slash-item span {
+  margin-left: auto;
+  color: var(--ui-muted);
+}
+.bih-ref-chips {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  max-height: 92px;
+  overflow: auto;
+}
+.bih-ref-chips button.mention-tag {
+  max-width: 100%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+.bih-ref-chips svg {
+  flex: none;
+}
+@container (max-width:460px) {
+  .bih-composer .cdx-composer-right,
+  .bih-composer .cdx-composer-left {
+    gap: 2px;
+  }
+  .bih-composer :is(.bih-permissions, .bih-model-trigger, .bih-enqueue) {
+    padding-inline: 3px;
+    font-size: 12px;
+    gap: 3px;
+  }
+  .bih-composer .bih-permissions svg:first-child {
+    display: none;
+  }
+}
+@container (max-width:325px) {
+  .bih-composer .bih-permissions span {
+    display: none;
+  }
+  .bih-composer .bih-permissions svg:first-child {
+    display: block;
+  }
+}

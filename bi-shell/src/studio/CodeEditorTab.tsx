@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { EditorView, basicSetup } from 'codemirror';
-import { EditorState } from '@codemirror/state';
+import { Compartment, EditorState, Prec } from '@codemirror/state';
 import { keymap } from '@codemirror/view';
 import { sql as sqlLang } from '@codemirror/lang-sql';
 import { python as pythonLang } from '@codemirror/lang-python';
@@ -9,6 +9,7 @@ import { json as jsonLang } from '@codemirror/lang-json';
 import { oneDark } from '@codemirror/theme-one-dark';
 import { apiFetch, apiUrl } from '../platform/bridge';
 import { downloadRowsAsCsv } from '../runtime/format';
+import { path } from './canvasStore';
 
 interface RunResult {
   kind: 'sql' | 'python';
@@ -27,6 +28,8 @@ interface RunResult {
 
 interface CodeEditorTabProps {
   projectId: string;
+  documentId?: string;
+  filePreview?: boolean;
   filePath: string;
   initialDraftContent?: string;
   isNewUnsaved?: boolean;
@@ -39,10 +42,12 @@ interface CodeEditorTabProps {
 
 export function CodeEditorTab({
   projectId,
+  documentId = '',
+  filePreview = false,
   filePath,
   initialDraftContent,
   isNewUnsaved = false,
-  darkTheme = false,
+  darkTheme,
   onDirtyChange,
   onSaved,
   onPinnedExploreCard,
@@ -57,6 +62,7 @@ export function CodeEditorTab({
   const saveBusy = useRef(false);
   const revision = useRef<string | null>(null);
   const runBusy = useRef(false);
+  const runEpoch = useRef(0);
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -70,6 +76,15 @@ export function CodeEditorTab({
   const [result, setResult] = useState<RunResult | null>(null);
   const [drawerHeight, setDrawerHeight] = useState(270);
   const [pinning, setPinning] = useState(false);
+
+  // A project file can remain open while the active dashboard changes. Invalidate
+  // its output, not the editor, undo stack, dirty flag or project file revision.
+  useLayoutEffect(() => {
+    runEpoch.current++;
+    runBusy.current = false;
+    setResult(null);
+    setRunning(false);
+  }, [projectId, documentId, filePath]);
 
   const ext = filePath.split('.').pop()?.toLowerCase() || '';
   const isSql = ext === 'sql';
@@ -154,40 +169,45 @@ export function CodeEditorTab({
     runBusy.current = true;
     setRunning(true);
     setStatusMsg(null);
+    const token = runEpoch.current;
     try {
-      if (isSql) {
-        const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files/run-sql`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sql: latestContentRef.current, limit: 500 }),
-        });
-        const d = await r.json();
-        if (!r.ok) throw Error(d.message || d.detail || `HTTP ${r.status}`);
-        setResult({ kind: 'sql', ...d });
-        if (d.mutated) onRelationsMutated();
-      } else {
-        const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files/run-python`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: latestContentRef.current, path: filePath }),
-        });
-        const d = await r.json();
-        if (!r.ok) throw Error(d.message || d.detail || `HTTP ${r.status}`);
-        setResult({ kind: 'python', ...d });
-      }
+      const kind = isSql ? 'sql' : 'python';
+      const text = latestContentRef.current;
+      const r = await apiFetch(`${path(projectId, documentId)}/files/run-${kind}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          isSql
+            ? { sql: text, limit: 500, ...(filePreview ? { file_preview: true } : {}) }
+            : { code: text, path: filePath },
+        ),
+      });
+      const d = await r.json();
+      if (token !== runEpoch.current || !alive.current) return;
+      if (!r.ok) throw Error(d.message || d.detail || `HTTP ${r.status}`);
+      setResult({ kind, ...d });
+      if (d.mutated) onRelationsMutated();
     } catch (e) {
+      if (token !== runEpoch.current || !alive.current) return;
       setResult({
         kind: isSql ? 'sql' : 'python',
         status: 'error',
         error: e instanceof Error ? e.message : String(e),
       });
     } finally {
-      runBusy.current = false;
-      setRunning(false);
+      if (token === runEpoch.current) {
+        runBusy.current = false;
+        setRunning(false);
+      }
     }
   };
 
-  // Mount CodeMirror 6 instance cleanly
+  // Key bindings are mounted once. Read the latest handlers on each keypress.
+  const actions = useRef({ handleRun, handleSave });
+  useLayoutEffect(() => {
+    actions.current = { handleRun, handleSave };
+  });
+  const theme = useRef(new Compartment());
   useEffect(() => {
     if (loading || !hostRef.current) return;
     const langExt = isSql
@@ -205,22 +225,24 @@ export function CodeEditorTab({
       EditorState.readOnly.of(readOnly),
       EditorView.editable.of(!readOnly),
       langExt,
-      keymap.of([
-        {
-          key: 'Mod-s',
-          run: () => {
-            void handleSave();
-            return true;
+      Prec.high(
+        keymap.of([
+          {
+            key: 'Mod-s',
+            run: () => {
+              void actions.current.handleSave();
+              return true;
+            },
           },
-        },
-        {
-          key: 'Mod-Enter',
-          run: () => {
-            void handleRun();
-            return true;
+          {
+            key: 'Mod-Enter',
+            run: () => {
+              void actions.current.handleRun();
+              return true;
+            },
           },
-        },
-      ]),
+        ]),
+      ),
       EditorView.updateListener.of((vu) => {
         if (vu.docChanged) {
           const text = vu.state.doc.toString();
@@ -231,11 +253,11 @@ export function CodeEditorTab({
         }
       }),
       EditorView.theme({
-        '&': { height: '100%', fontSize: '13px', fontFamily: 'var(--bih-font-mono)' },
+        '&': { height: '100%', fontSize: 'var(--ui-code-size,13px)', fontFamily: 'var(--bih-font-mono)' },
         '.cm-scroller': { overflow: 'auto' },
       }),
     ];
-    if (darkTheme) extensions.push(oneDark);
+    extensions.push(theme.current.of([]));
 
     const view = new EditorView({
       state: EditorState.create({ doc: latestContentRef.current, extensions }),
@@ -246,7 +268,21 @@ export function CodeEditorTab({
       view.destroy();
       viewRef.current = null;
     };
-  }, [loading, filePath, darkTheme, readOnly]);
+  }, [loading, filePath, readOnly]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || loading) return;
+    const root = document.documentElement;
+    const sync = () => {
+      const dark = root.dataset.uiTheme ? root.dataset.uiTheme === 'dark' : darkTheme;
+      view.dispatch({ effects: theme.current.reconfigure(dark ? oneDark : []) });
+    };
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ['data-ui-theme'] });
+    return () => observer.disconnect();
+  }, [loading, filePath, readOnly, darkTheme]);
 
   const handlePinToExplore = async () => {
     if (!result || result.status !== 'ok') return;
@@ -288,6 +324,7 @@ export function CodeEditorTab({
       <div className="ide-code-toolbar">
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <code style={{ fontWeight: 700 }}>{filePath}</code>
+          {isSql && (filePreview || documentId) && <small>{filePreview ? '文件直查' : '当前看板 · 只读'}</small>}
           {dirty && (
             <span className="bih-pill bih-pill-phase1" style={{ fontSize: '10.5px' }}>
               未保存
@@ -302,7 +339,7 @@ export function CodeEditorTab({
             disabled={saving || loading || readOnly}
             onClick={() => void handleSave()}
           >
-            {saving ? '保存中...' : '保存 (⌘S)'}
+            {saving ? '保存中...' : '保存 (Ctrl/⌘S)'}
           </button>
           {(isSql || isPy) && (
             <button
@@ -311,7 +348,7 @@ export function CodeEditorTab({
               disabled={running || loading || readOnly}
               onClick={() => void handleRun()}
             >
-              {running ? '执行中...' : isSql ? '▶ 运行 SQL (⌘↵)' : '▶ 运行 Python (⌘↵)'}
+              {running ? '执行中...' : isSql ? '运行 SQL (Ctrl/⌘↵)' : '运行 Python (Ctrl/⌘↵)'}
             </button>
           )}
         </div>

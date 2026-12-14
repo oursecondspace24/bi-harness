@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { apiFetch, apiUrl } from '../platform/bridge';
 import { IconDatabase, IconGlobe } from '../components/Icons';
+import { request, path } from './canvasStore';
+import { Dialog } from '../components/ui';
 
 interface DbRelation {
   name: string;
@@ -13,15 +15,42 @@ interface SmartFilePreviewTabProps {
   projectId: string;
   filePath: string;
   kind: 'db' | 'html';
-  onOpenSqlForTable?: (sql: string, suggestedName: string) => void;
 }
 
-export function SmartFilePreviewTab({ projectId, filePath, kind, onOpenSqlForTable }: SmartFilePreviewTabProps) {
+export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePreviewTabProps) {
   const [loading, setLoading] = useState(kind === 'db');
   const [relations, setRelations] = useState<DbRelation[]>([]);
   const [fileSize, setFileSize] = useState<number>(0);
   const [err, setErr] = useState<string | null>(null);
   const [embedHtml, setEmbedHtml] = useState(false);
+  const [table, setTable] = useState('');
+  const [sample, setSample] = useState<{ columns: string[]; rows: unknown[][] }>();
+  const [sampleError, setSampleError] = useState('');
+  const root = path(projectId);
+  useEffect(() => {
+    setTable('');
+    setSample(undefined);
+    setSampleError('');
+    setEmbedHtml(false);
+  }, [root, filePath, kind]);
+  useEffect(() => {
+    if (!table) return;
+    const controller = new AbortController();
+    const query = new URLSearchParams({ path: filePath, table });
+    void request<{ columns: string[]; rows: unknown[][] }>(
+      `${root}/files/inspect-db?${query}`,
+      'GET',
+      undefined,
+      controller.signal,
+    )
+      .then((data) => {
+        if (!controller.signal.aborted) setSample(data);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setSampleError(String(e));
+      });
+    return () => controller.abort();
+  }, [root, filePath, table]);
 
   useEffect(() => {
     if (kind !== 'db') return;
@@ -30,9 +59,7 @@ export function SmartFilePreviewTab({ projectId, filePath, kind, onOpenSqlForTab
     setErr(null);
     void (async () => {
       try {
-        const r = await apiFetch(
-          `/api/projects/${encodeURIComponent(projectId)}/files/inspect-db?path=${encodeURIComponent(filePath)}`,
-        );
+        const r = await apiFetch(`${root}/files/inspect-db?path=${encodeURIComponent(filePath)}`);
         if (!r.ok) throw new Error(await r.text());
         const d = await r.json();
         if (!cancelled) {
@@ -51,7 +78,7 @@ export function SmartFilePreviewTab({ projectId, filePath, kind, onOpenSqlForTab
   }, [projectId, filePath, kind]);
 
   if (kind === 'html') {
-    const rawUrl = apiUrl(`/api/projects/${encodeURIComponent(projectId)}/files/raw?path=${encodeURIComponent(filePath)}`);
+    const rawUrl = apiUrl(`${root}/files/raw?path=${encodeURIComponent(filePath)}`);
     return (
       <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
         <div className="cdx-smart-bar">
@@ -64,25 +91,33 @@ export function SmartFilePreviewTab({ projectId, filePath, kind, onOpenSqlForTab
             <button type="button" className="cdx-btn cdx-btn-sm" onClick={() => setEmbedHtml((v) => !v)}>
               {embedHtml ? '关闭内嵌预览' : '在当前标签页预览'}
             </button>
-            <a href={rawUrl} target="_blank" rel="noopener noreferrer" className="cdx-btn cdx-btn-dark cdx-btn-sm" style={{ textDecoration: 'none' }}>
+            <a
+              href={rawUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="cdx-btn cdx-btn-dark cdx-btn-sm"
+              style={{ textDecoration: 'none' }}
+            >
               新标签页打开 ↗
             </a>
           </div>
         </div>
         {embedHtml ? (
-          <iframe
-            title={filePath}
-            src={rawUrl}
-            style={{ flex: 1, width: '100%', border: 0, background: '#ffffff' }}
-          />
+          <iframe title={filePath} src={rawUrl} style={{ flex: 1, width: '100%', border: 0, background: '#ffffff' }} />
         ) : (
-          <div style={{ padding: '40px 24px', textAlign: 'center', color: '#6b7280', fontSize: '13px' }}>
+          <div style={{ padding: '40px 24px', textAlign: 'center', color: 'var(--ui-muted)', fontSize: '13px' }}>
             已识别为导出的 HTML 单文件报告（可能包含大型内联 DuckDB-WASM 资产，因此跳过文本编辑器渲染）。
             <div style={{ marginTop: '14px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
               <button type="button" className="cdx-btn" onClick={() => setEmbedHtml(true)}>
                 立即在当前标签页内预览
               </button>
-              <a href={rawUrl} target="_blank" rel="noopener noreferrer" className="cdx-btn cdx-btn-dark" style={{ textDecoration: 'none' }}>
+              <a
+                href={rawUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="cdx-btn cdx-btn-dark"
+                style={{ textDecoration: 'none' }}
+              >
                 新标签页全屏打开 ↗
               </a>
             </div>
@@ -94,20 +129,20 @@ export function SmartFilePreviewTab({ projectId, filePath, kind, onOpenSqlForTab
 
   return (
     <div style={{ padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
-      <div className="cdx-smart-bar" style={{ borderRadius: '10px', border: '1px solid #e5e7eb' }}>
+      <div className="cdx-smart-bar" style={{ borderRadius: '10px', border: '1px solid var(--ui-border)' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <IconDatabase size={16} />
           <code style={{ fontWeight: 600, fontSize: '13px' }}>{filePath}</code>
           <span className="cdx-cat-badge">DuckDB 二进制数据库 · 只读结构视图</span>
           {fileSize > 0 && (
-            <span style={{ fontSize: '12px', color: '#6b7280' }}>
+            <span style={{ fontSize: '12px', color: 'var(--ui-muted)' }}>
               {(fileSize / (1024 * 1024)).toFixed(2)} MB · {relations.length} 张表/视图
             </span>
           )}
         </div>
       </div>
 
-      {loading && <div style={{ fontSize: '13px', color: '#6b7280' }}>正在只读解析 DuckDB Schema...</div>}
+      {loading && <div style={{ fontSize: '13px', color: 'var(--ui-muted)' }}>正在只读解析 DuckDB Schema...</div>}
       {err && <div style={{ fontSize: '13px', color: '#dc2626' }}>读取数据库结构失败：{err}</div>}
 
       {!loading && !err && (
@@ -128,25 +163,54 @@ export function SmartFilePreviewTab({ projectId, filePath, kind, onOpenSqlForTab
                 ))}
                 {rel.columns.length > 12 && <span className="cdx-col-pill">+{rel.columns.length - 12} 列</span>}
               </div>
-              {onOpenSqlForTable && (
-                <div style={{ marginTop: '8px', display: 'flex', justifyContent: 'flex-end' }}>
-                  <button
-                    type="button"
-                    className="cdx-btn cdx-btn-sm"
-                    onClick={() =>
-                      onOpenSqlForTable(
-                        `-- 预览 ${rel.name} 前 100 行\nSELECT * FROM "${rel.name}" LIMIT 100;\n`,
-                        `query_${rel.name}.sql`,
-                      )
-                    }
-                  >
-                    SQL 查询前 100 行 →
-                  </button>
-                </div>
-              )}
+              <div className="pref-actions" style={{ marginTop: '8px' }}>
+                <button
+                  type="button"
+                  className="cdx-btn cdx-btn-sm"
+                  onClick={() => {
+                    setSample(undefined);
+                    setSampleError('');
+                    setTable(rel.name);
+                  }}
+                >
+                  预览前 100 行
+                </button>
+              </div>
             </div>
           ))}
         </div>
+      )}
+      {table && (
+        <Dialog open title={`${table} · 只读预览`} onClose={() => setTable('')}>
+          <small>{filePath} · 最多 100 行</small>
+          {sampleError ? (
+            <p role="alert">{sampleError}</p>
+          ) : sample ? (
+            <div className="ide-table-wrap">
+              <table className="bih-table">
+                <thead>
+                  <tr>
+                    {sample.columns.map((c, i) => (
+                      <th key={i}>{c}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {sample.rows.map((row, i) => (
+                    <tr key={i}>
+                      {row.map((cell, j) => (
+                        <td key={j}>{cell == null ? 'NULL' : String(cell)}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {!sample.rows.length && <small>表中暂无数据</small>}
+            </div>
+          ) : (
+            <small>正在读取…</small>
+          )}
+        </Dialog>
       )}
     </div>
   );

@@ -1,3 +1,4 @@
+import { Select as UiSelect, Checkbox } from '../components/ui';
 import { useEffect, useRef, useState } from 'react';
 import { confirmAction } from '../platform/bridge';
 import type { GlobalFilterSpec, WidgetSpec, QuerySpec, MeasureSpec, StaticFilterSpec } from '../types';
@@ -233,11 +234,11 @@ export function AddWidget({
       {kind === 'custom_component' && (
         <label className="prop">
           {componentIds.length ? '组件库' : '请先注册自定义组件'}
-          <select value={custom} onChange={(e) => setCustom(e.target.value)}>
+          <UiSelect value={custom} onChange={(e) => setCustom(e.target.value)}>
             {componentIds.map((c) => (
               <option key={c}>{c}</option>
             ))}
-          </select>
+          </UiSelect>
         </label>
       )}
       {error && <p role="alert">{error}</p>}
@@ -336,7 +337,8 @@ function Select({
 }) {
   const values = Array.from(new Set([...(value ? [String(value)] : []), ...options]));
   return (
-    <select
+    <UiSelect
+      searchable={values.length > 10}
       value={String(value ?? '')}
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
@@ -352,7 +354,7 @@ function Select({
           {o}
         </option>
       ))}
-    </select>
+    </UiSelect>
   );
 }
 type Line = { axis?: 'left' | 'right'; value: number; label?: string };
@@ -365,10 +367,10 @@ function LineEditor({ lines, save }: { lines: Line[]; save: (lines: Line[]) => v
         return (
           <div className="prop-group" key={i}>
             <div className="st-inline">
-              <select value={line.axis || 'left'} onChange={(e) => change({ axis: e.target.value as Line['axis'] })}>
+              <UiSelect value={line.axis || 'left'} onChange={(e) => change({ axis: e.target.value as Line['axis'] })}>
                 <option value="left">左轴</option>
                 <option value="right">右轴</option>
-              </select>
+              </UiSelect>
               <button onClick={() => save(lines.filter((_, n) => n !== i))}>移除</button>
             </div>
             <label>
@@ -410,7 +412,7 @@ function ControlEditor({ controls, save }: { controls: GlobalFilterSpec[]; save:
             </label>
             <label>
               类型
-              <select
+              <UiSelect
                 value={c.type}
                 onChange={(e) => change({ type: e.target.value as GlobalFilterSpec['type'], default: null })}
               >
@@ -418,19 +420,19 @@ function ControlEditor({ controls, save }: { controls: GlobalFilterSpec[]; save:
                 <option value="multi_select">多选</option>
                 <option value="toggle">切换</option>
                 <option value="date_range">日期范围</option>
-              </select>
+              </UiSelect>
             </label>
             {c.type === 'select' && (
               <label>
                 展示
-                <select
+                <UiSelect
                   value={c.display || 'auto'}
                   onChange={(e) => change({ display: e.target.value as GlobalFilterSpec['display'] })}
                 >
                   <option value="auto">自动</option>
                   <option value="pills">按钮</option>
                   <option value="dropdown">下拉</option>
-                </select>
+                </UiSelect>
               </label>
             )}
             {c.type !== 'date_range' && (
@@ -468,7 +470,7 @@ function ControlEditor({ controls, save }: { controls: GlobalFilterSpec[]; save:
             {c.type === 'select' || c.type === 'toggle' ? (
               <label>
                 默认值
-                <select
+                <UiSelect
                   value={String(c.default ?? '')}
                   onChange={(e) =>
                     change({ default: c.options?.find((o) => String(o.value) === e.target.value)?.value ?? null })
@@ -480,7 +482,7 @@ function ControlEditor({ controls, save }: { controls: GlobalFilterSpec[]; save:
                       {o.label}
                     </option>
                   ))}
-                </select>
+                </UiSelect>
               </label>
             ) : (
               <>
@@ -806,7 +808,7 @@ function Inspector({
         {options ? (
           <Select value={val} options={options} change={save} />
         ) : def.type === 'boolean' ? (
-          <input type="checkbox" checked={Boolean(val)} onChange={(e) => save(e.target.checked)} />
+          <Checkbox checked={Boolean(val)} onChange={(e) => save(e.target.checked)} />
         ) : k.endsWith('_field') ? (
           <Select options={cols} value={val} change={save} />
         ) : (
@@ -962,13 +964,13 @@ function Inspector({
           <>
             <label className="prop">
               组件类型
-              <select value={w.type} onChange={(e) => void convert(e.target.value).catch(failure)}>
+              <UiSelect value={w.type} onChange={(e) => void convert(e.target.value).catch(failure)}>
                 {Object.entries(names).map(([k, n]) => (
                   <option key={k} value={k} disabled={k === 'custom_component' && !componentIds.length}>
                     {n}
                   </option>
                 ))}
-              </select>
+              </UiSelect>
             </label>
             {!['echarts_custom', 'control_bar', 'reconcile_diff_card', 'lineage_graph'].includes(w.type) && (
               <QueryEditor

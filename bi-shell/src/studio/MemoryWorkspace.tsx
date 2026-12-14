@@ -1,3 +1,4 @@
+import { Select } from '../components/ui';
 import { useEffect, useState } from 'react';
 import type { MemorySearchHit, ProjectMemoryData } from '../types';
 import { path, request } from './canvasStore';
@@ -92,10 +93,10 @@ export function MemoryWorkspace({ projectId, memory, onRefresh, onDirtyChange }:
                   value={metric}
                   onChange={(e) => setMetric(e.target.value)}
                 />
-                <select aria-label="口径状态" value={status} onChange={(e) => setStatus(e.target.value)}>
+                <Select aria-label="口径状态" value={status} onChange={(e) => setStatus(e.target.value)}>
                   <option value="confirmed">已确认</option>
                   <option value="draft">待确认</option>
-                </select>
+                </Select>
               </div>
               <textarea
                 aria-label="计算公式"
@@ -167,7 +168,7 @@ export function MemoryWorkspace({ projectId, memory, onRefresh, onDirtyChange }:
               onChange={(e) => edit(e.target.value)}
             />
             <div className="st-inline">
-              <small>memory/MEMORY.md</small>
+              <small>项目记忆 · MEMORY.md</small>
               <button
                 className="cdx-btn cdx-btn-dark"
                 disabled={busy || notes === null || notes === memory.manual_notes}

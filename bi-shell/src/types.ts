@@ -199,6 +199,8 @@ export interface PublicLLMStatus {
     available: boolean;
     base_url: string;
     default_model: string;
+    selected_model?: string;
+    selected_protocol?: 'anthropic' | 'openai';
     key_hint: string;
     models: LLMModelOption[];
   };
@@ -542,7 +544,9 @@ export interface UIStateConfig {
   left_panel: 'files' | 'tables' | 'workspaces' | 'skills';
   left_open: boolean;
   left_width: number;
-  right_panel: 'agent' | 'patch' | 'proposals' | 'catalog' | 'properties';
+  preview_width?: number;
+  preview_open?: boolean;
+  right_panel: 'files' | 'data' | 'boards' | 'agent' | 'patch' | 'proposals' | 'catalog' | 'properties';
   right_open: boolean;
   right_width: number;
   last_project_id: string;

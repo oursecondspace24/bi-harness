@@ -22,7 +22,6 @@ import type {
 } from '../types';
 import {
   BoardDialog,
-  SessionList,
   models,
   type Board,
   type Mode,
@@ -30,12 +29,10 @@ import {
   type Session,
   type HarnessOverview,
 } from './Harness';
-import { StudioHome } from './StudioHome';
 import { StudioCanvas } from './StudioCanvas';
 import { WidgetInspector } from './WidgetInspector';
 import {
   checkDisk,
-  clearCanvas,
   initCanvas,
   mutate,
   refreshViews,
@@ -49,7 +46,6 @@ import {
 import {
   apiFetch,
   apiUrl,
-  confirmAction,
   confirmAppExitNative,
   reportDirty,
   unwatchFolders,
@@ -61,33 +57,41 @@ import {
 } from '../platform/bridge';
 import {
   IconClose,
-  IconCode,
   IconDatabase,
   IconFile,
-  IconGlobe,
   IconMore,
   IconPanelRight,
+  IconPanelLeft,
   IconSettings,
-  IconSparkles,
-  IconTable,
+  IconLayoutGrid,
+  IconLayers,
+  IconPlus,
+  IconRefresh,
+  IconFolder,
+  IconBrain,
 } from '../components/Icons';
 import { CatalogSidePanel } from './CatalogSidePanel';
 import { DataFilePreviewTab } from './DataFilePreviewTab';
 import { ExploreWorkbench } from './ExploreWorkbench';
 import { FolderPickerModal } from './FolderPickerModal';
 import {
-  LeftSidebar,
+  FilePanel,
   type DataDocSummary,
   type FileRootTree,
   type FileTreeNode,
   type RecentWorkspaceEntry,
-} from './LeftSidebar';
+} from './FilePanel';
 import { MemoryWorkspace } from './MemoryWorkspace';
 import { NativeDialog } from './NativeDialog';
-import { NewWorkspaceModal } from './NewWorkspaceModal';
 import { SmartFilePreviewTab } from './SmartFilePreviewTab';
 import { StreamingChatPanel } from './StreamingChatPanel';
 import { UnifiedSettingsModal } from './UnifiedSettingsModal';
+
+import { ContextBar, Glyph, ProjectNav, type NavProject } from './ProjectNav';
+import { ProjectDialogs, type ProjectAction } from './ProjectDialogs';
+import { BoardPanel, DataPanel, BlankBoard } from './BoardPanel';
+import { Dropdown, Select, Checkbox, Toast } from '../components/ui';
+import './shell.css';
 
 const CodeEditorTab = lazy(() => import('./CodeEditorTab').then((m) => ({ default: m.CodeEditorTab })));
 
@@ -98,6 +102,7 @@ interface OpenDynamicTab {
   label: string;
   draftContent?: string;
   isNewUnsaved?: boolean;
+  filePreview?: boolean;
 }
 
 interface ProjectOverviewResponse extends HarnessOverview {
@@ -110,6 +115,8 @@ interface ProjectOverviewResponse extends HarnessOverview {
   extra_dirs?: string[];
   layout?: string;
   initialized?: boolean;
+  legacy_page_available?: boolean;
+  standalone?: boolean;
   state: {
     project_id: string;
     title: string;
@@ -160,14 +167,16 @@ interface MaterializeRowSpec {
 const DEFAULT_UI_STATE: UIStateConfig = {
   left_panel: 'files',
   left_open: true,
-  left_width: 268,
-  right_panel: 'agent',
-  right_open: true,
-  right_width: 420,
+  left_width: 254,
+  preview_open: false,
+  preview_width: 668,
+  right_panel: 'files',
+  right_open: false,
+  right_width: 312,
   last_project_id: '',
 };
 
-const UI_STATE_STORAGE_KEY = 'bih_studio_2_layout';
+const UI_STATE_STORAGE_KEY = 'bih_studio_31_layout';
 
 function loadCachedUiState(): UIStateConfig {
   try {
@@ -183,13 +192,27 @@ export function StudioApp() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [overview, setOverview] = useState<ProjectOverviewResponse | null>(null);
-  const sid = useRef('default'),
+  const draftSession = useRef<Partial<Session>>({});
+  const [chatEpoch, setChatEpoch] = useState(0);
+  // Journal writes must resolve in the same order as user actions. In particular,
+  // sending immediately after switching model must use that model.
+  const writes = useRef<Promise<void>>(Promise.resolve());
+  const enqueueWrite = useCallback((write: () => Promise<void>) => {
+    const next = writes.current.catch(() => {}).then(write);
+    writes.current = next;
+    // Only callers already waiting for this operation should receive its failure.
+    void next.catch(() => {
+      if (writes.current === next) writes.current = Promise.resolve();
+    });
+    return next;
+  }, []);
+  const sid = useRef('new'),
     did = useRef('');
   const [dialog, boardDialog] = useState<'create' | Board>();
   const [documentAction, setDocumentAction] = useState<'save' | 'refresh'>();
   const [providerList, providers] = useState<Provider[]>([]);
   const [temporary, setTemporary] = useState<Record<string, Mode | undefined>>({});
-  const [workspaceTab, setWorkspaceTab] = useState<'explore' | 'bi' | 'memory'>('explore');
+  const [workspaceTab, setWorkspaceTab] = useState<'explore' | 'bi' | 'memory'>('bi');
   const currentPid = useRef<string | null>(null);
   const switching = useRef(0),
     overviewSeq = useRef(0),
@@ -199,7 +222,10 @@ export function StudioApp() {
     started = useRef(false);
   const [opening, setOpening] = useState(false);
   const [width, setWidth] = useState(window.innerWidth);
-  const [menu, setMenu] = useState(false);
+  const [bootError, setBootError] = useState('');
+  const [defaultRoot, setDefaultRoot] = useState('');
+  const [showNav, setShowNav] = useState(false);
+  const [projectAction, setProjectAction] = useState<ProjectAction>();
   const canvasPage = useCanvas((s) => s.page),
     history = useCanvas((s) => s.history),
     focus = useCanvas((s) => s.focus),
@@ -223,16 +249,18 @@ export function StudioApp() {
   const [fileTree, setFileTree] = useState<FileTreeNode[]>([]);
   const [fileRoots, setFileRoots] = useState<FileRootTree[]>([]);
   const [dynamicTabs, setDynamicTabs] = useState<OpenDynamicTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string>('explore');
+  const [activeTabId, setActiveTabId] = useState<string>('bi');
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('.settings-page,dialog[open]')) return;
       if (e.key === 'Escape') {
-        setMenu(false);
+        setShowNav(false);
         if (!document.querySelector('dialog[open]')) setCanvas({ focus: false });
       }
       if (
         (e.metaKey || e.ctrlKey) &&
         e.key.toLowerCase() === 'z' &&
+        uiState.preview_open &&
         activeTabId === 'bi' &&
         !(e.target as HTMLElement)?.closest('input,textarea,select,[contenteditable],dialog')
       ) {
@@ -242,9 +270,8 @@ export function StudioApp() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeTabId, busy, history]);
+  }, [activeTabId, busy, history, uiState.preview_open]);
   const [dirtyFiles, setDirtyFiles] = useState<Record<string, boolean>>({});
-  const [tabMenuOpen, setTabMenuOpen] = useState(false);
 
   // Background jobs across all projects
   const [allJobs, setAllJobs] = useState<AgentJobSummary[]>([]);
@@ -252,9 +279,9 @@ export function StudioApp() {
 
   // Modals & Guard Dialogs
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
-  const [newWsModalOpen, setNewWsModalOpen] = useState(false);
+  const [matError, setMatError] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsSection, setSettingsSection] = useState<'llm' | 'general' | 'skills_mcp'>('llm');
+  const [settingsSection, setSettingsSection] = useState<'llm' | 'layout'>('layout');
   const [materializeModalOpen, setMaterializeModalOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [guardDialog, setGuardDialog] = useState<{
@@ -310,32 +337,6 @@ export function StudioApp() {
     window.setTimeout(() => setBgToast((cur) => (cur === msg ? null : cur)), 4200);
   }, []);
 
-  // Load persisted UI state from backend ~/.bi-harness/ui_state.json on startup
-  useEffect(() => {
-    void (async () => {
-      try {
-        const r = await apiFetch('/api/ui-state');
-        if (r.ok) {
-          const d = await r.json();
-          if (d.ui_state) {
-            setUiState((prev) => {
-              const merged = { ...prev, ...d.ui_state };
-              if (merged.right_panel === 'patch' || merged.right_panel === 'properties') merged.right_panel = 'agent';
-              try {
-                localStorage.setItem(UI_STATE_STORAGE_KEY, JSON.stringify(merged));
-              } catch {
-                // ignore
-              }
-              return merged;
-            });
-          }
-        }
-      } catch {
-        // ignore
-      }
-    })();
-  }, []);
-
   const loadJobs = useCallback(async () => {
     try {
       const r = await apiFetch('/api/agent/jobs');
@@ -348,41 +349,21 @@ export function StudioApp() {
     }
   }, []);
 
-  const loadLlmStatus = useCallback(async () => {
-    try {
-      const r = await apiFetch('/api/llm/config');
-      if (r.ok) setLlmStatus(await r.json());
-    } catch {
-      // ignore
-    }
-  }, []);
-
   useEffect(() => {
     let current = true;
     if (!settingsOpen)
       void request<{ providers: Provider[] }>('/api/llm/providers')
         .then((d) => {
-          if (current) providers(d.providers);
+          if (current) providers(d.providers || []);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (current) showToast('读取模型列表失败，请在设置中重试。');
+        });
     return () => {
       current = false;
     };
-  }, [settingsOpen, llmStatus]);
-  const quickModelOptions = useMemo(() => {
-    if (providerList.length) return models(providerList);
-    const seen = new Set<string>();
-    const list: Array<{ id: string; label: string }> = [];
-    const add = (id: string, label?: string) => {
-      if (!id || seen.has(id)) return;
-      seen.add(id);
-      list.push({ id, label: label || id });
-    };
-    if (llmStatus?.model) add(llmStatus.model);
-    for (const m of llmStatus?.claude_code.models || []) add(m.id, m.label);
-    for (const cm of llmStatus?.manual.custom_models || []) add(cm, `${cm} (自定义)`);
-    return list;
-  }, [llmStatus, providerList]);
+  }, [settingsOpen, showToast]);
+  const quickModelOptions = useMemo(() => models(providerList), [providerList]);
 
   const loadRecentWorkspaces = useCallback(async () => {
     try {
@@ -393,8 +374,11 @@ export function StudioApp() {
     }
   }, []);
 
+  const showFiles = uiState.right_open && uiState.right_panel === 'files';
+  const filesVisible = useRef(showFiles);
+  filesVisible.current = showFiles;
   const loadFileTree = useCallback(async (projectId: string) => {
-    if (projectId !== currentPid.current) return;
+    if (!filesVisible.current || projectId !== currentPid.current) return;
     const seq = ++treeSeq.current;
     try {
       const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files/tree`);
@@ -409,6 +393,9 @@ export function StudioApp() {
     }
   }, []);
 
+  useEffect(() => {
+    if (selectedProjectId && showFiles) void loadFileTree(selectedProjectId);
+  }, [selectedProjectId, showFiles, loadFileTree]);
   const loadProjects = useCallback(async () => {
     const r = await apiFetch('/api/projects');
     if (r.ok) setProjects((await r.json()).projects || []);
@@ -433,19 +420,32 @@ export function StudioApp() {
       // A late response must not overwrite a newer explicit selection (or vice versa).
       const seq = select ? ++selectionSeq.current : ++overviewSeq.current;
       const docSeq = documentsSeq.current;
-      const target = select?.document ?? (enter ? '' : did.current),
-        session = select?.session ?? (enter ? 'default' : sid.current);
-      const data = await request<ProjectOverviewResponse>(`${path(projectId, target)}/overview?session_id=${session}`);
+      const session = select?.session ?? (enter ? 'new' : sid.current);
+      // An existing conversation owns its binding. A blank chat has only a local draft.
+      const target = select?.document ?? (!enter && !select?.session && session === 'new' ? did.current : '');
+      const data = await request<ProjectOverviewResponse>(
+        `${path(projectId, target)}/overview?session_id=${encodeURIComponent(session)}`,
+      );
       if (
         nav !== switching.current ||
         (!enter && (projectId !== currentPid.current || seq !== (select ? selectionSeq.current : overviewSeq.current)))
       )
         return;
-      if (enter || select) {
-        overviewSeq.current++;
+      const navigating = enter || !!select?.session;
+      if (enter || select) overviewSeq.current++;
+      if (navigating) {
+        draftSession.current = {};
         sid.current = session;
-        did.current = target;
+        setChatEpoch((epoch) => epoch + 1);
+        setShowNav(false);
+        setCanvas({ target: null, selected: null, focus: false });
+        setAgentDraftPrompt(null);
+        setWorkspaceTab('bi');
+        setActiveTabId('bi');
       }
+      did.current = data.document_id || '';
+      if (session === 'new')
+        data.session = { ...data.session, ...draftSession.current, session_id: 'new', document_id: did.current };
       if (enter) {
         selectionSeq.current++;
         documentsSeq.current++;
@@ -459,11 +459,7 @@ export function StudioApp() {
         setFileRoots([]);
         setAgentDraftPrompt(null);
         setExportResult(null);
-        const tab = data.state.phase === 'phase_2_modeling' && data.page ? 'bi' : 'explore';
-        setWorkspaceTab(tab);
-        setActiveTabId('chat');
-        updateUiState({ last_project_id: projectId, right_panel: 'agent', left_open: true, left_panel: 'files' });
-        void loadFileTree(projectId);
+        if (!data.standalone) updateUiState({ last_project_id: projectId });
       }
       if (data.catalog?.custom_themes) registerCustomThemes(data.catalog.custom_themes);
       if (data.llm_status) setLlmStatus(data.llm_status);
@@ -493,17 +489,21 @@ export function StudioApp() {
       }
       return true;
     },
-    [loadFileTree, updateUiState, showToast],
+    [updateUiState, showToast],
   );
   const enterWorkspace = useCallback(
     async (resolve: () => Promise<string>, session?: string) => {
       const nav = ++switching.current;
+      setBootError('');
       setOpening(true);
       try {
         const pid = await resolve();
         if (nav === switching.current) await loadProjectOverview(pid, false, true, nav, false, { session });
       } catch (e) {
-        if (nav === switching.current) showToast(`打开失败：${String(e)}`);
+        if (nav === switching.current) {
+          if (!currentPid.current) setBootError(String(e));
+          else showToast(`打开失败：${String(e)}`);
+        }
       } finally {
         if (nav === switching.current) setOpening(false);
       }
@@ -569,14 +569,6 @@ export function StudioApp() {
     [enterWorkspace],
   );
 
-  const openProject = useCallback(
-    (pid: string) => {
-      if (pid === selectedProjectId) return;
-      guardSwitchWorkspace(() => openProjectDirect(pid));
-    },
-    [selectedProjectId, guardSwitchWorkspace, openProjectDirect],
-  );
-
   const handleTriggerOpenFolder = useCallback(async () => {
     const res = await openFolderDialogNative();
     if (res === '__WEB_PICKER__') {
@@ -586,53 +578,108 @@ export function StudioApp() {
     }
   }, [guardSwitchWorkspace, openLocalFolder]);
 
-  useEffect(() => {
-    if (activeTabId !== 'chat' && width - uiState.right_width - uiState.left_width < 660) {
-      updateUiState({ left_open: false });
-    }
-  }, [activeTabId]);
   const changeDocument = useCallback(
-    async (id: string) => {
-      const pid = currentPid.current;
+    async (id: string, reveal = true) => {
+      const pid = currentPid.current,
+        session = sid.current,
+        nav = switching.current;
       if (!pid) return;
+      const valid = () => nav === switching.current && pid === currentPid.current && sid.current === session;
       try {
-        if (id === did.current) selectionSeq.current++;
-        else if (!(await loadProjectOverview(pid, true, false, switching.current, false, { document: id }))) return;
-        setActiveTabId('bi');
-        setWorkspaceTab('bi');
-        updateUiState({
-          right_panel: 'agent',
-          right_open: true,
-          ...(window.innerWidth < 1360 ? { left_open: false } : {}),
+        await enqueueWrite(async () => {
+          if (!valid()) return;
+          if (id !== did.current) {
+            if (!(await settleCanvas()) || !valid()) throw Error('请先处理未同步的看板修改。');
+            if (session !== 'new') await request(`${path(pid)}/sessions/${session}`, 'PATCH', { document_id: id });
+            if (!valid() || !(await loadProjectOverview(pid, true, false, nav, false, { document: id }))) return;
+            if (session === 'new') draftSession.current.document_id = id;
+          }
+          if (!valid()) return;
+          if (reveal) {
+            setActiveTabId('bi');
+            setWorkspaceTab('bi');
+            updateUiState({ preview_open: !!id, ...(window.innerWidth < 1130 ? { right_open: false } : {}) });
+          }
         });
       } catch (e) {
-        if (pid === currentPid.current) showToast(String(e));
+        if (valid()) showToast(String(e));
       }
     },
-    [loadProjectOverview, updateUiState, showToast],
+    [loadProjectOverview, enqueueWrite, showToast, updateUiState],
   );
+  const creatingDraft = useRef<Promise<string> | null>(null);
+  // A job updates its own journal before emitting document_created. Never write a
+  // replayed SSE id back: another window or a later turn may already have unbound it.
+  const revealAgentDocument = async (id: string) => {
+    const pid = selectedProjectId,
+      session = sid.current,
+      nav = switching.current;
+    if (!pid || session === 'new' || session !== overview?.session.session_id) return;
+    try {
+      await writes.current;
+      if (nav !== switching.current || id === did.current) return;
+      if ((await loadProjectOverview(pid, true, false, nav, false, {})) && did.current === id) {
+        setActiveTabId('bi');
+        setWorkspaceTab('bi');
+        updateUiState({ preview_open: true, ...(window.innerWidth < 1130 ? { right_open: false } : {}) });
+      }
+    } catch (e) {
+      if (nav === switching.current) showToast(String(e));
+    }
+  };
+  const ensureDraft = useCallback(async (): Promise<string> => {
+    if (did.current) return did.current;
+    const pid = currentPid.current,
+      session = sid.current,
+      nav = switching.current;
+    if (!pid) throw Error('请先打开一个项目');
+    if (creatingDraft.current) return creatingDraft.current;
+    const task = async () => {
+      const d = await request<Board>(path(pid) + '/documents', 'POST', { title: '未命名看板', datasets: [] });
+      if (nav !== switching.current || pid !== currentPid.current || sid.current !== session || did.current)
+        throw Error('会话或看板已切换，请重新选择。');
+      await changeDocument(d.document_id, false);
+      if (did.current !== d.document_id) throw Error('无法绑定看板，请重新选择。');
+      return d.document_id;
+    };
+    try {
+      return await (creatingDraft.current = task());
+    } finally {
+      creatingDraft.current = null;
+    }
+  }, [changeDocument]);
   const openBoard = useCallback(
     async (file?: string, inProject = false) => {
-      try {
-        if (!file) {
-          if (getConnectionSync().isTauri) {
+      if (!file && !getConnectionSync().isTauri) {
+        setProjectAction(inProject ? 'open-board' : 'open-standalone');
+        return;
+      }
+      const pid = currentPid.current,
+        session = sid.current;
+      const run = async () => {
+        try {
+          if (!file) {
             const { open } = await import('@tauri-apps/plugin-dialog');
             file =
               (await open({ multiple: false, filters: [{ name: 'BI Harness', extensions: ['bihx'] }] })) || undefined;
-          } else file = window.prompt('本地 .bihx 文件路径') || undefined;
+          }
+          if (!file) return;
+          const result = await request<{ project_id: string; document_id: string }>('/api/documents/open', 'POST', {
+            path: file,
+            project_id: inProject ? pid : undefined,
+          });
+          if (currentPid.current !== pid || sid.current !== session) return;
+          if (result.project_id !== pid) await openProjectDirect(result.project_id);
+          if (currentPid.current === result.project_id) await changeDocument(result.document_id);
+        } catch (e) {
+          if (!currentPid.current) setBootError(String(e));
+          else showToast(String(e));
         }
-        if (!file) return;
-        const result = await request<{ project_id: string; document_id: string }>('/api/documents/open', 'POST', {
-          path: file,
-          project_id: inProject ? currentPid.current : undefined,
-        });
-        if (result.project_id !== currentPid.current) await openProjectDirect(result.project_id);
-        if (currentPid.current === result.project_id) await changeDocument(result.document_id);
-      } catch (e) {
-        showToast(String(e));
-      }
+      };
+      if (!inProject && pid) guardSwitchWorkspace(run);
+      else await run();
     },
-    [changeDocument, openProjectDirect, showToast],
+    [changeDocument, openProjectDirect, guardSwitchWorkspace, showToast],
   );
   const readDocuments = useCallback(async (pid: string) => {
     const seq = ++documentsSeq.current;
@@ -713,7 +760,7 @@ export function StudioApp() {
     [selectedProjectId, board, documentAction, dialog, readDocuments, recordDocument, showToast],
   );
   useEffect(() => {
-    if (activeTabId !== 'bi' || !board) return;
+    if (settingsOpen || !uiState.preview_open || activeTabId !== 'bi' || !board) return;
     const save = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 's') return;
       e.preventDefault();
@@ -722,50 +769,115 @@ export function StudioApp() {
     };
     window.addEventListener('keydown', save);
     return () => window.removeEventListener('keydown', save);
-  }, [activeTabId, board, fileAction]);
-  const switchSession = async (s: string) => {
+  }, [activeTabId, board, fileAction, uiState.preview_open, settingsOpen]);
+  const switchSession = async (session: string) => {
     const pid = currentPid.current;
-    if (!pid) return;
+    if (!pid || (sid.current === session && session !== 'new')) {
+      setShowNav(false);
+      return;
+    }
+    const nav = ++switching.current;
     try {
-      if (!(await loadProjectOverview(pid, true, false, switching.current, false, { session: s }))) return;
-      setCanvas({ target: null, selected: null, focus: false });
-      setAgentDraftPrompt(null);
-      setActiveTabId('chat');
-      updateUiState({ right_panel: 'agent' });
+      await writes.current.catch(() => {});
+      if (session === 'new') setTemporary((t) => ({ ...t, [pid + ':new']: undefined }));
+      await loadProjectOverview(pid, true, false, nav, false, { session, document: '' });
     } catch (e) {
       if (pid === currentPid.current) showToast(String(e));
     }
   };
+  const selectSession = (pid: string, s = 'new') => {
+    if (pid === selectedProjectId) void switchSession(s);
+    else guardSwitchWorkspace(() => openProjectDirect(pid, s));
+  };
+  const patchSession = async (pid: string, s: string, patch: Partial<Session>) => {
+    if (s === 'new') {
+      draftSession.current = { ...draftSession.current, ...patch };
+      setOverview((o) =>
+        o?.project_id === pid && o.session.session_id === s ? { ...o, session: { ...o.session, ...patch } } : o,
+      );
+      return;
+    }
+    await enqueueWrite(async () => {
+      const value = await request<Session>(path(pid) + '/sessions/' + s, 'PATCH', patch);
+      if (pid === currentPid.current) {
+        overviewSeq.current++;
+        setOverview((o) =>
+          o?.project_id === pid
+            ? {
+                ...o,
+                session: o.session.session_id === s ? value : o.session,
+                sessions: o.sessions.map((row) => (row.session_id === s ? value : row)),
+              }
+            : o,
+        );
+      } else void loadJobs();
+    });
+    if (pid === currentPid.current) {
+      if (patch.archived && sid.current === s) await switchSession('new');
+      else if (patch.pinned !== undefined || patch.archived !== undefined) await loadProjectOverview(pid);
+    }
+  };
   const editSession = async (s: string, patch: Partial<Session>) => {
-    const pid = currentPid.current;
-    if (!pid) return;
+    if (!selectedProjectId) return;
     try {
-      await request(path(pid) + '/sessions/' + s, 'PATCH', patch);
-      await loadProjectOverview(pid);
+      await patchSession(selectedProjectId, s, patch);
     } catch (e) {
       showToast(String(e));
     }
   };
-  const openRunningJob = (job: AgentJobSummary) => {
-    const session = job.session_id || 'default';
-    if (job.project_id === selectedProjectId) void switchSession(session);
-    else guardSwitchWorkspace(() => openProjectDirect(job.project_id, session));
+  const firstSend = async () => {
+    const pid = currentPid.current,
+      nav = switching.current;
+    if (!pid || sid.current !== 'new') throw Error('当前会话已切换');
+    const session = await request<Session>(path(pid) + '/sessions', 'POST', {
+      ...draftSession.current,
+      document_id: did.current,
+    });
+    if (nav !== switching.current || pid !== currentPid.current || sid.current !== 'new') throw Error('当前会话已切换');
+    overviewSeq.current++;
+    selectionSeq.current++;
+    sid.current = session.session_id;
+    draftSession.current = {};
+    setTemporary((t) => ({ ...t, [pid + ':' + session.session_id]: t[pid + ':new'], [pid + ':new']: undefined }));
+    setOverview((o) => (o?.project_id === pid ? { ...o, session } : o));
+    return session.session_id;
   };
-  // Initial load
+  const bootstrap = useCallback(async () => {
+    setBootError('');
+    setOpening(true);
+    const explicit = getConnectionSync().initialFolder;
+    try {
+      const data = await request<{
+        project_id: string;
+        initial_folder?: string;
+        default_root: string;
+        ui_state: Partial<UIStateConfig>;
+        recent: RecentWorkspaceEntry[];
+        warning?: string;
+      }>(explicit ? '/api/studio/bootstrap?explicit=true' : '/api/studio/bootstrap', 'POST', {});
+      const initial = explicit || data.initial_folder;
+      setDefaultRoot(data.default_root || '');
+      setRecentWorkspaces(data.recent || []);
+      setUiState({ ...DEFAULT_UI_STATE, ...data.ui_state });
+      if (data.warning) showToast(data.warning);
+      if (initial?.toLowerCase().endsWith('.bihx')) await openBoard(initial);
+      else if (initial) await openLocalFolder(initial);
+      else if (data.project_id) await openProjectDirect(data.project_id);
+      else setBootError(data.warning || '请选择可用的项目文件夹');
+    } catch (e) {
+      setBootError(String(e));
+    } finally {
+      setOpening(false);
+    }
+  }, [openBoard, openLocalFolder, openProjectDirect, showToast]);
   useEffect(() => {
     if (started.current) return;
     started.current = true;
     void loadProjects();
-    void loadRecentWorkspaces();
     void loadProposals();
-    void loadLlmStatus();
     void loadJobs();
-    const initialFolder = getConnectionSync().initialFolder;
-    if (initialFolder) {
-      if (initialFolder.toLowerCase().endsWith('.bihx')) void openBoard(initialFolder);
-      else void openLocalFolder(initialFolder, false);
-    }
-  }, [loadProjects, loadRecentWorkspaces, loadProposals, loadLlmStatus, loadJobs, openLocalFolder]);
+    void bootstrap();
+  }, [loadProjects, loadProposals, loadJobs, bootstrap]);
 
   useEffect(() => {
     void reportDirty(Object.keys(dirtyFiles).filter((f) => dirtyFiles[f]));
@@ -893,6 +1005,7 @@ export function StudioApp() {
           ev.type === 'page_initialized'
         )
           return;
+        if (ev.payload?.document_id && ev.payload.document_id !== did.current) return;
         if (ev.type === 'workspace_opened') void loadRecentWorkspaces();
         if (ev.type.startsWith('proposal_')) void loadProposals();
         if (ev.type === 'project_created') void loadProjects();
@@ -923,20 +1036,22 @@ export function StudioApp() {
   ]);
 
   // Left & Right Sidebar Drag Resize
-  const startDragResize = (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
+  const startDragResize = (side: 'left' | 'right' | 'preview', e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     const startX = e.clientX;
-    const startW = side === 'left' ? uiState.left_width : uiState.right_width;
+    const startW = side === 'left' ? uiState.left_width : side === 'preview' ? previewWidth : uiState.right_width;
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
     const onMove = (ev: PointerEvent) => {
       const dx = ev.clientX - startX;
       if (side === 'left') {
-        const nextW = Math.max(200, Math.min(440, startW + dx));
+        const nextW = Math.max(200, Math.min(460, startW + dx));
         updateUiState({ left_width: Math.round(nextW), left_open: true });
+      } else if (side === 'preview') {
+        updateUiState({ preview_width: Math.round(Math.max(360, Math.min(window.innerWidth - 350, startW - dx))) });
       } else {
-        const nextW = Math.max(320, Math.min(600, startW - dx));
+        const nextW = Math.max(300, Math.min(620, startW - dx));
         updateUiState({ right_width: Math.round(nextW), right_open: true });
       }
     };
@@ -945,20 +1060,27 @@ export function StudioApp() {
       document.body.style.userSelect = '';
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
-  // Dual Sidecar Rail Toggles (click active = collapse; click inactive = switch & expand)
-  const handleLeftRailClick = (panel: UIStateConfig['left_panel']) => {
-    if (uiState.left_open && uiState.left_panel === panel) {
-      updateUiState({ left_open: false });
-    } else {
-      updateUiState({ left_panel: panel, left_open: true });
+  const showPreview = (tab: string) => {
+    if (tab === 'bi' || tab === 'explore' || tab === 'memory') setWorkspaceTab(tab);
+    setActiveTabId(tab);
+    updateUiState({ preview_open: true, ...(window.innerWidth < 1130 ? { right_open: false } : {}) });
+    setShowNav(false);
+  };
+  const explore = async () => {
+    try {
+      await ensureDraft();
+      showPreview('explore');
+    } catch (e) {
+      showToast(String(e));
     }
   };
-
   // Smart File Opening (routes .duckdb & .html cleanly instead of raw binary/14MB editor!)
   const handleOpenFileNode = (node: FileTreeNode) => {
     const ext = (node.ext || `.${node.name.split('.').pop() || ''}`).toLowerCase();
@@ -973,7 +1095,7 @@ export function StudioApp() {
         ? prev
         : [...prev, { id: tabId, kind: tabKind, path: node.path, label: node.name }],
     );
-    setActiveTabId(tabId);
+    showPreview(tabId);
   };
 
   const handleCreateNewFile = async (relPath: string) => {
@@ -1003,7 +1125,7 @@ export function StudioApp() {
           ? prev
           : [...prev, { id: tabId, kind: 'code', path: clean, label: clean.split('/').pop() || clean }],
       );
-      setActiveTabId(tabId);
+      showPreview(tabId);
     }
   };
 
@@ -1015,6 +1137,7 @@ export function StudioApp() {
       body: JSON.stringify({ path: relPath.replace(/^\/+/, '') }),
     });
     if (r.ok) await loadFileTree(selectedProjectId);
+    else showToast((await r.json()).message || '新建目录失败');
   };
 
   const handleAddExtraDir = async (dirPath: string) => {
@@ -1028,22 +1151,22 @@ export function StudioApp() {
     if (r.ok) {
       await loadProjectOverview(selectedProjectId, true, false);
       await loadFileTree(selectedProjectId);
-      showToast(`已挂载目录：${dirPath.split('/').pop()}`);
-    }
+      showToast(`已添加目录：${dirPath.split(/[/\\]/).pop()}`);
+    } else showToast((await r.json()).message || '添加目录失败');
   };
 
-  const handleOpenSqlTabWithContent = (sql: string, suggestedName: string) => {
+  const handleOpenSqlTabWithContent = (sql: string, suggestedName: string, filePreview = false) => {
     const path = `scripts/${suggestedName}`;
     const tabId = `code:${path}`;
     if (dynamicTabs.some((t) => t.id === tabId)) {
-      setActiveTabId(tabId);
+      showPreview(tabId);
       return;
     }
     setDynamicTabs((prev) => [
       ...prev,
-      { id: tabId, kind: 'code', path, label: suggestedName, draftContent: sql, isNewUnsaved: true },
+      { id: tabId, kind: 'code', path, label: suggestedName, draftContent: sql, isNewUnsaved: true, filePreview },
     ]);
-    setActiveTabId(tabId);
+    showPreview(tabId);
   };
 
   const handleDirtyChange = useCallback((path: string, isDirty: boolean) => {
@@ -1077,12 +1200,10 @@ export function StudioApp() {
   };
 
   const handleCloseOtherTabs = () => {
-    setTabMenuOpen(false);
     setDynamicTabs((prev) => prev.filter((t) => t.id === activeTabId || dirtyFiles[t.path]));
   };
 
   const handleCloseAllFileTabs = () => {
-    setTabMenuOpen(false);
     const hasDirty = dynamicTabs.some((t) => dirtyFiles[t.path]);
     if (hasDirty) {
       setGuardDialog({
@@ -1109,12 +1230,14 @@ export function StudioApp() {
     permission_mode?: Mode | 'inherit';
   }) => {
     if (!selectedProjectId) return;
-    await apiFetch(`/api/projects/${encodeURIComponent(selectedProjectId)}/settings`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    await loadProjectOverview(selectedProjectId, true, false);
+    try {
+      await enqueueWrite(async () => {
+        await request(path(selectedProjectId) + '/settings', 'POST', patch);
+        await loadProjectOverview(selectedProjectId, true, false);
+      });
+    } catch (e) {
+      showToast(String(e));
+    }
   };
 
   const handleLiveCanvasRefresh = useCallback(
@@ -1132,21 +1255,10 @@ export function StudioApp() {
   };
   const reference = (w: WidgetSpec) => {
     setCanvas({ target: w.id, selected: w.id });
-    updateUiState({ right_panel: 'agent', right_open: true });
+    setCanvas({ focus: false });
+    if (window.innerWidth < 810) updateUiState({ preview_open: false, right_open: false });
     requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.cdx-composer-input')?.focus());
   };
-  const leave = () =>
-    guardSwitchWorkspace(() => {
-      currentPid.current = null;
-      switching.current++;
-      clearCanvas();
-      setDynamicTabs([]);
-      setDirtyFiles({});
-      setOverview(null);
-      setSelectedProjectId(null);
-      void loadProjects();
-      void loadRecentWorkspaces();
-    });
   const openMaterializeWizard = () => {
     if (!overview) return;
     const rows: MaterializeRowSpec[] = [];
@@ -1183,6 +1295,7 @@ export function StudioApp() {
       }
       setGateDecisionsText(JSON.stringify(dec, null, 2));
     }
+    setMatError('');
     setMaterializeModalOpen(true);
   };
 
@@ -1192,7 +1305,7 @@ export function StudioApp() {
     try {
       parsedDecisions = JSON.parse(gateDecisionsText || '{}');
     } catch {
-      alert('决策 JSON 格式有误，请检查。');
+      setMatError('决策 JSON 格式有误，请检查。');
       return;
     }
     setMatBusy(true);
@@ -1200,13 +1313,13 @@ export function StudioApp() {
       const specs = matRows
         .filter((r) => r.checked)
         .map((r) => ({ source_id: r.source_id, sheet: r.sheet, table_name: r.table_name, mode: r.mode }));
-      const r = await apiFetch(`/api/projects/${encodeURIComponent(selectedProjectId)}/materialize`, {
+      const r = await apiFetch(`${path(selectedProjectId, did.current)}/materialize`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ specs, unlock_phase_2: unlockPhase2, decisions: parsedDecisions, note: gateNote }),
       });
       if (!r.ok) {
-        alert((await r.json()).message || '建表失败');
+        setMatError((await r.json()).message || '建表失败');
         return;
       }
       setMaterializeModalOpen(false);
@@ -1216,6 +1329,8 @@ export function StudioApp() {
         setWorkspaceTab('bi');
         setActiveTabId('bi');
       }
+    } catch (e) {
+      setMatError(String(e));
     } finally {
       setMatBusy(false);
     }
@@ -1237,16 +1352,6 @@ export function StudioApp() {
     if (currentPid.current !== selectedProjectId) return;
     setCanvas({ target: null });
     await loadProjectOverview(selectedProjectId, true, false);
-  };
-
-  const createCanvas = async () => {
-    if (!selectedProjectId) return;
-    try {
-      await request(`${path(selectedProjectId)}/canvas/create`, 'POST');
-      await loadProjectOverview(selectedProjectId, true);
-    } catch (e) {
-      showToast(String(e));
-    }
   };
 
   const handleExport = async () => {
@@ -1293,213 +1398,103 @@ export function StudioApp() {
     return map;
   }, [overview?.catalog?.components]);
 
-  const runningGlobalJobs = allJobs.filter(
-    (j) => j.status === 'running' || j.status === 'waiting_approval' || j.status === 'waiting_user',
+  const runningGlobalJobs = useMemo(
+    () => allJobs.filter((j) => ['running', 'waiting_approval', 'waiting_user'].includes(j.status)),
+    [allJobs],
   );
-
-  const chat = activeTabId === 'chat';
-  const rightWidth = chat
-    ? 0
-    : uiState.right_open && !focus
-      ? Math.min(uiState.right_width, Math.max(340, width - 818))
-      : 0;
-  const overlay = uiState.left_open && width - rightWidth - uiState.left_width < 660;
-  const rightPanel = chat ? 'agent' : uiState.right_panel === 'patch' ? 'agent' : uiState.right_panel;
-  const homeSettings = () => {
-    setSettingsSection('llm');
-    setSettingsOpen(true);
-  };
   const job = allJobs.find((j) => j.project_id === selectedProjectId && j.session_id === overview?.session.session_id);
   const sessionKey = selectedProjectId + ':' + overview?.session.session_id;
   const currentMode = temporary[sessionKey] || overview?.permission || 'strict';
+  const navProjects = useMemo(() => {
+    const list = new Map<string, NavProject>();
+    for (const w of recentWorkspaces)
+      if (w.exists !== false) list.set(w.folder_id, { id: w.folder_id, title: w.name, folder: w.path });
+    for (const p of projects) if (!list.has(p.project_id)) list.set(p.project_id, { id: p.project_id, title: p.title });
+    if (overview)
+      list.set(overview.project_id, {
+        id: overview.project_id,
+        title: overview.state.title || overview.project_id,
+        folder: overview.folder_path,
+      });
+    return Array.from(list.values());
+  }, [projects, recentWorkspaces, overview?.project_id, overview?.state.title, overview?.folder_path]);
+  const navActions = {
+    projects: navProjects,
+    current: selectedProjectId || '',
+    onManage: () => setProjectAction('manage'),
+    onNewProject: () => guardSwitchWorkspace(() => setProjectAction('create')),
+    onOpenFolder: () => void handleTriggerOpenFolder(),
+    select: selectSession,
+  };
+  const settings = () => {
+    setSettingsSection('layout');
+    setSettingsOpen(true);
+  };
+  const newBoard = () => boardDialog('create');
+  const pickBoard = () => void openBoard(undefined, true);
+  const rightPanel = uiState.right_panel === 'agent' || uiState.right_panel === 'patch' ? 'files' : uiState.right_panel;
+  const showPanel = (right_panel: UIStateConfig['right_panel']) => {
+    setShowNav(false);
+    setCanvas({ focus: false });
+    updateUiState({ right_open: true, right_panel });
+  };
+  const preview = !!uiState.preview_open || focus;
+  const stacked = preview && width < 790;
+  const right = uiState.right_open && !focus;
+  const overlayTools = right && width - uiState.right_width < (preview ? 810 : 416);
+  const toolsWidth = right && !overlayTools ? uiState.right_width : 0;
+  const compact = width - toolsWidth - uiState.left_width < (preview ? 805 : 404);
+  const left = (compact ? showNav : uiState.left_open) && !focus;
+  const leftWidth = left && !compact ? uiState.left_width : 0;
+  const previewWidth =
+    focus || stacked
+      ? width
+      : Math.max(360, Math.min(uiState.preview_width || 668, width - leftWidth - toolsWidth - 395));
+  const toggleNav = () => {
+    if (compact) setShowNav(!showNav);
+    else updateUiState({ left_open: !uiState.left_open });
+  };
+  const hidePreview = () => {
+    setCanvas({ focus: false });
+    updateUiState({ preview_open: false });
+  };
+  const activeFile = dynamicTabs.find((t) => t.id === activeTabId);
+  const split = (side: 'left' | 'right' | 'preview', label: string) => (
+    <div
+      className="hs-splitter"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      onPointerDown={(e) => startDragResize(side, e)}
+    />
+  );
+  const openExport = () => {
+    if (!exportBusy) setExportResult(null);
+    setExportModalOpen(true);
+  };
+  const tools = [
+    ['boards', '看板', IconLayoutGrid],
+    ['files', '文件', IconFolder],
+    ['data', '数据与视图', IconDatabase],
+    ['properties', '组件属性', IconSettings],
+    ['catalog', '组件库', IconLayers],
+  ] as const;
   return (
-    <div className={`cdx-app-root ${chat ? 'hs-chat' : ''} ${focus ? 'st-focus' : ''} ${overlay ? 'st-overlay' : ''}`}>
-      <header className="cdx-topbar">
-        <div className="cdx-topbar-left">
-          <button className="cdx-brand-btn" onClick={leave} title="项目首页">
-            <span className="cdx-brand-mark">
-              <svg
-                width="17"
-                height="17"
-                viewBox="0 0 20 20"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="3"
-                strokeLinecap="round"
-              >
-                <path d="M4 15V9 M10 15V4 M16 15V7" />
-              </svg>
-            </span>
-            {!focus && <span>BI Harness</span>}
-          </button>
-          {overview && (
-            <>
-              <span className="cdx-sep-slash">/</span>
-              <select
-                value={overview.project_id}
-                aria-label="快速切换项目"
-                className="cdx-ws-switcher"
-                onChange={(e) => openProject(e.target.value)}
-              >
-                {!projects.some((p) => p.project_id === overview.project_id) && (
-                  <option value={overview.project_id}>{overview.state.title}</option>
-                )}
-                {projects.map((p) => (
-                  <option key={p.project_id} value={p.project_id}>
-                    {p.title || p.project_id}
-                  </option>
-                ))}
-              </select>
-              <span className="sync-state" role="status">
-                <i className={`cdx-sse-dot ${sseConnected ? 'online' : 'offline'}`} />
-                {busy || documentAction
-                  ? documentAction === 'refresh'
-                    ? '更新快照中'
-                    : documentAction === 'save'
-                      ? '保存中'
-                      : '同步草稿中'
-                  : !sseConnected
-                    ? '重连中'
-                    : Object.values(dirtyFiles).some(Boolean) || board?.dirty
-                      ? '有未保存更改'
-                      : '已连接'}
-              </span>
-            </>
-          )}
-        </div>
-        <div className="cdx-topbar-right">
-          {overview && !focus && (
-            <>
-              {board && activeTabId === 'bi' && (
-                <>
-                  <button
-                    className="cdx-btn"
-                    title="保存看板 (Ctrl/⌘+S)"
-                    disabled={!!documentAction}
-                    onClick={() => void fileAction('save')}
-                  >
-                    保存{board.dirty ? ' •' : ''}
-                  </button>
-                  {board.can_refresh && (
-                    <button className="cdx-btn" disabled={!!documentAction} onClick={() => void fileAction('refresh')}>
-                      刷新数据
-                    </button>
-                  )}
-                </>
-              )}
-              {runningGlobalJobs.length > 0 && (
-                <button className="cdx-btn cdx-btn-sm" onClick={() => handleLeftRailClick('workspaces')}>
-                  {runningGlobalJobs.length} 个任务
-                </button>
-              )}
-              {canvasPage && activeTabId === 'bi' && (
-                <>
-                  <button
-                    className="cdx-icon-ghost"
-                    title="撤销 ⌘Z"
-                    disabled={!history.undo || !!busy}
-                    onClick={() => void restore()}
-                  >
-                    ↶
-                  </button>
-                  <button
-                    className="cdx-icon-ghost"
-                    title="重做 ⇧⌘Z"
-                    disabled={!history.redo || !!busy}
-                    onClick={() => void restore(true)}
-                  >
-                    ↷
-                  </button>
-                  <button className="cdx-btn cdx-btn-sm" onClick={() => setCanvas({ focus: true })}>
-                    预览
-                  </button>
-                </>
-              )}
-              {canvasPage && (
-                <button
-                  className="cdx-btn cdx-btn-dark cdx-btn-sm"
-                  onClick={() => {
-                    if (!exportBusy) setExportResult(null);
-                    setExportModalOpen(true);
-                  }}
-                >
-                  导出 HTML
-                </button>
-              )}
-              <button
-                className="cdx-icon-ghost"
-                aria-label="切换右侧边栏"
-                onClick={() => updateUiState({ right_open: !uiState.right_open })}
-              >
-                <IconPanelRight />
-              </button>
-              <div
-                className="st-menu-wrap"
-                onBlur={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget)) setMenu(false);
-                }}
-              >
-                <button className="cdx-icon-ghost" aria-label="更多操作" onClick={() => setMenu(!menu)}>
-                  <IconMore />
-                </button>
-                {menu && (
-                  <div className="st-menu" onClick={() => setMenu(false)}>
-                    {board && activeTabId === 'bi' && (
-                      <button
-                        title="Ctrl/⌘+Shift+S"
-                        disabled={!!documentAction}
-                        onClick={() => void fileAction('saveAs')}
-                      >
-                        看板另存为…
-                      </button>
-                    )}
-                    <button onClick={() => setNewWsModalOpen(true)}>新建项目</button>
-                    <button onClick={() => void handleTriggerOpenFolder()}>打开目录</button>
-                    {overview.folder_path && (
-                      <button onClick={() => void openFolderInNewWindow(overview.folder_path!)}>在新窗口打开</button>
-                    )}
-                    <button onClick={openMaterializeWizard}>建表与刷新</button>
-                    <button onClick={() => updateUiState({ right_panel: 'catalog', right_open: true })}>
-                      主题与组件库
-                    </button>
-                    <button onClick={() => updateUiState({ right_panel: 'proposals', right_open: true })}>
-                      共享审批 · {pendingProposals.length}
-                    </button>
-                    <button onClick={homeSettings}>设置</button>
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-          {focus && (
-            <button className="cdx-btn" onClick={() => setCanvas({ focus: false })}>
-              退出预览 · Esc
-            </button>
-          )}
-          {!overview && (
-            <button aria-label="设置" className="cdx-icon-ghost" onClick={homeSettings}>
-              <IconSettings />
-            </button>
-          )}
-        </div>
-      </header>
+    <div className={`cdx-app-root hs-shell ${focus ? 'st-focus' : ''}`}>
       {opening && (
         <div className="st-opening" role="status">
           正在打开项目…
         </div>
       )}
       {(bgToast || notice) && (
-        <div role="alert" className="cdx-floating-toast">
+        <Toast
+          onClose={() => {
+            setCanvas({ notice: '' });
+            setBgToast(null);
+          }}
+        >
           {notice || bgToast}
-          <button
-            onClick={() => {
-              setCanvas({ notice: '' });
-              setBgToast(null);
-            }}
-          >
-            ×
-          </button>
-        </div>
+        </Toast>
       )}
       <NativeDialog open={!!conflict} title="组件已在其他窗口更新" onClose={() => setCanvas({ conflict: undefined })}>
         {conflict && (
@@ -1512,449 +1507,166 @@ export function StudioApp() {
           </>
         )}
       </NativeDialog>
-      {!selectedProjectId || !overview ? (
-        <StudioHome
-          projects={projects}
-          recent={recentWorkspaces}
-          jobs={runningGlobalJobs}
-          open={openProject}
-          openJob={openRunningJob}
-          folder={(fp) => (fp ? void openLocalFolder(fp) : void handleTriggerOpenFolder())}
-          create={() => setNewWsModalOpen(true)}
-          openBoard={() => void openBoard()}
-          settings={homeSettings}
-        />
-      ) : (
-        /* 3-Column Fixed 100vh IDE Workbench */
-        <div className="cdx-workbench" key={overview.project_id}>
-          {overlay && (
-            <button
-              aria-label="收起资源"
-              className="resource-shade"
-              onClick={() => updateUiState({ left_open: false })}
-            />
-          )}
-          {/* Left Sidecar */}
-          <LeftSidebar
-            sessions={
-              <SessionList
-                info={overview}
-                project={overview.project_id}
-                select={switchSession}
-                edit={editSession}
-                openDoc={changeDocument}
-                createBoard={() => boardDialog('create')}
-                running={runningGlobalJobs
-                  .filter((j) => j.project_id === selectedProjectId)
-                  .map((j) => j.session_id || 'default')}
-              />
-            }
-            projectId={overview.project_id}
-            folderPath={overview.folder_path}
-            extraDirs={overview.extra_dirs || []}
-            layout={overview.layout}
-            initialized={overview.initialized}
-            inheritGlobalCalibers={overview.state.inherit_global_calibers ?? true}
-            activePanel={uiState.left_panel}
-            open={uiState.left_open}
-            width={uiState.left_width}
-            fileRoots={fileRoots}
-            fileTree={fileTree}
-            relations={overview.relations || []}
-            views={(overview.views || []).map((v) => ({ view_name: v.view_name || v.view }))}
-            dataDocs={overview.data_docs || []}
-            skills={overview.skills || []}
-            projects={projects}
-            recentWorkspaces={recentWorkspaces}
-            allJobs={allJobs}
-            openJob={openRunningJob}
-            activeFilePath={activeTabId.includes(':') ? activeTabId.split(':').slice(1).join(':') : null}
-            onChangePanel={handleLeftRailClick}
-            onRefreshTree={() => {
-              void loadFileTree(overview.project_id);
-              void loadProjectOverview(overview.project_id, true, false);
-            }}
-            onOpenFile={(node) => {
-              if (node.path.toLowerCase().endsWith('.bihx')) void openBoard(node.path, true);
-              else handleOpenFileNode(node);
-              if (overlay) updateUiState({ left_open: false });
-            }}
-            onCreateNewFile={handleCreateNewFile}
-            onCreateNewFolder={handleCreateNewFolder}
-            onAddExtraDir={handleAddExtraDir}
-            onQueryRelation={(relName) =>
-              handleOpenSqlTabWithContent(
-                `-- 查询 ${relName} 前 100 行\nSELECT * FROM "${relName}" LIMIT 100;\n`,
-                `preview_${relName}.sql`,
-              )
-            }
-            onToggleInheritGlobal={(next) => void handleUpdateFolderSettings({ inherit_global_calibers: next })}
-            onSwitchProject={openProject}
-            onOpenFolderPath={(fp) => guardSwitchWorkspace(() => openLocalFolder(fp, false))}
-            onOpenNewWorkspaceModal={() => setNewWsModalOpen(true)}
-            onOpenUnifiedSettings={(sec) => {
-              setSettingsSection(sec || 'llm');
-              setSettingsOpen(true);
-            }}
-            onOpenMemoryTab={() => {
-              setWorkspaceTab('memory');
-              setActiveTabId('memory');
-            }}
+
+      <div className="hs-layout" hidden={settingsOpen} inert={settingsOpen}>
+        {left && compact && <button className="hs-shade" aria-label="关闭项目菜单" onClick={() => setShowNav(false)} />}
+        <aside
+          className={`hs-project-pane ${compact ? 'hs-overlay' : ''}`}
+          hidden={!left}
+          style={{ width: uiState.left_width }}
+        >
+          <ProjectNav
+            {...navActions}
+            sessions={overview?.sessions || []}
+            sid={overview?.session.session_id || 'new'}
+            jobs={runningGlobalJobs}
+            edit={patchSession}
+            onError={showToast}
+            onSettings={settings}
+            onClose={toggleNav}
           />
-
-          {/* Draggable Left Splitter */}
-          {uiState.left_open && !overlay && (
-            <div
-              className="cdx-splitter"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="拖动调节左侧栏宽度"
-              onPointerDown={(e) => startDragResize('left', e)}
-            />
-          )}
-
-          {/* Center Pane: Fixed Two-Segment Tab Bar + Sole Vertically Scrolling Main Canvas */}
-          <div className="cdx-center-col" hidden={chat}>
-            <div className="cdx-two-seg-tabbar" role="tablist" aria-label="核心视图与打开的文件标签页">
-              {/* Segment 1: Pinned Core Views — NEVER Scrolls Off-Screen! */}
-              <div className="cdx-tabs-pinned">
-                <button
-                  className="cdx-core-pill"
-                  onClick={() => {
-                    setActiveTabId('chat');
-                    setCanvas({ focus: false });
-                  }}
-                >
-                  会话
+        </aside>
+        {left && !compact && split('left', '拖动调节项目栏宽度')}
+        {!selectedProjectId || !overview ? (
+          <div className="hs-loading">
+            {bootError && (
+              <div role="alert">
+                <h3>无法打开项目</h3>
+                <p>{bootError}</p>
+                <button className="cdx-btn" onClick={() => void bootstrap()}>
+                  重试
                 </button>
-                <button
-                  type="button"
-                  id="tab-explore"
-                  role="tab"
-                  aria-selected={activeTabId === 'explore'}
-                  className={`cdx-core-pill ${activeTabId === 'explore' ? 'active' : ''}`}
-                  onClick={() => {
-                    setWorkspaceTab('explore');
-                    setActiveTabId('explore');
-                  }}
-                >
-                  探查
-                  <span className="cdx-tab-cnt">{overview.explore_cards.length}</span>
+                <button className="cdx-btn" onClick={navActions.onOpenFolder}>
+                  打开文件夹
                 </button>
-                <button
-                  type="button"
-                  id="tab-bi"
-                  role="tab"
-                  aria-selected={activeTabId === 'bi'}
-                  className={`cdx-core-pill ${activeTabId === 'bi' ? 'active' : ''}`}
-                  onClick={() => {
-                    setWorkspaceTab('bi');
-                    setActiveTabId('bi');
-                  }}
-                >
-                  看板
-                  <span className="cdx-tab-cnt">{canvasPage?.widgets?.length || 0}</span>
-                </button>
-                <button
-                  type="button"
-                  id="tab-memory"
-                  role="tab"
-                  aria-selected={activeTabId === 'memory'}
-                  className={`cdx-core-pill ${activeTabId === 'memory' ? 'active' : ''}`}
-                  onClick={() => {
-                    setWorkspaceTab('memory');
-                    setActiveTabId('memory');
-                  }}
-                >
-                  口径
-                  <span className="cdx-tab-cnt">{overview.memory?.calibers?.length || 0}</span>
+                <button className="cdx-btn" onClick={navActions.onManage}>
+                  更改默认项目
                 </button>
               </div>
-
-              {/* Segment 2: Independent Horizontal Scrolling File Tabs */}
-              <div className="cdx-tabs-files">
-                {dynamicTabs.map((t) => {
-                  const isDirty = Boolean(dirtyFiles[t.path]);
-                  return (
-                    <div key={t.id} className={`cdx-file-tab ${activeTabId === t.id ? 'active' : ''}`}>
-                      <button
-                        type="button"
-                        className="cdx-file-tab-btn"
-                        onClick={() => setActiveTabId(t.id)}
-                        title={t.path}
-                      >
-                        {t.kind === 'data' ? (
-                          <IconTable size={13} />
-                        ) : t.kind === 'db' ? (
-                          <IconDatabase size={13} />
-                        ) : t.kind === 'html' ? (
-                          <IconGlobe size={13} />
-                        ) : t.path.endsWith('.sql') || t.path.endsWith('.py') ? (
-                          <IconCode size={13} />
-                        ) : (
-                          <IconFile size={13} />
-                        )}
-                        <span>{t.label}</span>
-                        {isDirty && <span className="cdx-dirty-dot" title="未保存" />}
-                      </button>
-                      <button
-                        type="button"
-                        className="cdx-file-tab-close"
-                        aria-label={`关闭 ${t.label}`}
-                        onClick={() => handleCloseDynamicTab(t)}
-                      >
-                        <IconClose size={11} />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {dynamicTabs.length > 0 && (
-                <div className="cdx-tab-menu-wrap">
-                  <button
-                    type="button"
-                    className="cdx-icon-ghost"
-                    title="文件标签操作"
-                    aria-label="文件标签菜单"
-                    onClick={() => setTabMenuOpen((v) => !v)}
-                  >
-                    <IconMore size={14} />
-                  </button>
-                  {tabMenuOpen && (
-                    <div className="cdx-tab-dropdown">
-                      <button type="button" onClick={handleCloseOtherTabs}>
-                        关闭其他文件标签
-                      </button>
-                      <button type="button" onClick={handleCloseAllFileTabs}>
-                        关闭全部文件标签
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Sole Vertically Scrolling Center Viewport */}
-            <main className="cdx-center-scroll">
-              {activeTabId === 'explore' && (
-                <div role="tabpanel" aria-labelledby="tab-explore">
-                  <ExploreWorkbench
-                    projectId={overview.project_id}
-                    phase={overview.state.phase}
-                    themeId={(canvasPage?.theme || 'exec_brief') as ThemeId}
-                    sources={overview.sources || []}
-                    assets={overview.assets || []}
-                    imageTags={overview.image_tags || {}}
-                    cards={overview.explore_cards || []}
-                    onRefresh={async () => {
-                      await loadProjectOverview(overview.project_id);
-                    }}
-                    onOpenMaterializeWizard={openMaterializeWizard}
-                  />
-                </div>
-              )}
-
-              {activeTabId === 'bi' && (
-                <div role="tabpanel" aria-labelledby="tab-bi">
-                  {!focus && (
-                    <div className="board-tabs">
-                      <button data-active={!board} onClick={() => void changeDocument('')}>
-                        项目页面
-                      </button>
-                      {overview.documents.map((d) => (
-                        <button
-                          key={d.document_id}
-                          data-active={d.document_id === overview.document_id}
-                          onClick={() => void changeDocument(d.document_id)}
-                        >
-                          {d.title}
-                          {d.dirty ? ' •' : ''}
-                        </button>
-                      ))}
-                      <button onClick={() => boardDialog('create')}>＋ 新建</button>
-                      <button onClick={() => void openBoard(undefined, true)}>打开…</button>
-                    </div>
-                  )}
-                  {!board && overview.state.phase !== 'phase_2_modeling' && (
-                    <div style={{ maxWidth: '1360px', margin: '14px auto 0', padding: '0 20px' }}>
-                      <div className="gate-banner">
-                        <div>
-                          <strong>当前项目尚未解锁 BI 正式建表阶段</strong>
-                          <div style={{ fontSize: '12.5px', marginTop: '4px' }}>
-                            请先在「探查画布」或左侧文件树完成数据探查，确认后点击右侧按钮建表并解锁 BI 阶段。
-                          </div>
-                        </div>
-                        <button type="button" className="cdx-btn cdx-btn-dark" onClick={openMaterializeWizard}>
-                          建表并解锁 BI
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {overview.patch_lock && !focus && (
-                    <div className="st-lock">
-                      旧版编辑锁 · {overview.patch_lock.target_widget_id}
-                      {!runningGlobalJobs.some((j) => j.project_id === selectedProjectId) && (
-                        <button className="cdx-btn" onClick={() => void handleReleasePatch()}>
-                          解除旧版编辑锁
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {canvasPage ? (
-                    <StudioCanvas
-                      key={overview.document_id}
-                      inspect={inspect}
-                      reference={reference}
-                      catalog={() => updateUiState({ right_panel: 'catalog', right_open: true })}
-                      tree={overview.metric_tree}
-                      custom={customComponentsMap}
-                      lock={overview.patch_lock?.target_widget_id}
-                    />
-                  ) : (
-                    <div className="bih-page-container">
-                      <div className="bih-section-card">
-                        <h2>开始制作第一张看板</h2>
-                        {overview.state.phase === 'phase_2_modeling' && (
-                          <button className="cdx-btn cdx-btn-dark" onClick={() => void createCanvas()}>
-                            创建空白看板
-                          </button>
-                        )}
-                        <p style={{ color: 'var(--bih-text-muted)' }}>
-                          已建物理表/视图：
-                          {overview.relations.map((r) => `${r.name}(${r.kind})`).join('、') ||
-                            '暂无（点击左侧数据文件可一键建表）'}
-                          。在右侧会话中输入需求或 <code>/plan</code> 即可实时生成并渲染看板。
-                        </p>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {overview.memory && (
-                <div role="tabpanel" hidden={activeTabId !== 'memory'} aria-labelledby="tab-memory">
-                  <MemoryWorkspace
-                    projectId={overview.project_id}
-                    memory={overview.memory}
-                    onDirtyChange={handleDirtyChange}
-                    onRefresh={async () => {
-                      await loadProjectOverview(overview.project_id);
-                    }}
-                  />
-                </div>
-              )}
-
-              {dynamicTabs.map((tab) => {
-                if (tab.kind !== 'code' && activeTabId !== tab.id) return null;
-                if (tab.kind === 'data') {
-                  return (
-                    <DataFilePreviewTab
-                      key={tab.id}
-                      projectId={overview.project_id}
-                      filePath={tab.path}
-                      onMaterialized={() => {
-                        void loadProjectOverview(overview.project_id, true, false);
-                        void loadFileTree(overview.project_id);
-                      }}
-                      onOpenSqlForFile={handleOpenSqlTabWithContent}
-                    />
-                  );
-                }
-                if (tab.kind === 'db' || tab.kind === 'html') {
-                  return (
-                    <SmartFilePreviewTab
-                      key={tab.id}
-                      projectId={overview.project_id}
-                      filePath={tab.path}
-                      kind={tab.kind}
-                      onOpenSqlForTable={handleOpenSqlTabWithContent}
-                    />
-                  );
-                }
-                return (
-                  <div key={tab.id} hidden={activeTabId !== tab.id} className="editor-host">
-                    <Suspense fallback={<div className="st-empty">正在加载编辑器…</div>}>
-                      <CodeEditorTab
-                        projectId={overview.project_id}
-                        filePath={tab.path}
-                        initialDraftContent={tab.draftContent}
-                        isNewUnsaved={tab.isNewUnsaved}
-                        darkTheme={false}
-                        onDirtyChange={handleDirtyChange}
-                        onSaved={(savedPath) => {
-                          setDynamicTabs((prev) =>
-                            prev.map((x) => (x.id === tab.id ? { ...x, isNewUnsaved: false, path: savedPath } : x)),
-                          );
-                          void loadFileTree(overview.project_id);
-                        }}
-                        onPinnedExploreCard={() => void loadProjectOverview(overview.project_id, true, false)}
-                        onRelationsMutated={() => {
-                          refreshViews();
-                          void loadProjectOverview(overview.project_id, true, false);
-                        }}
-                      />
-                    </Suspense>
-                  </div>
-                );
-              })}
-            </main>
+            )}
           </div>
-
-          {/* Draggable Right Splitter */}
-          {uiState.right_open && !chat && (
-            <div
-              className="cdx-splitter"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="拖动调节右侧栏宽度"
-              onPointerDown={(e) => startDragResize('right', e)}
-            />
-          )}
-
-          {/* Conversation and property inspector */}
-          <aside
-            className="cdx-right-shell"
-            style={{ width: rightWidth }}
-            hidden={!rightWidth && !chat}
-            aria-label="协作与组件属性"
-          >
-            <div className="cdx-side-body">
-              {chat ? (
-                <div className="panel-switch hs-header">
-                  <b>{overview.session.title}</b>
-                  <span />
-                  <button onClick={() => setActiveTabId('explore')}>探查</button>
-                  <button onClick={() => setActiveTabId('bi')}>看板</button>
-                  <button onClick={() => boardDialog('create')}>＋ 新建看板</button>
-                </div>
-              ) : (
-                <div className="panel-switch">
-                  <button aria-pressed={rightPanel === 'agent'} onClick={() => updateUiState({ right_panel: 'agent' })}>
-                    <IconSparkles />
-                    助手{job?.status === 'waiting_user' ? ' · 待回答' : ''}
+        ) : (
+          <>
+            <section className="hs-chat" hidden={focus || stacked} aria-label="聊天">
+              <header className="hs-pane-head hs-chat-head">
+                {(!left || compact) && (
+                  <button className="hs-icon" onClick={toggleNav} title="展开项目栏">
+                    <IconPanelLeft size={18} />
                   </button>
-                  <button
-                    aria-pressed={rightPanel === 'properties'}
-                    onClick={() => updateUiState({ right_panel: 'properties' })}
+                )}
+                <span className="hs-chat-title" title={overview.session.title}>
+                  {overview.session.session_id === 'new' ? '新聊天' : overview.session.title}
+                </span>
+                {!sseConnected && (
+                  <span className="hs-disconnected" role="status">
+                    重连中
+                  </span>
+                )}
+                {runningGlobalJobs.length > 0 && (
+                  <Dropdown
+                    title="查看运行中的任务"
+                    label={
+                      <>
+                        <i className="hs-running" />
+                        {runningGlobalJobs.length}
+                      </>
+                    }
+                    className="hs-task-button"
                   >
-                    属性
+                    {runningGlobalJobs.map((j) => (
+                      <button key={j.job_id} onClick={() => selectSession(j.project_id, j.session_id || 'default')}>
+                        {j.project_title} · {j.user_message}
+                      </button>
+                    ))}
+                  </Dropdown>
+                )}
+                <button
+                  className="hs-icon"
+                  aria-pressed={preview}
+                  title={preview ? '收起预览' : '展开预览'}
+                  onClick={() => (preview ? hidePreview() : showPreview(activeTabId))}
+                >
+                  <IconLayoutGrid size={18} />
+                </button>
+                <button
+                  className="hs-icon"
+                  title={right ? '收起资源栏' : '展开资源栏'}
+                  aria-pressed={right}
+                  onClick={() => updateUiState({ right_open: !right })}
+                >
+                  <IconPanelRight size={18} />
+                </button>
+                <Dropdown title="更多操作" className="hs-icon" label={<IconMore size={18} />}>
+                  <button onClick={newBoard}>
+                    <IconPlus />
+                    新建看板
                   </button>
-                  <span />
-                  <button title="设置" onClick={homeSettings}>
+                  <button onClick={pickBoard}>
+                    <IconFolder />
+                    打开看板…
+                  </button>
+                  <button onClick={() => void openBoard()}>
+                    <IconFile />
+                    独立打开 .bihx…
+                  </button>
+                  <button onClick={() => showPanel('boards')}>
+                    <IconLayoutGrid />
+                    项目看板
+                  </button>
+                  <button onClick={() => showPanel('files')}>
+                    <IconFolder />
+                    文件
+                  </button>
+                  <button onClick={() => showPanel('data')}>
+                    <IconDatabase />
+                    数据与视图
+                  </button>
+                  <button onClick={() => void explore()}>
+                    <IconDatabase />
+                    数据探查
+                  </button>
+                  <button onClick={() => showPreview('memory')}>
+                    <IconBrain />
+                    记忆与口径
+                  </button>
+                  <button onClick={() => showPanel('proposals')}>共享审批 · {pendingProposals.length}</button>
+                  <button onClick={() => showPanel('catalog')}>主题与组件库</button>
+                  <button onClick={navActions.onManage}>管理项目目录</button>
+                  {overview.folder_path && !overview.standalone && (
+                    <button onClick={() => void openFolderInNewWindow(overview.folder_path!)}>在新窗口打开</button>
+                  )}
+                  <button onClick={settings}>
                     <IconSettings />
+                    设置
                   </button>
-                </div>
-              )}
-              <div className="agent-host" hidden={rightPanel !== 'agent'}>
+                </Dropdown>
+              </header>
+              <div className="agent-host">
                 <StreamingChatPanel
-                  key={sessionKey}
+                  key={selectedProjectId + ':' + chatEpoch}
+                  skills={overview.skills}
+                  onFirstSend={firstSend}
+                  onBeforeSend={() => writes.current}
+                  contextBar={
+                    <ContextBar
+                      {...navActions}
+                      fixed={overview.session.session_id !== 'new'}
+                      extra={overview.extra_dirs || []}
+                      board={board}
+                      documents={overview.documents}
+                      changeBoard={changeDocument}
+                      newBoard={newBoard}
+                      openBoard={pickBoard}
+                    />
+                  }
+                  onNewBoard={newBoard}
+                  onOpenBoard={pickBoard}
+                  onOpenFiles={() => showPanel('files')}
                   session={overview.session}
                   projectMode={overview.state.permission_mode}
                   queued={overview.queued}
                   documentId={overview.document_id}
-                  onBoard={changeDocument}
+                  onBoard={revealAgentDocument}
                   onSession={(patch) => void editSession(overview.session.session_id, patch)}
                   sourceLabel={
                     temporary[sessionKey] ? '会话' : overview.permission_source === 'project' ? '项目' : '全局'
@@ -1985,118 +1697,456 @@ export function StudioApp() {
                   }}
                 />
               </div>
-              {rightPanel === 'properties' && (
-                <WidgetInspector
-                  key={overview.document_id}
-                  componentIds={Object.keys(customComponentsMap)}
-                  reference={reference}
-                  relations={overview.relations.map((r) => r.name)}
-                />
-              )}
-              {uiState.right_panel === 'proposals' && (
-                <div className="cdx-sidepanel-inner">
-                  <div className="cdx-sidepanel-head">
-                    <span>共享记忆审批 ({pendingProposals.length})</span>
-                  </div>
-                  <div
-                    className="cdx-sidepanel-scroll"
-                    style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}
-                  >
-                    {proposals.length === 0 ? (
-                      <div className="cdx-empty-card">
-                        暂无待审批草案。可在「记忆口径」晋升口径，或由助手执行 <code>context_propose</code> 提交。
-                      </div>
-                    ) : (
-                      proposals.map((prop) => (
-                        <div key={prop.proposal_id} className="cdx-cat-card">
-                          <div className="cdx-cat-card-top">
-                            <strong>{prop.title}</strong>
-                            <span className="cdx-cat-badge">{prop.status}</span>
-                          </div>
-                          <pre
-                            style={{
-                              margin: '4px 0',
-                              fontSize: '11px',
-                              whiteSpace: 'pre-wrap',
-                              maxHeight: '140px',
-                              overflow: 'auto',
-                              color: '#3f3f46',
-                            }}
-                          >
-                            {prop.content}
-                          </pre>
-                          {prop.status === 'pending' && (
-                            <div style={{ display: 'flex', gap: '6px' }}>
-                              <button
-                                type="button"
-                                className="cdx-btn cdx-btn-dark cdx-btn-sm"
-                                onClick={() => void handleProposalAction(prop.proposal_id, 'approve')}
-                              >
-                                合入 shared/
-                              </button>
-                              <button
-                                type="button"
-                                className="cdx-btn cdx-btn-sm"
-                                onClick={() => void handleProposalAction(prop.proposal_id, 'reject')}
-                              >
-                                驳回
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      ))
+            </section>
+            {preview && !stacked && !focus && split('preview', '拖动调节预览宽度')}
+            <section
+              className="cdx-center-col hs-preview"
+              aria-label="预览"
+              hidden={!preview}
+              style={{ width: previewWidth }}
+            >
+              <header className="hs-pane-head hs-preview-head">
+                <Dropdown
+                  className="hs-preview-name"
+                  title="切换预览内容"
+                  align="start"
+                  label={
+                    <>
+                      <span>
+                        {activeFile?.label ||
+                          (activeTabId === 'bi'
+                            ? board?.title || '看板'
+                            : activeTabId === 'memory'
+                              ? '记忆与口径'
+                              : '数据探查')}
+                      </span>
+                      <Glyph name="down" />
+                    </>
+                  }
+                >
+                  <button onClick={() => showPreview('bi')}>
+                    <IconLayoutGrid />
+                    当前看板
+                  </button>
+                  <button onClick={() => showPanel('boards')}>选择看板…</button>
+                  <button onClick={() => void explore()}>数据探查</button>
+                  <button onClick={() => showPreview('memory')}>记忆与口径</button>
+                  <button onClick={() => showPanel('files')}>文件</button>
+                  <button onClick={() => showPanel('data')}>数据与视图</button>
+                </Dropdown>
+                <span className="hs-spacer" />
+                {activeTabId === 'bi' && canvasPage && (
+                  <>
+                    {!focus && (
+                      <>
+                        <button
+                          className="hs-icon hs-history"
+                          title="撤销 ⌘Z"
+                          disabled={!history.undo || !!busy}
+                          onClick={() => void restore()}
+                        >
+                          ↶
+                        </button>
+                        <button
+                          className="hs-icon hs-history"
+                          title="重做 ⇧⌘Z"
+                          disabled={!history.redo || !!busy}
+                          onClick={() => void restore(true)}
+                        >
+                          ↷
+                        </button>
+                      </>
                     )}
-                  </div>
+                    {board && (
+                      <button
+                        className="hs-save"
+                        title="保存看板 (Ctrl/⌘+S)"
+                        disabled={!!documentAction}
+                        onClick={() => void fileAction('save')}
+                      >
+                        <Glyph name="save" />
+                        {documentAction === 'save' ? '保存中' : board.dirty ? '保存 •' : '保存'}
+                      </button>
+                    )}
+                  </>
+                )}
+                <Dropdown title="预览操作" className="hs-icon" label={<IconMore />}>
+                  {board && (
+                    <>
+                      <button
+                        title="Ctrl/⌘+Shift+S"
+                        disabled={!!documentAction}
+                        onClick={() => void fileAction('saveAs')}
+                      >
+                        看板另存为…
+                      </button>
+                      {board.can_refresh && (
+                        <button disabled={!!documentAction} onClick={() => void fileAction('refresh')}>
+                          <IconRefresh />
+                          刷新数据
+                        </button>
+                      )}
+                      <button onClick={() => showPanel('data')}>数据与视图</button>
+                      <button onClick={openMaterializeWizard}>导入数据</button>
+                    </>
+                  )}
+                  {canvasPage && <button onClick={openExport}>导出 HTML</button>}
+                  <button onClick={newBoard}>新建看板</button>
+                  <button onClick={pickBoard}>打开看板…</button>
+                  {board && <button onClick={() => void changeDocument('')}>解除看板绑定</button>}
+                  {dynamicTabs.length > 0 && (
+                    <>
+                      <button onClick={handleCloseOtherTabs}>关闭其他已保存标签</button>
+                      <button onClick={handleCloseAllFileTabs}>关闭全部文件标签</button>
+                    </>
+                  )}
+                </Dropdown>
+                <button
+                  className="hs-icon"
+                  title={focus ? '退出全屏 · Esc' : '全屏预览'}
+                  onClick={() => setCanvas({ focus: !focus })}
+                >
+                  <Glyph name={focus ? 'restore' : 'expand'} />
+                </button>
+                <button className="hs-icon" title="关闭预览" onClick={hidePreview}>
+                  <IconClose size={18} />
+                </button>
+              </header>
+              {!focus && dynamicTabs.length > 0 && (
+                <div className="hs-file-tabs" role="tablist" aria-label="已打开的文件">
+                  <button role="tab" aria-selected={activeTabId === 'bi'} onClick={() => showPreview('bi')}>
+                    {board?.title || '看板'}
+                  </button>
+                  {dynamicTabs.map((t) => (
+                    <div key={t.id} data-selected={activeTabId === t.id}>
+                      <button
+                        role="tab"
+                        aria-selected={activeTabId === t.id}
+                        title={t.path}
+                        onClick={() => showPreview(t.id)}
+                      >
+                        {t.label}
+                        {dirtyFiles[t.path] ? ' •' : ''}
+                      </button>
+                      <button title={`关闭 ${t.label}`} onClick={() => handleCloseDynamicTab(t)}>
+                        <IconClose size={12} />
+                      </button>
+                    </div>
+                  ))}
                 </div>
               )}
+              <main className="cdx-center-scroll">
+                {activeTabId === 'explore' && (
+                  <div role="tabpanel" aria-label="数据探查">
+                    <ExploreWorkbench
+                      key={overview.document_id}
+                      documentId={overview.document_id}
+                      projectId={overview.project_id}
+                      phase={overview.state.phase}
+                      themeId={(canvasPage?.theme || 'exec_brief') as ThemeId}
+                      sources={overview.sources || []}
+                      assets={overview.assets || []}
+                      imageTags={overview.image_tags || {}}
+                      cards={overview.explore_cards || []}
+                      onRefresh={async () => {
+                        await loadProjectOverview(overview.project_id);
+                      }}
+                      onOpenMaterializeWizard={openMaterializeWizard}
+                    />
+                  </div>
+                )}
 
-              {uiState.right_panel === 'catalog' && (
-                <CatalogSidePanel
-                  key={overview.document_id}
-                  documentId={overview.document_id}
-                  projectId={overview.project_id}
-                  catalog={overview.catalog || null}
-                  activeThemeId={canvasPage?.theme}
-                  hasPage={Boolean(canvasPage)}
-                  onApplyTheme={handleThemeSwitch}
-                  onCatalogMutated={async () => {
-                    await loadProjectOverview(overview.project_id);
-                  }}
-                  onAskAgentPrompt={(prompt) => {
-                    setAgentDraftPrompt(prompt);
-                    updateUiState({
-                      right_panel: 'agent',
-                      right_open: true,
-                      ...(window.innerWidth < 1360 ? { left_open: false } : {}),
-                    });
-                  }}
-                />
-              )}
-            </div>
-          </aside>
-        </div>
+                {activeTabId === 'bi' && (
+                  <div role="tabpanel" aria-label="看板预览">
+                    {overview.patch_lock && !focus && (
+                      <div className="st-lock">
+                        旧版编辑锁 · {overview.patch_lock.target_widget_id}
+                        {!runningGlobalJobs.some((j) => j.project_id === selectedProjectId) && (
+                          <button className="cdx-btn" onClick={() => void handleReleasePatch()}>
+                            解除旧版编辑锁
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {canvasPage ? (
+                      <StudioCanvas
+                        key={overview.document_id}
+                        inspect={inspect}
+                        reference={reference}
+                        catalog={() => showPanel('catalog')}
+                        tree={overview.metric_tree}
+                        custom={customComponentsMap}
+                        lock={overview.patch_lock?.target_widget_id}
+                      />
+                    ) : (
+                      <BlankBoard create={newBoard} open={() => showPanel('boards')} />
+                    )}
+                  </div>
+                )}
+                {overview.memory && (
+                  <div role="tabpanel" hidden={activeTabId !== 'memory'} aria-label="记忆与口径">
+                    <MemoryWorkspace
+                      projectId={overview.project_id}
+                      memory={overview.memory}
+                      onDirtyChange={handleDirtyChange}
+                      onRefresh={async () => {
+                        await loadProjectOverview(overview.project_id);
+                      }}
+                    />
+                  </div>
+                )}
+
+                {dynamicTabs.map((tab) => {
+                  if (tab.kind !== 'code' && activeTabId !== tab.id) return null;
+                  if (tab.kind === 'data') {
+                    return (
+                      <DataFilePreviewTab
+                        ensureDocument={ensureDraft}
+                        key={tab.id}
+                        projectId={overview.project_id}
+                        filePath={tab.path}
+                        onMaterialized={() => {
+                          void loadProjectOverview(overview.project_id, true, false);
+                          void loadFileTree(overview.project_id);
+                        }}
+                        onOpenSqlForFile={(sql, name) => handleOpenSqlTabWithContent(sql, name, true)}
+                      />
+                    );
+                  }
+                  if (tab.kind === 'db' || tab.kind === 'html') {
+                    return (
+                      <SmartFilePreviewTab
+                        key={tab.id}
+                        projectId={overview.project_id}
+                        filePath={tab.path}
+                        kind={tab.kind}
+                      />
+                    );
+                  }
+                  return (
+                    <div key={tab.id} hidden={activeTabId !== tab.id} className="editor-host">
+                      <Suspense fallback={<div className="st-empty">正在加载编辑器…</div>}>
+                        <CodeEditorTab
+                          filePreview={tab.filePreview}
+                          documentId={overview.document_id}
+                          projectId={overview.project_id}
+                          filePath={tab.path}
+                          initialDraftContent={tab.draftContent}
+                          isNewUnsaved={tab.isNewUnsaved}
+                          darkTheme={document.documentElement.dataset.uiTheme === 'dark'}
+                          onDirtyChange={handleDirtyChange}
+                          onSaved={(savedPath) => {
+                            setDynamicTabs((prev) =>
+                              prev.map((x) => (x.id === tab.id ? { ...x, isNewUnsaved: false, path: savedPath } : x)),
+                            );
+                            void loadFileTree(overview.project_id);
+                          }}
+                          onPinnedExploreCard={() => void loadProjectOverview(overview.project_id, true, false)}
+                          onRelationsMutated={() => {
+                            refreshViews();
+                            void loadProjectOverview(overview.project_id, true, false);
+                          }}
+                        />
+                      </Suspense>
+                    </div>
+                  );
+                })}
+              </main>
+            </section>
+            {right && !overlayTools && split('right', '拖动调节资源栏宽度')}
+            {overlayTools && (
+              <button
+                className="hs-shade"
+                aria-label="关闭资源菜单"
+                onClick={() => updateUiState({ right_open: false })}
+              />
+            )}
+            {right && (
+              <aside
+                className={`hs-tools ${overlayTools ? 'hs-overlay' : ''}`}
+                aria-label="资源栏"
+                style={{ width: uiState.right_width }}
+              >
+                <header className="hs-pane-head hs-tools-head">
+                  {tools.map(([key, label, Icon]) => (
+                    <button
+                      className="hs-icon"
+                      aria-pressed={rightPanel === key}
+                      key={key}
+                      title={label}
+                      onClick={() => showPanel(key)}
+                    >
+                      <Icon size={17} />
+                    </button>
+                  ))}
+                  <span className="hs-spacer" />
+                  <button className="hs-icon" title="关闭资源栏" onClick={() => updateUiState({ right_open: false })}>
+                    <IconClose size={16} />
+                  </button>
+                </header>
+                {rightPanel === 'files' && (
+                  <FilePanel
+                    key={selectedProjectId}
+                    projectId={selectedProjectId}
+                    folderPath={overview.folder_path}
+                    extraDirs={overview.extra_dirs}
+                    layout={overview.layout}
+                    initialized={overview.initialized}
+                    fileRoots={fileRoots}
+                    fileTree={fileTree}
+                    dataDocs={overview.data_docs}
+                    activeFilePath={activeFile?.path || null}
+                    onRefreshTree={() => {
+                      void loadFileTree(selectedProjectId);
+                      void loadProjectOverview(selectedProjectId);
+                    }}
+                    onOpenFile={(node) => {
+                      if (node.path.toLowerCase().endsWith('.bihx')) void openBoard(node.path, true);
+                      else handleOpenFileNode(node);
+                    }}
+                    onCreateNewFile={handleCreateNewFile}
+                    onCreateNewFolder={handleCreateNewFolder}
+                    onAddExtraDir={handleAddExtraDir}
+                    onError={showToast}
+                  />
+                )}
+                {rightPanel === 'boards' && (
+                  <BoardPanel
+                    boards={overview.documents}
+                    current={board}
+                    create={newBoard}
+                    open={pickBoard}
+                    change={changeDocument}
+                  />
+                )}
+                {rightPanel === 'data' && (
+                  <DataPanel
+                    key={overview.document_id}
+                    pid={selectedProjectId}
+                    board={board}
+                    openBoards={() => showPanel('boards')}
+                    files={() => showPanel('files')}
+                    explore={() => void explore()}
+                    onQuery={handleOpenSqlTabWithContent}
+                    onUpdated={() => void loadProjectOverview(selectedProjectId)}
+                  />
+                )}
+                {rightPanel === 'properties' && (
+                  <WidgetInspector
+                    key={overview.document_id}
+                    componentIds={Object.keys(customComponentsMap)}
+                    reference={reference}
+                    relations={overview.relations.map((r) => r.name)}
+                  />
+                )}
+                {uiState.right_panel === 'proposals' && (
+                  <div className="cdx-sidepanel-inner">
+                    <div className="cdx-sidepanel-head">
+                      <span>共享记忆审批 ({pendingProposals.length})</span>
+                    </div>
+                    <div
+                      className="cdx-sidepanel-scroll"
+                      style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}
+                    >
+                      {proposals.length === 0 ? (
+                        <div className="cdx-empty-card">
+                          暂无待审批草案。可在「记忆口径」晋升口径，或由助手执行 <code>context_propose</code> 提交。
+                        </div>
+                      ) : (
+                        proposals.map((prop) => (
+                          <div key={prop.proposal_id} className="cdx-cat-card">
+                            <div className="cdx-cat-card-top">
+                              <strong>{prop.title}</strong>
+                              <span className="cdx-cat-badge">{prop.status}</span>
+                            </div>
+                            <pre
+                              style={{
+                                margin: '4px 0',
+                                fontSize: '11px',
+                                whiteSpace: 'pre-wrap',
+                                maxHeight: '140px',
+                                overflow: 'auto',
+                                color: '#3f3f46',
+                              }}
+                            >
+                              {prop.content}
+                            </pre>
+                            {prop.status === 'pending' && (
+                              <div style={{ display: 'flex', gap: '6px' }}>
+                                <button
+                                  type="button"
+                                  className="cdx-btn cdx-btn-dark cdx-btn-sm"
+                                  onClick={() => void handleProposalAction(prop.proposal_id, 'approve')}
+                                >
+                                  合入 shared/
+                                </button>
+                                <button
+                                  type="button"
+                                  className="cdx-btn cdx-btn-sm"
+                                  onClick={() => void handleProposalAction(prop.proposal_id, 'reject')}
+                                >
+                                  驳回
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {uiState.right_panel === 'catalog' && (
+                  <CatalogSidePanel
+                    key={overview.document_id}
+                    documentId={overview.document_id}
+                    projectId={overview.project_id}
+                    catalog={overview.catalog || null}
+                    activeThemeId={canvasPage?.theme}
+                    hasPage={Boolean(canvasPage)}
+                    onApplyTheme={handleThemeSwitch}
+                    onCatalogMutated={async () => {
+                      await loadProjectOverview(overview.project_id);
+                    }}
+                    onAskAgentPrompt={(prompt) => {
+                      setAgentDraftPrompt(prompt);
+                      if (overlayTools) updateUiState({ right_open: false });
+                      requestAnimationFrame(() =>
+                        document.querySelector<HTMLTextAreaElement>('.cdx-composer-input')?.focus(),
+                      );
+                    }}
+                  />
+                )}
+              </aside>
+            )}
+          </>
+        )}
+      </div>
+      {projectAction && (
+        <ProjectDialogs
+          action={projectAction}
+          recent={recentWorkspaces}
+          defaultRoot={defaultRoot}
+          project={overview || undefined}
+          close={() => setProjectAction(undefined)}
+          created={(pid) => {
+            void openProjectDirect(pid);
+            void loadRecentWorkspaces();
+          }}
+          updated={(root) => {
+            setDefaultRoot(root);
+            if (selectedProjectId) {
+              void loadProjectOverview(selectedProjectId);
+              void loadFileTree(selectedProjectId);
+            } else void bootstrap();
+          }}
+          opened={(file, inside) => void openBoard(file, inside)}
+        />
       )}
-
-      {/* New Multi-Directory Workspace Modal (Auto-ID, Multi-Dir Picker) */}
-      <NewWorkspaceModal
-        open={newWsModalOpen}
-        onClose={() => setNewWsModalOpen(false)}
-        beforeCreate={async () =>
-          !Object.values(dirtyFilesRef.current).some(Boolean) ||
-          confirmAction('有未保存更改，确认创建成功后放弃更改并切换？')
-        }
-        onCreated={async (res) => {
-          await openProjectDirect(res.project_id);
-          void loadProjects();
-          void loadRecentWorkspaces();
-        }}
-      />
-
-      {/* Unified Bottom-Left Settings Modal (LLM API + Global Knowledge + Skills & MCP) */}
       {dialog && selectedProjectId && (
         <BoardDialog
           action={dialog === 'create' ? 'create' : 'save'}
-          legacy={!board && !!canvasPage}
+          legacy={!!overview?.legacy_page_available || (!board && !!canvasPage)}
           project={selectedProjectId}
           board={dialog === 'create' ? undefined : dialog}
           close={() => boardDialog(undefined)}
@@ -2111,10 +2161,15 @@ export function StudioApp() {
       <UnifiedSettingsModal
         open={settingsOpen}
         initialSection={settingsSection}
+        projectId={selectedProjectId || undefined}
+        onManageProject={navActions.onManage}
         layout={uiState}
         updateLayout={updateUiState}
         llmStatus={llmStatus}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => {
+          setSettingsOpen(false);
+          if (selectedProjectId) void loadProjectOverview(selectedProjectId);
+        }}
         onLlmSaved={(next) => setLlmStatus(next)}
         onGlobalSaved={() => {
           if (selectedProjectId) void loadProjectOverview(selectedProjectId, true, false);
@@ -2124,7 +2179,8 @@ export function StudioApp() {
       {/* BI Stage Materialize & Gate Wizard Modal */}
       <NativeDialog
         open={materializeModalOpen}
-        title="BI 阶段物理建表 & 口径确认向导"
+        title={board ? '导入数据到当前看板' : 'BI 阶段物理建表 & 口径确认向导'}
+        busy={matBusy}
         onClose={() => setMaterializeModalOpen(false)}
         footer={
           <>
@@ -2134,26 +2190,33 @@ export function StudioApp() {
             <button
               type="button"
               className="cdx-btn"
-              disabled={matBusy}
+              disabled={matBusy || !matRows.some((row) => row.checked)}
               onClick={() => void handleExecuteMaterialize(false)}
             >
-              仅建表
+              {matBusy ? '正在处理…' : board ? '导入看板' : '仅建表'}
             </button>
-            <button
-              type="button"
-              className="cdx-btn cdx-btn-dark"
-              disabled={matBusy}
-              onClick={() => void handleExecuteMaterialize(true)}
-            >
-              {matBusy ? '建表中...' : '物理建表并解锁 BI'}
-            </button>
+            {!board && (
+              <button
+                type="button"
+                className="cdx-btn cdx-btn-dark"
+                disabled={matBusy}
+                onClick={() => void handleExecuteMaterialize(true)}
+              >
+                {matBusy ? '建表中...' : '物理建表并解锁 BI'}
+              </button>
+            )}
           </>
         }
       >
-        <div style={{ fontSize: '12.5px', fontWeight: 600 }}>1. 勾选要落盘至 DuckDB 的源文件：</div>
+        {matError && (
+          <div role="alert" className="bih-error-box">
+            {matError}
+          </div>
+        )}
+        <div>选择要导入的数据源</div>
         {matRows.length === 0 ? (
           <div style={{ fontSize: '12px', color: '#6b7280' }}>
-            当前 `sources/` 无待建表文件（若已通过目录数据预览或 SQL 建表，可直接点右侧解锁 BI）。
+            暂无待导入的数据，请先从项目文件中选择数据或在探查页上传文件。
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '200px', overflowY: 'auto' }}>
@@ -2168,8 +2231,7 @@ export function StudioApp() {
                   fontSize: '12px',
                 }}
               >
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={row.checked}
                   onChange={(e) =>
                     setMatRows((prev) => prev.map((r, i) => (i === idx ? { ...r, checked: e.target.checked } : r)))
@@ -2187,8 +2249,8 @@ export function StudioApp() {
                     setMatRows((prev) => prev.map((r, i) => (i === idx ? { ...r, table_name: e.target.value } : r)))
                   }
                 />
-                <select
-                  className="cdx-select"
+                <Select
+                  className="hs-select"
                   value={row.mode}
                   onChange={(e) =>
                     setMatRows((prev) =>
@@ -2198,26 +2260,30 @@ export function StudioApp() {
                 >
                   <option value="replace">覆盖</option>
                   <option value="append">追加</option>
-                </select>
+                </Select>
               </div>
             ))}
           </div>
         )}
-        <label className="cdx-field" style={{ marginTop: '6px' }}>
-          <span>2. 口径决策 JSON（同步至 decisions.json 与 MEMORY.md）</span>
-          <textarea
-            className="cdx-textarea"
-            style={{ fontFamily: 'var(--bih-font-mono)', minHeight: '90px' }}
-            value={gateDecisionsText}
-            onChange={(e) => setGateDecisionsText(e.target.value)}
-          />
-        </label>
-        <input
-          className="cdx-input"
-          value={gateNote}
-          onChange={(e) => setGateNote(e.target.value)}
-          placeholder="确认备注"
-        />
+        {!board && (
+          <>
+            <label className="cdx-field" style={{ marginTop: '6px' }}>
+              <span> 口径决策 JSON（同步至 decisions.json 与 MEMORY.md）</span>
+              <textarea
+                className="cdx-textarea"
+                style={{ fontFamily: 'var(--bih-font-mono)', minHeight: '90px' }}
+                value={gateDecisionsText}
+                onChange={(e) => setGateDecisionsText(e.target.value)}
+              />
+            </label>
+            <input
+              className="cdx-input"
+              value={gateNote}
+              onChange={(e) => setGateNote(e.target.value)}
+              placeholder="确认备注"
+            />
+          </>
+        )}
       </NativeDialog>
 
       {/* Export Static / Offline WASM HTML Modal */}
@@ -2267,21 +2333,20 @@ export function StudioApp() {
         {exportMode === 'wasm' && (
           <label className="cdx-field">
             <span>DuckDB-WASM 运行时</span>
-            <select
-              className="cdx-select"
+            <Select
+              className="hs-select"
               disabled={exportBusy}
               value={exportWasmRuntime}
               onChange={(e) => setExportWasmRuntime(e.target.value as 'inline' | 'cdn')}
             >
               <option value="inline">内嵌运行时（HTTP 预览可离线重算）</option>
               <option value="cdn">CDN（轻量，打开报告需联网）</option>
-            </select>
+            </Select>
             <small>直接双击本地 HTML 将显示静态快照。请通过 HTTP 或「新标签页预览」启用重算。</small>
           </label>
         )}
         <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px' }}>
-          <input
-            type="checkbox"
+          <Checkbox
             disabled={exportBusy}
             checked={exportWithLineage}
             onChange={(e) => setExportWithLineage(e.target.checked)}

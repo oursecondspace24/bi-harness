@@ -1,3 +1,4 @@
+import { Select, Checkbox, Tooltip } from '../components/ui';
 import { useState, useEffect, useRef } from 'react';
 import { NativeDialog } from './NativeDialog';
 import { path, request } from './canvasStore';
@@ -12,18 +13,34 @@ export type Session = {
   orchestrate: boolean;
   planner: string;
   executor: string;
+  worker?: string;
+  document_id?: string;
+  effort?: string;
+  executor_effort?: string;
+  worker_effort?: string;
+  updated_at?: string;
 };
 export type Board = {
   document_id: string;
   title: string;
   datasets: string[];
+  selected_datasets?: string[];
+  frozen?: string[];
   path: string;
   dirty: boolean;
   revision: string;
   can_refresh: boolean;
   bytes?: number;
 };
-export type Provider = { id: string; name: string; models: string[] };
+export type Provider = {
+  id: string;
+  name: string;
+  models: string[];
+  protocol?: 'openai' | 'anthropic';
+  efforts?: Record<string, string[]>;
+  effort_overrides?: Record<string, string[]>;
+  display_names?: Record<string, string>;
+};
 export type HarnessOverview = {
   sessions: Session[];
   session: Session;
@@ -34,140 +51,18 @@ export type HarnessOverview = {
   documents: Board[];
 };
 export const modes = [
-  ['strict', 'Request'],
-  ['auto_write', 'Auto'],
-  ['full', 'Full'],
+  ['strict', '默认权限'],
+  ['auto_write', '自动审批'],
+  ['full', '完全访问'],
 ];
 export const models = (providers: Provider[]) =>
-  providers.flatMap((p) => p.models.filter(Boolean).map((m) => ({ id: p.id + '::' + m, label: `${p.name} / ${m}` })));
-export function SessionList({
-  info,
-  project,
-  select,
-  edit,
-  openDoc,
-  createBoard,
-  running,
-}: {
-  info: HarnessOverview;
-  project: string;
-  select: (s: string) => void;
-  edit: (sid: string, patch: Partial<Session>) => void;
-  openDoc: (id: string) => void;
-  createBoard: () => void;
-  running: string[];
-}) {
-  const [q, search] = useState(''),
-    [archived, toggle] = useState(false),
-    [rename, setRename] = useState<Session>(),
-    [creating, setCreating] = useState(false),
-    [error, setError] = useState('');
-  async function add() {
-    setCreating(true);
-    setError('');
-    try {
-      const s = await request<Session>(`${path(project)}/sessions`, 'POST', {});
-      toggle(false);
-      search('');
-      select(s.session_id);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setCreating(false);
-    }
-  }
-  return (
-    <section className="session-list">
-      <div className="hs-row">
-        <button className="new-session" disabled={creating} onClick={() => void add()}>
-          ＋ 新建会话
-        </button>
-        <button title="切换归档" onClick={() => toggle(!archived)}>
-          {archived ? '返回' : '归档'}
-        </button>
-      </div>
-      {error && <small role="alert">{error}</small>}
-      <input
-        type="search"
-        placeholder="搜索会话和看板"
-        aria-label="搜索会话和看板"
-        value={q}
-        onChange={(e) => search(e.target.value)}
-      />
-      {info.sessions
-        .filter((s) => s.archived === archived && s.title.toLowerCase().includes(q.toLowerCase()))
-        .map((s) => (
-          <div className="hs-row" key={s.session_id} data-active={s.session_id === info.session.session_id}>
-            <button className="hs-title" onClick={() => select(s.session_id)} title={s.title}>
-              {running.includes(s.session_id) ? '● ' : s.pinned ? '◆ ' : ''}
-              {s.title}
-            </button>
-            <button title="会话选项" onClick={() => setRename({ ...s })}>
-              •••
-            </button>
-          </div>
-        ))}
-      <div className="hs-row hs-label">
-        看板
-        <button aria-label="新建看板" onClick={createBoard}>
-          ＋
-        </button>
-      </div>
-      {info.documents
-        .filter((d) => d.title.toLowerCase().includes(q.toLowerCase()))
-        .map((d) => (
-          <button
-            key={d.document_id}
-            className="hs-title hs-file"
-            aria-current={d.document_id === info.document_id ? 'page' : undefined}
-            title={d.path || '未保存草稿'}
-            onClick={() => openDoc(d.document_id)}
-          >
-            ▥　{d.title}
-            {d.dirty ? ' ·' : ''}
-          </button>
-        ))}
-      {rename && (
-        <NativeDialog open title="会话选项" onClose={() => setRename(undefined)}>
-          <form
-            className="hs-stack"
-            onSubmit={(e) => {
-              e.preventDefault();
-              edit(rename.session_id, { title: rename.title, archived: rename.archived, pinned: rename.pinned });
-              setRename(undefined);
-            }}
-          >
-            <input
-              className="cdx-input"
-              aria-label="会话名称"
-              value={rename.title}
-              autoFocus
-              onChange={(e) => setRename({ ...rename, title: e.target.value })}
-            />
-            <label>
-              <input
-                type="checkbox"
-                checked={rename.pinned}
-                onChange={(e) => setRename({ ...rename, pinned: e.target.checked })}
-              />{' '}
-              置顶
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={rename.archived}
-                onChange={(e) => setRename({ ...rename, archived: e.target.checked })}
-              />{' '}
-              归档
-            </label>
-            <button className="cdx-btn cdx-btn-dark">保存</button>
-          </form>
-        </NativeDialog>
-      )}
-    </section>
+  providers.flatMap((p) =>
+    p.models.filter(Boolean).map((m) => ({
+      id: p.id + '::' + m,
+      label: `${p.name} / ${p.display_names?.[m] || m}`,
+      efforts: p.efforts?.[m] || [],
+    })),
   );
-}
-
 export function BoardDialog({
   project,
   board,
@@ -195,15 +90,25 @@ export function BoardDialog({
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [tables, setTables] = useState<string[]>([]);
-  const [selected, setSelected] = useState<string[]>([]);
+  const [tables, setTables] = useState<string[]>(board?.datasets ?? []);
+  const [selected, setSelected] = useState<string[]>(board?.selected_datasets ?? board?.datasets ?? []);
   const [copy, setCopy] = useState(false);
   useEffect(() => {
-    if (action === 'create')
-      void request<{ relations: { name: string }[] }>(path(project) + '/overview')
-        .then((x) => setTables(x.relations.map((r) => r.name)))
-        .catch((e) => setError(String(e)));
-  }, [action, project]);
+    if (action !== 'create') return;
+    setTables([]);
+    setSelected([]);
+    setError('');
+    if (!copy) return;
+    const ctrl = new AbortController();
+    void request<{ relations: { name: string }[] }>(path(project) + '/legacy/relations', 'GET', undefined, ctrl.signal)
+      .then((x) => {
+        if (!ctrl.signal.aborted) setTables(x.relations.map((r) => r.name));
+      })
+      .catch((e) => {
+        if (!ctrl.signal.aborted) setError(String(e));
+      });
+    return () => ctrl.abort();
+  }, [action, project, copy]);
   async function apply() {
     if (busy) return;
     setBusy(true);
@@ -216,6 +121,7 @@ export function BoardDialog({
           : await request<Board>(`${root}/${board!.document_id}/save`, 'POST', {
               path: name.trim(),
               revision: board!.revision,
+              datasets: selected,
             });
       onComplete(result);
     } catch (e) {
@@ -263,32 +169,38 @@ export function BoardDialog({
             选择位置…
           </button>
         )}
-        {action === 'create' && (
-          <>
-            {legacy && (
-              <label>
-                <input type="checkbox" checked={copy} onChange={(e) => setCopy(e.target.checked)} /> 从原 page.json
-                复制（保留原文件）
-              </label>
-            )}
-            <b>选择数据集 · 包含全部字段</b>
-            {tables.map((t) => (
-              <label key={t}>
-                <input
-                  type="checkbox"
-                  checked={selected.includes(t)}
-                  onChange={(e) => setSelected(e.target.checked ? [...selected, t] : selected.filter((n) => n !== t))}
-                />{' '}
-                {t}
-              </label>
-            ))}
-          </>
+        {action === 'create' && legacy && (
+          <label>
+            <Checkbox checked={copy} onChange={(e) => setCopy(e.target.checked)} /> 从原 page.json 复制（保留原文件）
+          </label>
         )}
-        {action === 'save' && board && (
-          <p>
-            完整快照：{board.datasets.join('、') || '无数据表'} · 本地数据库 {((board.bytes || 0) / 1048576).toFixed(1)}{' '}
-            MB（不含运行时，非压缩后大小）。分享前请确认全部字段可公开。仅分享展示结果请导出 HTML。
-          </p>
+        {(action === 'save' || copy) && (
+          <>
+            <b>
+              选择数据集 · {selected.length} / {tables.length}
+            </b>
+            <div className="ui-board-tables">
+              {tables.length === 0 && <small>当前没有可选数据集</small>}
+              {tables.map((t) => (
+                <label key={t}>
+                  <Checkbox
+                    disabled={busy}
+                    checked={selected.includes(t)}
+                    onChange={(e) => setSelected(e.target.checked ? [...selected, t] : selected.filter((n) => n !== t))}
+                  />{' '}
+                  {t}
+                </label>
+              ))}
+            </div>
+            {action === 'save' && board && (
+              <p>
+                已选视图缺少上游依赖时只保存视图结果；组件直接引用的数据集必须选中。
+                {board.frozen?.length ? `已冻结：${board.frozen.join('、')}。` : ''}
+                本地数据库 {((board.bytes || 0) / 1048576).toFixed(1)} MB（非压缩后大小）。
+              </p>
+            )}
+            <small>选中的数据集包含全部字段，请在分享前确认。仅分享展示结果可导出快照 HTML。</small>
+          </>
         )}
         {error && <span role="alert">{error}</span>}
         <button className="cdx-btn cdx-btn-dark" disabled={busy || (action === 'save' && !name.trim())}>
@@ -299,25 +211,55 @@ export function BoardDialog({
   );
 }
 
-export function ModelCenter() {
+const levels = [
+  ['low', '低'],
+  ['medium', '中'],
+  ['high', '高'],
+  ['xhigh', '极高'],
+  ['max', '最高'],
+];
+type EffortDraft = { ref: string; label: string; levels: string[]; auto: boolean };
+export function ModelCenter({
+  onProvidersChanged,
+  onProvidersLoaded,
+  revision,
+}: {
+  onProvidersChanged?: () => Promise<void>;
+  onProvidersLoaded?: (providers: Provider[]) => void;
+  revision?: number;
+}) {
+  const [editing, edit] = useState<EffortDraft>();
+  const [effortError, fail] = useState('');
+  const [saving, save] = useState(false);
   const [providers, set] = useState<Provider[]>([]),
     [q, search] = useState(''),
     [chosen, choose] = useState<string[]>([]),
     [results, report] = useState<Record<string, string>>({}),
     [busy, toggle] = useState(false),
     [notice, say] = useState('');
-  const [fav, star] = useState<string[]>(() => JSON.parse(localStorage.getItem('bih:favorites') || '[]'));
+  const [fav, star] = useState<string[]>(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem('bih:favorites') || '[]');
+      return Array.isArray(v) ? v : [];
+    } catch {
+      return [];
+    }
+  });
   const ctrl = useRef<AbortController | null>(null);
+  const loadId = useRef(0);
   const load = async () => {
+    const current = ++loadId.current;
     const { providers } = await request<{ providers: Provider[] }>('/api/llm/providers');
+    if (current !== loadId.current) return;
     set(providers);
+    onProvidersLoaded?.(providers);
     const ids = new Set(models(providers).map((m) => m.id));
     choose((prev) => prev.filter((id) => ids.has(id)));
   };
   useEffect(() => {
     void load().catch((e) => say(String(e)));
-    return () => ctrl.current?.abort();
-  }, []);
+  }, [revision]);
+  useEffect(() => () => ctrl.current?.abort(), []);
   async function run() {
     toggle(true);
     const abort = new AbortController();
@@ -348,39 +290,45 @@ export function ModelCenter() {
     .filter((m) => m.label.toLowerCase().includes(q.toLowerCase()))
     .sort((a, b) => Number(fav.includes(b.id)) - Number(fav.includes(a.id)));
   return (
-    <details className="model-center">
-      <summary>服务商与批量测速 · {models(providers).length} 个模型</summary>
+    <div className="provider-center">
+      <h3>模型管理 · {models(providers).length} 个模型</h3>
       <div className="hs-stack">
-        <form
-          className="hs-stack"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            const form = e.currentTarget;
-            try {
-              await request('/api/llm/providers', 'POST', Object.fromEntries(new FormData(form)));
-              form.reset();
-              await load();
-              say('服务商已添加');
-            } catch (err) {
-              say(String(err));
-            }
-          }}
-        >
-          <input name="name" placeholder="服务商名称" required />
-          <input name="base_url" placeholder="API Base URL" required />
-          <select name="protocol">
-            <option value="openai">OpenAI 兼容</option>
-            <option value="anthropic">Anthropic</option>
-          </select>
-          <input type="password" name="api_key" autoComplete="off" placeholder="API Key" required />
-          <input name="model" placeholder="默认模型 ID" required />
-          <button className="cdx-btn">添加服务商</button>
-        </form>
+        <details>
+          <summary>添加 API 服务商</summary>
+          <form
+            className="hs-stack provider-add"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const form = e.currentTarget;
+              try {
+                await request('/api/llm/providers', 'POST', Object.fromEntries(new FormData(form)));
+                form.reset();
+                await Promise.all([load(), onProvidersChanged?.()]);
+                say('服务商已添加');
+              } catch (err) {
+                say(String(err));
+              }
+            }}
+          >
+            <input name="name" placeholder="服务商名称" required />
+            <input type="url" name="base_url" placeholder="API Base URL" required />
+            <Select name="protocol" aria-label="接口协议">
+              <option value="openai">OpenAI 兼容</option>
+              <option value="anthropic">Anthropic</option>
+            </Select>
+            <input type="password" name="api_key" autoComplete="off" placeholder="API Key" required />
+            <input name="model" placeholder="默认模型 ID" required />
+            <button className="cdx-btn">添加服务商</button>
+          </form>
+        </details>
         {providers.map((p) => (
           <div key={p.id} className="hs-row">
-            <b>{p.name}</b>
+            <b style={{ flex: 1 }}>
+              {p.name} · {p.models.length}
+            </b>
             <button
               className="cdx-btn"
+              disabled={busy}
               onClick={async () => {
                 try {
                   const d = await request<{ models: { id: string }[] }>('/api/llm/models', 'POST', {
@@ -398,10 +346,12 @@ export function ModelCenter() {
             {p.id.length === 32 && (
               <button
                 className="cdx-btn"
+                disabled={busy}
                 onClick={async () => {
                   try {
+                    if (!(await confirmAction(`移除服务商「${p.name}」？使用该服务商的会话需重新选择模型。`))) return;
                     await request('/api/llm/providers', 'POST', { id: p.id, remove: true });
-                    await load();
+                    await Promise.all([load(), onProvidersChanged?.()]);
                   } catch (e) {
                     say(String(e));
                   }
@@ -412,32 +362,60 @@ export function ModelCenter() {
             )}
           </div>
         ))}
-        {notice}
-        <input type="search" value={q} onChange={(e) => search(e.target.value)} placeholder="搜索模型" />
-        <div className="model-rows">
+        {notice && <small role="status">{notice}</small>}
+        <input
+          type="search"
+          value={q}
+          onChange={(e) => search(e.target.value)}
+          placeholder="搜索模型或服务商"
+          aria-label="搜索模型或服务商"
+        />
+        <div className="provider-models">
           {filtered.map((m) => (
-            <div key={m.id}>
-              <button
-                aria-label="收藏"
-                onClick={() => {
-                  const next = fav.includes(m.id) ? fav.filter((f) => f !== m.id) : [...fav, m.id];
-                  star(next);
-                  localStorage.setItem('bih:favorites', JSON.stringify(next));
-                }}
-              >
-                {fav.includes(m.id) ? '★' : '☆'}
-              </button>
+            <div key={m.id} className="provider-row">
+              <Tooltip text={fav.includes(m.id) ? '取消收藏' : '收藏模型'}>
+                <button
+                  className="provider-star"
+                  aria-label={`收藏 ${m.label}`}
+                  aria-pressed={fav.includes(m.id)}
+                  onClick={() => {
+                    const next = fav.includes(m.id) ? fav.filter((f) => f !== m.id) : [...fav, m.id];
+                    star(next);
+                    try {
+                      localStorage.setItem('bih:favorites', JSON.stringify(next));
+                    } catch {
+                      say('已更新本窗口的收藏');
+                    }
+                  }}
+                >
+                  {fav.includes(m.id) ? '★' : '☆'}
+                </button>
+              </Tooltip>
               <label>
-                <input
-                  type="checkbox"
+                <Checkbox
+                  disabled={busy}
                   checked={chosen.includes(m.id)}
                   onChange={(e) => choose(e.target.checked ? [...chosen, m.id] : chosen.filter((id) => id !== m.id))}
                 />{' '}
                 {m.label}
               </label>
-              <small>{results[m.id]}</small>
+              <button
+                className="cdx-btn"
+                aria-label={`设置思考强度 ${m.label}`}
+                onClick={() => {
+                  const [pid, ...parts] = m.id.split('::');
+                  const found = providers.find((p) => p.id === pid);
+                  const configured = found?.effort_overrides?.[parts.join('::')];
+                  fail('');
+                  edit({ ref: m.id, label: m.label, levels: configured ?? m.efforts, auto: configured === undefined });
+                }}
+              >
+                思考强度
+              </button>
+              {results[m.id] && <small>{results[m.id]}</small>}
             </div>
           ))}
+          {!filtered.length && <small>暂无匹配的模型</small>}
         </div>
         <button
           className="cdx-btn"
@@ -447,7 +425,64 @@ export function ModelCenter() {
           {busy ? '取消测速' : `测试选中模型 (${chosen.length}) · 会产生 API 调用`}
         </button>
       </div>
-    </details>
+      {editing && (
+        <NativeDialog
+          open
+          title="可用思考强度"
+          onClose={() => edit(undefined)}
+          busy={saving}
+          footer={
+            <button
+              className="cdx-btn cdx-btn-dark"
+              disabled={saving}
+              onClick={async () => {
+                save(true);
+                try {
+                  await request('/api/llm/efforts', 'POST', {
+                    ref: editing.ref,
+                    levels: editing.auto ? null : editing.levels,
+                  });
+                  await load();
+                  edit(undefined);
+                  say('已更新此模型的思考强度');
+                } catch (e) {
+                  fail(String(e));
+                } finally {
+                  save(false);
+                }
+              }}
+            >
+              保存
+            </button>
+          }
+        >
+          <b>{editing.label}</b>
+          <label>
+            <Checkbox checked={editing.auto} onChange={(e) => edit({ ...editing, auto: e.target.checked })} />{' '}
+            自动识别该模型支持的档位
+          </label>
+          <div className="ui-efforts">
+            {levels.map(([id, title]) => (
+              <label key={id}>
+                <Checkbox
+                  disabled={editing.auto}
+                  checked={editing.levels.includes(id)}
+                  onChange={(e) =>
+                    edit({
+                      ...editing,
+                      levels: e.target.checked ? [...editing.levels, id] : editing.levels.filter((k) => k !== id),
+                    })
+                  }
+                />
+                {title} <small>{id}</small>
+              </label>
+            ))}
+          </div>
+          <small>取消自动识别后，请仅勾选服务商支持的档位。全部留空表示不发送强度参数。会话仍可使用模型默认值。</small>
+          {effortError && <p role="alert">{effortError}</p>}
+        </NativeDialog>
+      )}
+    </div>
   );
 }
 

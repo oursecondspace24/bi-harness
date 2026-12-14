@@ -1,9 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { apiFetch, apiUrl, confirmAction } from '../platform/bridge';
 import type { AgentJobSummary, ContextUsage, PublicLLMStatus } from '../types';
-import { IconArrowUp, IconClose, IconPlus, IconStop } from '../components/Icons';
+import {
+  IconArrowUp,
+  IconClose,
+  IconPlus,
+  IconStop,
+  IconFile,
+  IconFolder,
+  IconImage,
+  IconLayoutGrid,
+  IconFilePlus,
+} from '../components/Icons';
+import { Combobox, Dropdown } from '../components/ui';
+import { ComposerPicker, EffortSlider, modelLabel, type ModelChoice } from './ComposerPicker';
+import './composer.css';
 
-import { Message, useMentions } from './AgentExtras';
+import { draftRefs, Message, useMentions } from './AgentExtras';
 import { modes, type Mode, type Session, type HarnessOverview } from './Harness';
 import { path, request, restore, setCanvas, useCanvas } from './canvasStore';
 interface ToolStepView {
@@ -65,8 +78,65 @@ interface ChatMsg {
   content: string;
   command_mode?: string;
   image_ids?: string[];
+  file_refs?: string[];
   tool_calls?: Array<{ tool: string; error?: boolean; result_preview?: string }>;
   at?: string;
+}
+
+type WithdrawnContext = {
+  target_widget_id?: string | null;
+  revision?: string;
+  document_id?: string;
+  permission?: Mode;
+  options?: Partial<Session>;
+};
+const withdrawing = new Set<string>();
+const withdrawalEvent = 'bih:queue-withdrawal';
+const modelNotice = '尚未配置模型。请先添加 API 服务商或选择本地 API，草稿已保留。';
+function priorContexts(key: string): WithdrawnContext[] {
+  try {
+    const data = JSON.parse(sessionStorage.getItem(key + ':withdrawn') || '[]');
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+}
+
+function changedContext(
+  records: WithdrawnContext[],
+  session: Session | undefined,
+  model: string,
+  documentId: string,
+  permission: Mode,
+  widget?: string,
+) {
+  const changed = new Set<string>();
+  for (const record of records) {
+    if (record.document_id !== undefined && record.document_id !== documentId) changed.add('看板');
+    if (record.permission && record.permission !== permission) changed.add('权限');
+    if (record.target_widget_id !== undefined && (record.target_widget_id || '') !== (widget || ''))
+      changed.add('组件引用');
+    if (
+      widget &&
+      record.target_widget_id === widget &&
+      record.revision &&
+      useCanvas.getState().revisions[widget] !== record.revision
+    )
+      changed.add('组件版本');
+    const old = record.options;
+    if (!old) continue;
+    if (old.planner && old.planner !== model) changed.add('主模型');
+    if (old.orchestrate !== undefined && old.orchestrate !== !!session?.orchestrate) changed.add('编排');
+    if ((old.executor || '') !== (session?.executor || '') || (old.worker || '') !== (session?.worker || ''))
+      changed.add('执行或子任务模型');
+    if (
+      (['effort', 'executor_effort', 'worker_effort'] as const).some(
+        (field) => (old[field] || 'default') !== (session?.[field] || 'default'),
+      )
+    )
+      changed.add('思考强度');
+  }
+  return [...changed].join('、');
 }
 
 const SLASH_COMMANDS = [
@@ -75,14 +145,6 @@ const SLASH_COMMANDS = [
     skills: '已安装技能',
     models: '模型与服务商',
     tasks: '查看任务',
-    dashboard: '基于选中数据生成交互看板',
-    gap: '对比两份数据的差异',
-    profile: '数据体检',
-    trend: '趋势与同比环比',
-    breakdown: '维度贡献拆解',
-    reconcile: '对账与未匹配记录',
-    funnel: '转化漏斗',
-    retention: '留存分析',
   }).map(([cmd, desc]) => ({ cmd: '/' + cmd, label: '/' + cmd, desc })),
   { cmd: '/plan', label: '/plan', desc: '只读分析并生成实施计划卡，批准后再修改' },
   { cmd: '/grill-me', label: '/grill-me', desc: '逐题点选交互式对齐口径与设计决策' },
@@ -92,6 +154,13 @@ const SLASH_COMMANDS = [
 ];
 
 interface StreamingChatPanelProps {
+  skills?: { name: string; title?: string; description?: string }[];
+  contextBar?: ReactNode;
+  onOpenFiles?: () => void;
+  onOpenBoard?: () => void;
+  onNewBoard?: () => void;
+  onFirstSend?: () => Promise<string>;
+  onBeforeSend?: () => Promise<void>;
   session?: Session;
   queued?: HarnessOverview['queued'];
   documentId?: string;
@@ -106,7 +175,7 @@ interface StreamingChatPanelProps {
   activeJob: AgentJobSummary | null;
   permissionMode: Mode;
   llmStatus: PublicLLMStatus | null;
-  availableModels: Array<{ id: string; label: string }>;
+  availableModels: ModelChoice[];
   draftPrompt?: string | null;
   onConsumeDraftPrompt?: () => void;
   onChangePermissionMode: (mode: Mode) => void;
@@ -163,6 +232,13 @@ function ContextRing({
 }
 
 export function StreamingChatPanel({
+  skills = [],
+  contextBar,
+  onNewBoard,
+  onOpenBoard,
+  onOpenFiles,
+  onFirstSend,
+  onBeforeSend,
   session,
   queued = [],
   documentId = '',
@@ -189,23 +265,41 @@ export function StreamingChatPanel({
   const sid = session?.session_id || 'default';
   const sessionQuery = `session_id=${sid}`;
   const draftKey = `bih:draft:${projectId}:${sid}`;
+  const previousDraft = useRef(draftKey);
   const [input, setInput] = useState(() => sessionStorage.getItem(draftKey) || '');
   useEffect(() => {
+    if (previousDraft.current !== draftKey) {
+      if (previousDraft.current.endsWith(':new')) {
+        sessionStorage.removeItem(previousDraft.current);
+        sessionStorage.removeItem(previousDraft.current + ':refs');
+      }
+      previousDraft.current = draftKey;
+    }
     if (input) sessionStorage.setItem(draftKey, input);
     else sessionStorage.removeItem(draftKey);
   }, [draftKey, input]);
   const [swarm, setSwarm] = useState<{
     prompt_id: string;
-    tasks: { role: string; model: string; task: string }[];
+    tasks: { role: string; model: string; task: string; effort?: string }[];
     models: string[];
     parallel: number;
   }>();
   const [workers, setWorkers] = useState<
     Record<string, { worker: string; state: string; model: string; message?: string }>
   >({});
-  const [config, showConfig] = useState(false);
   const [starting, setStarting] = useState(false);
-  const { widgets, target, editor, moveCursor, key, popup } = useMentions(input, setInput);
+  const [withdrawn, setWithdrawn] = useState(() => priorContexts(draftKey));
+  const [busyWithdrawals, setBusyWithdrawals] = useState(() => new Set(withdrawing));
+  const [removed, setRemoved] = useState<string[]>([]);
+  const needsModel = llmStatus?.configured === false && availableModels.length === 0;
+  const live = useRef({ session, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished });
+  live.current = { session, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished };
+  const { widgets, target, editor, moveCursor, key, popup, fileRefs, setFileRefs } = useMentions(
+    projectId,
+    input,
+    setInput,
+    draftKey,
+  );
   const alive = useRef(false);
   const ended = useRef<string | null>(null);
   const seq = useRef(0);
@@ -240,6 +334,79 @@ export function StreamingChatPanel({
   const [attachedImageIds, setAttachedImageIds] = useState<string[]>([]);
   const [slashIdx, setSlashIdx] = useState(0);
 
+  // A withdrawal can finish after the composer unmounts. Commit it to the
+  // original session's draft, then notify only the matching mounted composer.
+  useEffect(() => {
+    function onWithdraw(event: Event) {
+      const { key, id, error } = (event as CustomEvent).detail;
+      if (key !== draftKey) return;
+      setBusyWithdrawals(new Set(withdrawing));
+      if (error) {
+        setCompactNotice(error);
+        live.current.onTurnFinished();
+        return;
+      }
+      setCompactNotice(null);
+      setRemoved((prev) => [...prev, id]);
+      setInput(sessionStorage.getItem(key) || '');
+      setFileRefs(draftRefs(key));
+      setWithdrawn(priorContexts(key));
+      live.current.onTurnFinished();
+    }
+    window.addEventListener(withdrawalEvent, onWithdraw);
+    return () => window.removeEventListener(withdrawalEvent, onWithdraw);
+  }, [draftKey, setFileRefs]);
+
+  async function withdraw(q: HarnessOverview['queued'][number]) {
+    const token = draftKey + ':' + q.id;
+    if (withdrawing.has(token)) return;
+    withdrawing.add(token);
+    setBusyWithdrawals(new Set(withdrawing));
+    let error = '';
+    try {
+      const result = await request<WithdrawnContext & { message?: string; file_refs?: string[] }>(
+        path(projectId) + '/sessions/' + sid + '/queue/' + q.id,
+        'DELETE',
+      );
+      const { file_refs, message, ...context } = result;
+      const text = [sessionStorage.getItem(draftKey), message || q.message].filter(Boolean).join('\n');
+      const refs = [...new Set([...draftRefs(draftKey), ...(file_refs || [])])];
+      sessionStorage.setItem(draftKey, text);
+      sessionStorage.setItem(draftKey + ':refs', JSON.stringify(refs));
+      sessionStorage.setItem(draftKey + ':withdrawn', JSON.stringify([...priorContexts(draftKey), context]));
+    } catch (e) {
+      error = String(e);
+    } finally {
+      withdrawing.delete(token);
+      window.dispatchEvent(new CustomEvent(withdrawalEvent, { detail: { key: draftKey, id: q.id, error } }));
+    }
+  }
+
+  const widgetToRestore = withdrawn.length === 1 ? withdrawn[0] : undefined;
+  const recoverable = widgetToRestore?.target_widget_id;
+  const attemptedRestore = useRef<WithdrawnContext | undefined>(undefined);
+  useEffect(() => {
+    if (!recoverable || !widgetToRestore || attemptedRestore.current === widgetToRestore) return;
+    const canvas = useCanvas.getState();
+    if (
+      canvas.pid !== projectId ||
+      canvas.documentId !== documentId ||
+      widgetToRestore.document_id !== documentId ||
+      !canvas.byId[recoverable]
+    )
+      return;
+    attemptedRestore.current = widgetToRestore;
+    if (!canvas.target && (!widgetToRestore.revision || widgetToRestore.revision === canvas.revisions[recoverable]))
+      setCanvas({ target: recoverable, selected: recoverable });
+  }, [recoverable, widgetToRestore, projectId, documentId, widgets]);
+  const planner = session?.planner || availableModels[0]?.id || '';
+  const contextChanges = changedContext(withdrawn, session, planner, documentId, permissionMode, target?.id);
+  const changedNotice = contextChanges ? `已撤回，${contextChanges}与排队时不同。请核对后再发送。` : '';
+  const clearWithdrawal = () => {
+    sessionStorage.removeItem(draftKey + ':withdrawn');
+    setWithdrawn([]);
+  };
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -248,6 +415,10 @@ export function StreamingChatPanel({
   useEffect(() => {
     setLiveUsage(contextUsage);
   }, [contextUsage]);
+
+  useEffect(() => {
+    if (!needsModel) setCompactNotice((prev) => (prev === modelNotice ? null : prev));
+  }, [needsModel]);
 
   useEffect(() => {
     if (draftPrompt) {
@@ -280,7 +451,7 @@ export function StreamingChatPanel({
   }, [projectId]);
 
   const attachToJobStream = useCallback(
-    async (pid: string, jobId: string) => {
+    async (pid: string, jobId: string, streamSid = sid) => {
       if (!alive.current || ended.current === jobId || attachedJobIdRef.current === jobId) return;
       abortRef.current?.abort();
       const ctrl = new AbortController();
@@ -302,7 +473,7 @@ export function StreamingChatPanel({
 
       try {
         const resp = await apiFetch(
-          `/api/projects/${encodeURIComponent(pid)}/agent/stream?${sessionQuery}&after_seq=${seq.current}&job_id=${encodeURIComponent(jobId)}`,
+          `/api/projects/${encodeURIComponent(pid)}/agent/stream?session_id=${encodeURIComponent(streamSid)}&after_seq=${seq.current}&job_id=${encodeURIComponent(jobId)}`,
           {
             method: 'GET',
             signal: ctrl.signal,
@@ -311,7 +482,7 @@ export function StreamingChatPanel({
         if (resp.status === 409) {
           ended.current = jobId;
           setStreaming(false);
-          onTurnFinished();
+          live.current.onTurnFinished();
           return;
         }
         if (!resp.ok || !resp.body) {
@@ -345,7 +516,7 @@ export function StreamingChatPanel({
             seq.current = Number(ev.seq);
             const et = String(ev.type || '');
             if (et === 'document_created') {
-              onBoard?.(String(ev.document_id));
+              if (ev.adopted !== false) live.current.onBoard?.(String(ev.document_id));
               continue;
             }
             if (et === 'swarm_plan') {
@@ -358,6 +529,8 @@ export function StreamingChatPanel({
             }
             if (et === 'status') {
               setStatusLine(String(ev.message || ''));
+            } else if (et === 'effort_fallback') {
+              setCompactNotice(String(ev.message));
             } else if (et === 'context_usage' && ev.usage) {
               setLiveUsage(ev.usage as ContextUsage);
             } else if (et === 'context_compacted') {
@@ -407,6 +580,7 @@ export function StreamingChatPanel({
               setPlanFeedback('');
               setStatusLine('计划已生成，等待你批准执行 (/plan)...');
             } else if (et === 'user_prompt_resolved') {
+              setSwarm(undefined);
               setPendingGrill(null);
               setPendingPlan(null);
               setStatusLine('收到回复，继续执行...');
@@ -443,7 +617,7 @@ export function StreamingChatPanel({
               setLiveAssistantText('');
               setLiveTools([]);
               attachedJobIdRef.current = null;
-              onTurnFinished();
+              live.current.onTurnFinished();
               return;
             }
           }
@@ -462,7 +636,7 @@ export function StreamingChatPanel({
         }
       }
     },
-    [onLiveCanvasRefresh, onTurnFinished],
+    [onLiveCanvasRefresh, onTurnFinished, sid],
   );
 
   // Auto re-attach if switching back to a workbench with a running background job!
@@ -470,6 +644,7 @@ export function StreamingChatPanel({
     if (
       activeJob &&
       activeJob.project_id === projectId &&
+      (activeJob.session_id || 'default') === sid &&
       (activeJob.status === 'running' || activeJob.status === 'waiting_approval' || activeJob.status === 'waiting_user')
     ) {
       void attachToJobStream(projectId, activeJob.job_id);
@@ -481,14 +656,19 @@ export function StreamingChatPanel({
       (!activeJob || lastJob.current === activeJob.job_id)
     )
       void attachToJobStream(projectId, lastJob.current);
-  }, [activeJob?.job_id, activeJob?.status, projectId, attempt]);
+  }, [activeJob?.job_id, activeJob?.status, projectId, attempt, sid]);
 
   const slashSuggestions = useMemo(() => {
     const t = input.trimStart();
     if (!t.startsWith('/') || t.includes(' ')) return [];
     const q = t.toLowerCase();
-    return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
-  }, [input]);
+    const extras = skills
+      .map((s) => ({ cmd: '/' + s.name, label: '/' + s.name, desc: s.title || s.description || '项目技能' }))
+      .filter((s) => !SLASH_COMMANDS.some((c) => c.cmd === s.cmd));
+    return [...SLASH_COMMANDS, ...extras].filter(
+      (c) => c.cmd.toLowerCase().startsWith(q) || c.desc.toLowerCase().includes(q.slice(1)),
+    );
+  }, [input, skills]);
 
   const handleUploadImageFile = async (file: File) => {
     const fd = new FormData();
@@ -517,7 +697,18 @@ export function StreamingChatPanel({
     await handleUploadImageFile(file);
   };
 
+  const requireModel = () => {
+    if (!needsModel) return false;
+    setCompactNotice(modelNotice);
+    onOpenLlmSettings();
+    return true;
+  };
   const handleCompact = async (focusNote = '') => {
+    if (requireModel()) return;
+    if (!chatHistory.length) {
+      setCompactNotice('当前没有可压缩的对话，请先发送消息。');
+      return;
+    }
     setCompacting(true);
     setCompactNotice(null);
     try {
@@ -544,11 +735,12 @@ export function StreamingChatPanel({
   const handleBtwQuestion = async (question: string) => {
     const cid = `btw_${Date.now()}`;
     setBtwCards((prev) => [...prev, { id: cid, question, answer: '', loading: true }]);
+    const latest = live.current;
     try {
-      const r = await apiFetch(`${path(projectId, documentId)}/chat/btw?${sessionQuery}`, {
+      const r = await apiFetch(`${path(projectId, latest.documentId)}/chat/btw?${sessionQuery}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question }),
+        body: JSON.stringify({ question, planner: latest.session?.planner || planner, effort: latest.session?.effort }),
       });
       const d = await r.json();
       if (!r.ok || d.error) throw Error(d.message || d.error || d.detail || `HTTP ${r.status}`);
@@ -568,9 +760,27 @@ export function StreamingChatPanel({
     }
   };
 
+  const waitingForSettings = useRef(false);
   const handleSend = async () => {
     const text = input.trim();
-    if (!text) return;
+    if (!text || starting || waitingForSettings.current) return;
+    if (!['/models', '/skills', '/tasks'].includes(text) && requireModel()) return;
+    if ([...withdrawing].some((key) => key.startsWith(draftKey + ':'))) {
+      setCompactNotice('正在撤回消息，请稍后再发送。');
+      return;
+    }
+    if (onBeforeSend) {
+      waitingForSettings.current = true;
+      try {
+        await onBeforeSend();
+        if (!alive.current) return;
+      } catch (e) {
+        setCompactNotice(`设置未保存，已保留消息：${String(e)}`);
+        return;
+      } finally {
+        waitingForSettings.current = false;
+      }
+    }
 
     // 1. `/btw` works EVEN WHILE main Agent job is running, and never pollutes chat_history!
     if (/^\/btw(\s+|$)/i.test(text)) {
@@ -594,16 +804,16 @@ export function StreamingChatPanel({
       onOpenLlmSettings();
       return;
     }
-    if (text === '/skills' || text === '/tasks') {
+    if (text === '/skills') {
+      setCompactNotice(skills.map((s) => '/' + s.name).join(' · ') || '暂无可用技能');
+      setInput('');
+      return;
+    }
+    if (text === '/tasks') {
       try {
-        const info = await request<{ skills: { name: string }[]; jobs: AgentJobSummary[] }>(
-          text === '/tasks' ? '/api/agent/jobs' : path(projectId) + '/overview',
-        );
+        const info = await request<{ jobs: AgentJobSummary[] }>('/api/agent/jobs');
         setCompactNotice(
-          text === '/tasks'
-            ? info.jobs.map((j) => j.project_title + ' · ' + j.user_message + ' · ' + j.status).join(' ｜ ') ||
-                '暂无任务'
-            : info.skills.map((s) => '/' + s.name).join(' '),
+          info.jobs.map((j) => j.project_title + ' · ' + j.user_message + ' · ' + j.status).join(' ｜ ') || '暂无任务',
         );
         setInput('');
       } catch (e) {
@@ -611,26 +821,67 @@ export function StreamingChatPanel({
       }
       return;
     }
+    if (/(^|\s)@[^@\n]*$/u.test(text)) {
+      setCompactNotice('请从 @ 列表选择组件、文件或目录，或删除未完成的引用。');
+      return;
+    }
+    const latest = live.current;
+    if (latest.session?.session_id !== session?.session_id) return;
+    if (target && latest.documentId !== documentId) {
+      setCompactNotice('看板已切换，请重新选择引用的组件。');
+      return;
+    }
+    const delta = changedContext(
+      withdrawn,
+      latest.session,
+      latest.session?.planner || availableModels[0]?.id || '',
+      latest.documentId,
+      latest.permissionMode,
+      target?.id,
+    );
+    if (delta) {
+      waitingForSettings.current = true;
+      try {
+        const accepted = await confirmAction(
+          `撤回消息的${delta}与排队时不同。使用当前看板、模型、权限及引用发送这份草稿吗？`,
+        );
+        if (!accepted || !alive.current) return;
+      } finally {
+        waitingForSettings.current = false;
+      }
+    }
+    const context = {
+      message: text,
+      permission_mode: latest.permissionMode,
+      file_refs: fileRefs,
+      target_widget_id: target?.id,
+      revision: target ? useCanvas.getState().revisions[target.id] : undefined,
+      effort: latest.session?.effort,
+      executor_effort: latest.session?.executor_effort,
+      worker_effort: latest.session?.worker_effort,
+    };
+    const clearSent = () => {
+      if (withdrawn.length) clearWithdrawal();
+      setInput((prev) => (prev.trim() === text ? '' : prev));
+      setFileRefs((prev) => prev.filter((item) => !fileRefs.includes(item)));
+      if (target && useCanvas.getState().target === target.id) setCanvas({ target: null });
+    };
     if (streaming && !starting) {
-      if (target || attachedImageIds.length) {
-        setCompactNotice('排队仅支持纯文本消息');
+      if (attachedImageIds.length) {
+        setCompactNotice('排队暂不支持图片，请移除附件或等待当前任务结束');
         return;
       }
       await submit(
         path(projectId) + '/sessions/' + sid + '/queue',
-        { message: text, document_id: documentId, permission_mode: permissionMode },
+        { ...context, document_id: latest.documentId },
         () => {
-          setInput((prev) => (prev.trim() === text ? '' : prev));
+          clearSent();
           onTurnFinished();
         },
       );
       return;
     }
     if (streaming || starting) return;
-    if (/(^|\s)@[^@\n]*$/u.test(text)) {
-      setCompactNotice('请从 @ 列表选择组件，或删除未完成的引用。');
-      return;
-    }
     setWorkers({});
     setStarting(true);
     setCompactNotice(null);
@@ -639,17 +890,17 @@ export function StreamingChatPanel({
     const imgIds = [...attachedImageIds];
 
     try {
-      const resp = await apiFetch(`${path(projectId, documentId)}/agent/start`, {
+      const actualSid = sid === 'new' && latest.onFirstSend ? await latest.onFirstSend() : sid;
+      if (!actualSid || actualSid === 'new') throw Error('未能创建会话，请重试。');
+      if (!alive.current) return;
+      const resp = await apiFetch(`${path(projectId, latest.documentId)}/agent/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: text,
-          session_id: sid,
-          target_widget_id: target?.id,
-          revision: target ? useCanvas.getState().revisions[target.id] : undefined,
+          ...context,
+          session_id: actualSid,
           active_global_filters: useCanvas.getState().filters,
           image_ids: imgIds,
-          permission_mode: permissionMode,
           mode: 'full',
         }),
       });
@@ -659,11 +910,11 @@ export function StreamingChatPanel({
         return;
       }
       if (!alive.current) return;
-      setInput((prev) => (prev.trim() === text ? '' : prev));
+      clearSent();
       setAttachedImageIds((prev) => prev.filter((id) => !imgIds.includes(id)));
       setStarting(false);
-      onTurnFinished(); // refresh history to show persisted user turn immediately
-      await attachToJobStream(projectId, data.job.job_id);
+      live.current.onTurnFinished(); // refresh history to show persisted user turn immediately
+      await attachToJobStream(projectId, data.job.job_id, actualSid);
     } catch (e) {
       setCompactNotice(`启动后台任务异常：${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -714,19 +965,22 @@ export function StreamingChatPanel({
     );
   };
 
-  const shortModelLabel = (id: string) => {
-    const found = availableModels.find((m) => m.id === id);
-    return (found?.label || id || '未选模型').replace(/-local-proxy$/, ' · oneapi');
-  };
-  const planner = session?.planner || availableModels[0]?.id || '';
-  async function chooseModel(id: string, executor = false) {
-    const previous = executor ? session?.executor || planner : planner;
+  async function chooseModel(id: string, role: 'planner' | 'executor' | 'worker') {
+    const inherited = role === 'worker' && session?.orchestrate ? session.executor || planner : planner;
+    const previous = session?.[role] || inherited;
     if (id && id.split('::')[0] !== previous.split('::')[0]) {
-      const label = shortModelLabel(id);
+      const label = modelLabel(
+        availableModels.find((m) => m.id === id),
+        id,
+      );
       if (!(await confirmAction(`切换模型服务商后，必要的会话上下文和项目数据将发送至 ${label}。继续？`))) return;
     }
     if (!alive.current) return;
-    if (executor) onSession?.({ executor: id });
+    const selected = availableModels.find((m) => m.id === (id || inherited));
+    const field = role === 'planner' ? 'effort' : role === 'worker' ? 'worker_effort' : 'executor_effort';
+    const level = session?.[field] || 'default';
+    const patch = { [field]: selected?.efforts?.includes(level) ? level : 'default' };
+    if (onSession) onSession({ [role]: id, ...patch });
     else onQuickSwitchModel(id);
   }
 
@@ -751,13 +1005,16 @@ export function StreamingChatPanel({
                   })
                 }
               />
-              <select
+              <Combobox
+                aria-label={`子任务 ${i + 1} 模型`}
                 className="cdx-select"
                 value={t.model}
                 onChange={(e) =>
                   setSwarm({
                     ...swarm,
-                    tasks: swarm.tasks.map((v, j) => (j === i ? { ...v, model: e.target.value } : v)),
+                    tasks: swarm.tasks.map((v, j) =>
+                      j === i ? { ...v, model: e.target.value, effort: 'default' } : v,
+                    ),
                   })
                 }
               >
@@ -767,7 +1024,15 @@ export function StreamingChatPanel({
                     {availableModels.find((a) => a.id === m)?.label || m}
                   </option>
                 ))}
-              </select>
+              </Combobox>
+              <EffortSlider
+                model={availableModels.find((m) => m.id === t.model)}
+                caption={`子任务 ${i + 1} 思考强度`}
+                value={t.effort}
+                set={(effort) =>
+                  setSwarm({ ...swarm, tasks: swarm.tasks.map((v, j) => (j === i ? { ...v, effort } : v)) })
+                }
+              />
             </div>
           ))}
           <div className="hs-row">
@@ -882,22 +1147,27 @@ export function StreamingChatPanel({
       <div className="cdx-chat-scroll" ref={scrollRef}>
         {chatHistory.length === 0 && !streaming && (
           <div className="cdx-chat-welcome">
-            <div style={{ fontSize: '13.5px', fontWeight: 600, color: '#18181b', marginBottom: '6px' }}>
-              今天想完成什么？
-            </div>
-            <p style={{ margin: '0 0 10px', fontSize: '12px', color: '#71717a', lineHeight: 1.6 }}>
-              描述任务，输入 / 选择技能，或用 @ 引用看板组件。
-            </p>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+            <h2>今天想完成什么？</h2>
+            <div>
               {[
-                '/plan 梳理项目结构和待办事项',
-                '/grill-me 对齐当前业务核心指标口径与筛选维度',
-                '/gap 对比两份数据，生成差异看板',
-              ].map((q) => (
-                <button key={q} type="button" className="cdx-prompt-chip" onClick={() => setInput(q)}>
-                  {q}
-                </button>
-              ))}
+                ['gap', '对比差异'],
+                ['dashboard', '看板草图'],
+                ['grill-me', '梳理口径'],
+              ]
+                .filter(([cmd]) => cmd === 'grill-me' || skills.some((s) => s.name === cmd))
+                .map(([cmd, label]) => (
+                  <button
+                    key={cmd}
+                    type="button"
+                    className="cdx-prompt-chip"
+                    onClick={() => {
+                      setInput('/' + cmd + ' ');
+                      editor.current?.focus();
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
             </div>
           </div>
         )}
@@ -924,6 +1194,11 @@ export function StreamingChatPanel({
                     : m.target_widget_id}
                 </div>
               )}
+              {m.file_refs?.map((ref) => (
+                <span key={ref} className="mention-tag" title={ref}>
+                  @ {ref}
+                </span>
+              ))}
               {m.role === 'assistant' ? <Message value={m.content} /> : <div className="cdx-msg-body">{m.content}</div>}
               {m.change_group && (m.document_id || '') === documentId && (
                 <button className="cdx-link-btn" onClick={() => void restore(false, m.change_group)}>
@@ -1039,13 +1314,15 @@ export function StreamingChatPanel({
                   >
                     允许一次
                   </button>
-                  <button
-                    type="button"
-                    className="cdx-btn cdx-btn-sm"
-                    onClick={() => void handleResolveApproval('allow_category_session')}
-                  >
-                    本会话同类放行
-                  </button>
+                  {pendingApproval.tool_name !== 'skill_install' && (
+                    <button
+                      type="button"
+                      className="cdx-btn cdx-btn-sm"
+                      onClick={() => void handleResolveApproval('allow_category_session')}
+                    >
+                      本会话同类放行
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="cdx-btn cdx-btn-sm"
@@ -1165,27 +1442,39 @@ export function StreamingChatPanel({
       </div>
 
       {/* Pending messages are withdrawable until dispatched. */}
-      {queued.map((q) => (
-        <div key={q.id} className="hs-row hs-queue">
+      {queued
+        .filter((q) => !removed.includes(q.id))
+        .map((q) => (
+          <div key={q.id} className="hs-row hs-queue">
+            <span>
+              {q.paused ? '已暂停 · 撤回后可重发' : '排队'} · {q.message}
+            </span>
+            <button
+              type="button"
+              disabled={busyWithdrawals.has(draftKey + ':' + q.id)}
+              onClick={() => void withdraw(q)}
+            >
+              {busyWithdrawals.has(draftKey + ':' + q.id) ? '撤回中…' : '撤回'}
+            </button>
+          </div>
+        ))}
+      {changedNotice && (
+        <div role="status" className="cdx-sync-banner">
           <span>
-            {q.paused ? '已暂停 · 撤回后可重发' : '排队'} · {q.message}
+            {changedNotice}
+            {recoverable && target?.id !== recoverable ? ` 原组件：${recoverable}` : ''}
           </span>
-          <button
-            onClick={async () => {
-              try {
-                await request(path(projectId) + '/sessions/' + sid + '/queue/' + q.id, 'DELETE');
-                setInput((prev) => [prev, q.message].filter(Boolean).join('\n'));
-                onTurnFinished();
-              } catch (e) {
-                setCompactNotice(String(e));
-              }
-            }}
-          >
-            撤回
+        </div>
+      )}
+      {needsModel && !chatHistory.length && !compactNotice && (
+        <div className="cdx-sync-banner" role="status">
+          尚未配置模型，添加 API 服务商后即可开始对话。
+          <button className="cdx-link-btn" onClick={onOpenLlmSettings}>
+            打开设置
           </button>
         </div>
-      ))}
-      <div className="cdx-composer-wrap">
+      )}
+      <div className="cdx-composer-wrap bih-composer">
         {popup}
         {!popup && slashSuggestions.length > 0 && (
           <div className="cdx-slash-menu" role="listbox" aria-label="Harness 快捷指令">
@@ -1215,7 +1504,26 @@ export function StreamingChatPanel({
           </div>
         )}
 
+        {contextBar}
         <div className="cdx-composer-box">
+          {!!fileRefs.length && (
+            <div className="bih-ref-chips">
+              {fileRefs.map((ref) => (
+                <button
+                  type="button"
+                  title={ref}
+                  aria-label={'移除引用 ' + ref}
+                  className="mention-tag"
+                  key={ref}
+                  onClick={() => setFileRefs((prev) => prev.filter((r) => r !== ref))}
+                >
+                  <IconFile />
+                  <span>{ref}</span>
+                  <IconClose size={12} />
+                </button>
+              ))}
+            </div>
+          )}
           {target && (
             <button className="mention-tag" onClick={() => setCanvas({ target: null })} title="解除引用">
               @ {target.title}　×
@@ -1226,13 +1534,12 @@ export function StreamingChatPanel({
             onSelect={(e) => moveCursor(e.currentTarget.selectionStart)}
             className="cdx-composer-input"
             rows={2}
-            placeholder={
-              streaming ? '后台运行中 · 可输入 /btw <问题> 随时旁路快问...' : '输入问题，@ 引用组件，/ 使用指令'
-            }
+            placeholder="和BI Harness一起工作"
             value={input}
             onChange={(e) => {
               moveCursor(e.target.selectionStart);
               setInput(e.target.value);
+              if (!e.target.value && withdrawn.length) clearWithdrawal();
               setSlashIdx(0);
             }}
             onPaste={(e) => void handlePasteImage(e)}
@@ -1251,7 +1558,7 @@ export function StreamingChatPanel({
                 }
                 if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
                   e.preventDefault();
-                  setInput(`${slashSuggestions[slashIdx].cmd} `);
+                  setInput(`${(slashSuggestions[slashIdx] || slashSuggestions[0]).cmd} `);
                   return;
                 }
               }
@@ -1262,82 +1569,53 @@ export function StreamingChatPanel({
             }}
           />
 
-          <div className="agent-source">
-            <button
-              onClick={() => {
-                setInput((v) => v + '@');
-                moveCursor(input.length + 1);
-                editor.current?.focus();
-              }}
-              title="引用组件"
-            >
-              @
-            </button>
-            <button disabled={streaming} onClick={() => showConfig(!config)}>
-              {session?.orchestrate ? '编排中' : '单模型'} ▾
-            </button>
-            <span>{sourceLabel}权限</span>
-            {streaming && input.trim() && <button onClick={() => void handleSend()}>排队</button>}
-            {!llmStatus?.configured && !availableModels.length && <button onClick={onOpenLlmSettings}>配置模型</button>}
-            {config && session && (
-              <div className="hs-config hs-stack">
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={session.orchestrate}
-                    onChange={(e) => onSession?.({ orchestrate: e.target.checked })}
-                  />{' '}
-                  Orchestrator · 规划与执行分工
-                </label>
-                <label>
-                  执行 / 子任务默认模型
-                  <select value={session.executor} onChange={(e) => void chooseModel(e.target.value, true)}>
-                    <option value="">跟随主模型</option>
-                    {availableModels.map((m) => (
-                      <option value={m.id} key={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  项目权限
-                  <select
-                    aria-label="记住项目权限"
-                    value={projectMode || 'inherit'}
-                    onChange={(e) => onProjectMode?.(e.target.value as Mode | 'inherit')}
-                  >
-                    <option value="inherit">继承 Harness 默认</option>
-                    {modes.map(([k, v]) => (
-                      <option key={k} value={k}>
-                        {v}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <small>Full：可按当前系统权限跨目录读写和执行命令，不逐次审批。</small>
-                <button
-                  onClick={() => {
-                    showConfig(false);
-                    onOpenLlmSettings();
-                  }}
-                >
-                  管理模型与服务商
-                </button>
-              </div>
-            )}
-          </div>
           <div className="cdx-composer-bar">
             <div className="cdx-composer-left">
-              <button
-                type="button"
+              <Dropdown
                 className="cdx-plus-btn"
-                title="附带参考图（也支持直接 Cmd+V 粘贴）"
-                aria-label="添加附件"
-                onClick={() => fileInputRef.current?.click()}
+                title="添加附件或打开文件"
+                align="start"
+                label={<IconPlus size={18} />}
               >
-                <IconPlus size={16} />
-              </button>
+                <button type="button" onClick={() => fileInputRef.current?.click()}>
+                  <IconImage />
+                  附带参考图
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const inputEl = editor.current;
+                    const at = inputEl?.selectionStart ?? input.length;
+                    const prefix = at && !/\s/.test(input[at - 1]) ? ' @' : '@';
+                    const pos = at + prefix.length;
+                    setInput(input.slice(0, at) + prefix + input.slice(inputEl?.selectionEnd ?? at));
+                    moveCursor(pos);
+                    inputEl?.focus();
+                    requestAnimationFrame(() => inputEl?.setSelectionRange(pos, pos));
+                  }}
+                >
+                  <IconFile />
+                  引用文件或组件
+                </button>
+                {onOpenFiles && (
+                  <button type="button" onClick={onOpenFiles}>
+                    <IconFolder />
+                    项目文件
+                  </button>
+                )}
+                {onNewBoard && (
+                  <button type="button" onClick={onNewBoard}>
+                    <IconFilePlus />
+                    新建看板
+                  </button>
+                )}
+                {onOpenBoard && (
+                  <button type="button" onClick={onOpenBoard}>
+                    <IconLayoutGrid />
+                    打开看板
+                  </button>
+                )}
+              </Dropdown>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1349,44 +1627,82 @@ export function StreamingChatPanel({
                   e.target.value = '';
                 }}
               />
-              <select
-                aria-label="权限档位"
-                className="cdx-perm-select"
-                title="仅切换当前会话"
-                value={permissionMode}
-                onChange={(e) => onChangePermissionMode(e.target.value as Mode)}
+              <Dropdown
+                title="权限档位"
+                align="start"
+                className={`bih-permissions ${permissionMode === 'full' ? 'bih-unrestricted' : ''}`}
+                label={
+                  <>
+                    <svg width="14" height="14" fill="none" viewBox="0 0 16 16" aria-hidden="true">
+                      <path
+                        d="M8 1.4 14 3.6v4.1c0 3.1-3.3 5.9-6 7-2.7-1.1-6-3.9-6-7V3.6L8 1.4Z"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                      />
+                      <path
+                        d="m5.2 7.7 2 2 3.6-4"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span>{modes.find(([k]) => k === permissionMode)?.[1]}</span>
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path
+                        d="m4 6 4 4 4-4"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </>
+                }
               >
-                <option value="full">Full</option>
-                <option value="auto_write">Auto</option>
-                <option value="strict">Request</option>
-              </select>
+                <small className="bih-perm-section">本次会话 · 当前来自{sourceLabel || '全局'}</small>
+                {modes.map(([k, name]) => (
+                  <button type="button" key={k} onClick={() => onChangePermissionMode(k as Mode)}>
+                    <div className="bih-perm-copy">
+                      <b>{name}</b>
+                      <small>
+                        {k === 'full'
+                          ? '按系统用户权限跨目录读写和执行，安装技能仍需确认'
+                          : k === 'auto_write'
+                            ? '自动编辑项目文件，删除和执行需审批'
+                            : '写入、执行与外部工具需审批'}
+                      </small>
+                    </div>
+                    {k === permissionMode ? '✓' : ''}
+                  </button>
+                ))}
+                {onProjectMode && (
+                  <>
+                    <small className="bih-perm-section">记住项目权限</small>
+                    {[['inherit', '继承全局'], ...modes].map(([key, name]) => (
+                      <button type="button" key={key} onClick={() => onProjectMode(key as Mode | 'inherit')}>
+                        {name}
+                        {key === (projectMode || 'inherit') ? ' ✓' : ''}
+                      </button>
+                    ))}
+                  </>
+                )}
+              </Dropdown>
             </div>
-
             <div className="cdx-composer-right">
               <ContextRing usage={liveUsage} busy={compacting} onCompactClick={() => void handleCompact('')} />
-              <select
-                aria-label="切换模型"
-                className="cdx-model-inline-select"
-                value={planner}
-                onChange={(e) => void chooseModel(e.target.value)}
-                title={shortModelLabel(planner)}
-              >
-                {planner && !availableModels.some((m) => m.id === planner) && (
-                  <option value={planner} disabled>
-                    模型不可用 · {planner.split('::').at(-1)}
-                  </option>
-                )}
-                {availableModels.length === 0 ? (
-                  <option value="">未配置模型</option>
-                ) : (
-                  availableModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {shortModelLabel(m.id)}
-                    </option>
-                  ))
-                )}
-              </select>
-
+              <ComposerPicker
+                session={session}
+                models={availableModels}
+                patch={(patch) => onSession?.(patch)}
+                choose={chooseModel}
+                settings={onOpenLlmSettings}
+              />
+              {streaming && input.trim() && !/^\/(btw|compact)/i.test(input.trim()) && (
+                <button className="bih-enqueue" onClick={() => void handleSend()}>
+                  排队
+                </button>
+              )}
               {streaming && !/^\/(btw|compact)/i.test(input.trim()) ? (
                 <button
                   type="button"

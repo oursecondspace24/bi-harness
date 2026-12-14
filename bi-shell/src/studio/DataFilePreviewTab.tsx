@@ -1,6 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../platform/bridge';
 import { downloadRowsAsCsv } from '../runtime/format';
+import { path } from './canvasStore';
+import { Select } from '../components/ui';
+import { IconTable } from '../components/Icons';
 
 interface PreviewSchemaCol {
   name: string;
@@ -23,6 +26,7 @@ interface DataPreviewPayload {
 
 interface DataFilePreviewTabProps {
   projectId: string;
+  ensureDocument?: () => Promise<string>;
   filePath: string;
   onMaterialized: () => void;
   onOpenSqlForFile: (sql: string, suggestedTitle: string) => void;
@@ -30,6 +34,7 @@ interface DataFilePreviewTabProps {
 
 export function DataFilePreviewTab({
   projectId,
+  ensureDocument,
   filePath,
   onMaterialized,
   onOpenSqlForFile,
@@ -41,8 +46,10 @@ export function DataFilePreviewTab({
   const [tableName, setTableName] = useState('');
   const [ingesting, setIngesting] = useState(false);
   const [ingestMsg, setIngestMsg] = useState<string | null>(null);
+  const loadSeq = useRef(0);
 
   const loadPreview = async (targetSheet: string | null) => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     setError(null);
     try {
@@ -53,6 +60,7 @@ export function DataFilePreviewTab({
       });
       if (!r.ok) throw new Error(await r.text());
       const d: DataPreviewPayload = await r.json();
+      if (seq !== loadSeq.current) return;
       setData(d);
       setSheet(d.active_sheet);
       const baseSlug = d.name
@@ -62,23 +70,28 @@ export function DataFilePreviewTab({
         .toLowerCase();
       setTableName(`raw_${baseSlug || 'data'}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (seq === loadSeq.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   };
 
   useEffect(() => {
     setIngestMsg(null);
     void loadPreview(null);
+    return () => {
+      loadSeq.current++;
+    };
   }, [projectId, filePath]);
 
   const handleMaterialize = async () => {
-    if (!tableName.trim()) return;
+    if (!tableName.trim() || ingesting) return;
     setIngesting(true);
     setIngestMsg(null);
     try {
-      const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files/ingest-to-db`, {
+      const documentId = await ensureDocument?.();
+      if (ensureDocument && !documentId) return;
+      const r = await apiFetch(`${path(projectId, documentId)}/files/ingest-to-db`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -90,7 +103,7 @@ export function DataFilePreviewTab({
       });
       const d = await r.json();
       if (!r.ok || d.error) throw new Error(d.message || JSON.stringify(d));
-      setIngestMsg(`已物化写入表 ${tableName.trim()}（${d.row_count ?? ''} 行）`);
+      setIngestMsg(`已导入 ${tableName.trim()}${d.row_count != null ? `（${d.row_count} 行）` : ''}`);
       onMaterialized();
     } catch (e) {
       setIngestMsg(`入库失败：${e instanceof Error ? e.message : String(e)}`);
@@ -105,19 +118,33 @@ export function DataFilePreviewTab({
     const sql =
       ext === 'parquet'
         ? `-- 零拷贝直查当前目录 Parquet 文件\nSELECT * FROM read_parquet('${esc}') LIMIT 100;`
-        : ext === 'json' || ext === 'jsonl'
+        : ext === 'json' || ext === 'jsonl' || ext === 'ndjson'
           ? `-- 零拷贝直查 JSON\nSELECT * FROM read_json_auto('${esc}') LIMIT 100;`
           : `-- 零拷贝直查当前目录 CSV 文件\nSELECT * FROM read_csv_auto('${esc}') LIMIT 100;`;
-    onOpenSqlForFile(sql, `query_${filePath.split('/').pop()?.replace(/\.[^.]+$/, '') || 'data'}.sql`);
+    onOpenSqlForFile(
+      sql,
+      `query_${
+        filePath
+          .split('/')
+          .pop()
+          ?.replace(/\.[^.]+$/, '') || 'data'
+      }.sql`,
+    );
   };
 
   if (loading) {
-    return <div className="ide-tab-pad">正在零拷贝读取 <code>{filePath}</code>...</div>;
+    return (
+      <div className="ide-tab-pad">
+        正在零拷贝读取 <code>{filePath}</code>...
+      </div>
+    );
   }
   if (error || !data) {
     return (
       <div className="ide-tab-pad">
-        <div className="bih-error-box">无法预览 {filePath}：{error || '未知错误'}</div>
+        <div className="bih-error-box">
+          无法预览 {filePath}：{error || '未知错误'}
+        </div>
       </div>
     );
   }
@@ -126,22 +153,24 @@ export function DataFilePreviewTab({
     <div className="ide-tab-pad" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
       <div className="ide-data-bar">
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <strong style={{ fontSize: '14px' }}>📊 {data.path}</strong>
+          <IconTable />
+          <strong>{data.path}</strong>
           <span className="bih-pill bih-pill-neutral tabular">共 {data.row_count.toLocaleString('zh-CN')} 行</span>
           <span className="bih-pill bih-pill-neutral tabular">{data.columns.length} 列</span>
           {data.sheets.length > 1 && (
-            <span className="bih-seg">
+            <Select
+              aria-label="工作表"
+              disabled={ingesting}
+              value={sheet || ''}
+              onChange={(e) => {
+                setIngestMsg(null);
+                void loadPreview(e.target.value);
+              }}
+            >
               {data.sheets.map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  className={s === sheet ? 'on' : ''}
-                  onClick={() => void loadPreview(s)}
-                >
-                  {s}
-                </button>
+                <option key={s}>{s}</option>
               ))}
-            </span>
+            </Select>
           )}
         </div>
 
@@ -156,11 +185,17 @@ export function DataFilePreviewTab({
             className="bih-input"
             style={{ width: '150px', fontSize: '12px', padding: '5px 8px', fontFamily: 'var(--bih-font-mono)' }}
             value={tableName}
+            disabled={ingesting}
             onChange={(e) => setTableName(e.target.value)}
             placeholder="目标 DuckDB 表名"
           />
-          <button type="button" className="bih-btn bih-btn-primary" disabled={ingesting} onClick={() => void handleMaterialize()}>
-            {ingesting ? '入库中...' : '物化建表入库'}
+          <button
+            type="button"
+            className="bih-btn bih-btn-primary"
+            disabled={ingesting || !tableName.trim()}
+            onClick={() => void handleMaterialize()}
+          >
+            {ingesting ? '导入中…' : ensureDocument ? '导入看板' : '物化建表入库'}
           </button>
           <button
             type="button"
@@ -173,7 +208,15 @@ export function DataFilePreviewTab({
       </div>
 
       {ingestMsg && (
-        <div style={{ padding: '8px 12px', borderRadius: '8px', background: 'var(--bih-accent-soft)', color: 'var(--bih-accent)', fontSize: '12.5px' }}>
+        <div
+          style={{
+            padding: '8px 12px',
+            borderRadius: '8px',
+            background: 'var(--bih-accent-soft)',
+            color: 'var(--bih-accent)',
+            fontSize: '12.5px',
+          }}
+        >
           {ingestMsg}
         </div>
       )}
@@ -183,7 +226,15 @@ export function DataFilePreviewTab({
         {data.schema.map((col) => (
           <div key={col.name} className="ide-schema-chip">
             <div style={{ fontWeight: 700, fontSize: '12px' }}>{col.name}</div>
-            <div style={{ fontSize: '11px', color: 'var(--bih-text-muted)', display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+            <div
+              style={{
+                fontSize: '11px',
+                color: 'var(--bih-text-muted)',
+                display: 'flex',
+                justifyContent: 'space-between',
+                gap: '8px',
+              }}
+            >
               <span>{col.type}</span>
               <span className="tabular" style={{ color: col.null_rate > 20 ? 'var(--bih-negative)' : undefined }}>
                 空 {col.null_rate}%

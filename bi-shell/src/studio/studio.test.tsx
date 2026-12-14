@@ -152,7 +152,7 @@ test('IME enter never submits; mention persists and a failed launch keeps the dr
       onTurnFinished={noop}
     />,
   );
-  const input = screen.getByPlaceholderText(/输入问题/) as HTMLTextAreaElement;
+  const input = screen.getByPlaceholderText(/和BI Harness一起工作/) as HTMLTextAreaElement;
   fireEvent.change(input, { target: { value: '@收' } });
   fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
   expect(get().target).toBeNull();
@@ -172,6 +172,9 @@ test('IME enter never submits; mention persists and a failed launch keeps the dr
 });
 
 test('a truncated SQL preview cannot be run or saved', async () => {
+  // jsdom does not implement the two range measurements CodeMirror schedules.
+  Range.prototype.getClientRects ??= () => document.body.getClientRects();
+  Range.prototype.getBoundingClientRect ??= () => document.body.getBoundingClientRect();
   http.mockResolvedValueOnce(ok({ truncated: true, editable: false, content: 'preview', revision: '1' }));
   render(
     <CodeEditorTab
@@ -292,6 +295,7 @@ test('Mod+S uses the latest draft revision, keeps the current canvas and support
   };
   const save = vi.fn();
   http.mockImplementation(async (url, init) => {
+    if (url === '/api/studio/bootstrap') return ok({ project_id: 'p', ui_state: {}, recent: [] });
     if (url === '/api/projects') return ok({ projects: [{ project_id: 'p', title: 'Sales project' }] });
     if (url === '/api/llm/config') return ok({}, 404);
     if (url === '/api/llm/providers') return ok({ providers: [] });
@@ -313,7 +317,8 @@ test('Mod+S uses the latest draft revision, keeps the current canvas and support
   };
   try {
     render(<StudioApp />);
-    fireEvent.click(await screen.findByText('Sales project'));
+    fireEvent.click(await screen.findByTitle('展开资源栏'));
+    fireEvent.click(await screen.findByTitle('看板'));
     fireEvent.click(await screen.findByTitle('sales.bihx'));
     const button = await screen.findByTitle('保存看板 (Ctrl/⌘+S)');
     const current = get().page;
