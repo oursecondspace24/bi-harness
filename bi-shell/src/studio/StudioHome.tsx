@@ -9,16 +9,20 @@ export function StudioHome({
   recent,
   jobs,
   open,
+  openJob,
   folder,
   create,
+  openBoard,
   settings,
 }: {
   projects: ProjectSummary[];
   recent: RecentWorkspaceEntry[];
   jobs: AgentJobSummary[];
   open: (id: string) => void;
+  openJob: (job: AgentJobSummary) => void;
   folder: (path?: string) => void;
   create: () => void;
+  openBoard: () => void;
   settings: () => void;
 }) {
   const [search, set] = useState('');
@@ -53,17 +57,20 @@ export function StudioHome({
       <div>
         <div className="home-heading">
           <div>
-            <h1>工作台</h1>
-            <p>打开一个项目，继续你的分析。</p>
+            <h1>项目</h1>
+            <p>从会话开始，或直接打开一份看板。</p>
           </div>
           <div className="st-inline">
+            <button className="cdx-btn" onClick={openBoard}>
+              打开 .bihx
+            </button>
             <button className="cdx-btn" onClick={() => folder()}>
               <IconFolder />
               打开目录
             </button>
             <button className="cdx-btn cdx-btn-dark" onClick={create}>
               <IconPlus />
-              新建工作台
+              新建项目
             </button>
           </div>
         </div>
@@ -71,9 +78,9 @@ export function StudioHome({
           <section className="home-jobs">
             <h3>正在进行</h3>
             {jobs.map((j) => (
-              <button key={j.job_id} onClick={() => open(j.project_id)}>
+              <button key={j.job_id} onClick={() => openJob(j)} title={j.user_message}>
                 <i />
-                {j.project_title}
+                {j.project_title} · {j.user_message.slice(0, 28)}
                 <span>{j.status === 'running' ? '分析中' : '需要你确认'}</span>
               </button>
             ))}
@@ -83,7 +90,7 @@ export function StudioHome({
           <h3>最近使用</h3>
           <input
             type="search"
-            aria-label="搜索工作台"
+            aria-label="搜索项目"
             placeholder="搜索名称或路径"
             value={search}
             onChange={(e) => set(e.target.value)}
@@ -110,7 +117,7 @@ export function StudioHome({
             </div>
           ))}
           {!shown.length && (
-            <div className="st-empty">{search ? '没有匹配的工作台' : '选择本地文件夹或新建工作台，即可开始。'}</div>
+            <div className="st-empty">{search ? '没有匹配的项目' : '选择本地文件夹或新建项目，即可开始。'}</div>
           )}
         </div>
         <button className="home-settings" onClick={settings}>

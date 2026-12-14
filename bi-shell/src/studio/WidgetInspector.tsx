@@ -182,12 +182,13 @@ export function AddWidget({
   const [error, setError] = useState('');
   const [custom, setCustom] = useState('');
   const pid = useCanvas((s) => s.pid);
+  const documentId = useCanvas((s) => s.documentId);
   async function add() {
     setBusy(true);
     setError('');
     try {
       const { minimal_example: example } = await request<SchemaResult>(`/api/schemas/${kind}`);
-      if (useCanvas.getState().pid !== pid) return;
+      if (useCanvas.getState().pid !== pid || useCanvas.getState().documentId !== documentId) return;
       const spec = emptyWidget(kind, example, custom || componentIds[0]);
       spec.section = useCanvas.getState().page?.widgets.at(-1)?.section || '00';
       spec.title = title.trim() || names[kind];
@@ -293,6 +294,7 @@ function Text({
   }
   const props = {
     value: text,
+    'aria-invalid': !!err,
     onCompositionStart: () => {
       composing.current = true;
     },
@@ -712,7 +714,7 @@ export function WidgetInspector({
   reference: Pick;
   componentIds: string[];
 }) {
-  const w = useCanvas((s) => s.page?.widgets.find((v) => v.id === s.selected));
+  const w = useCanvas((s) => (s.selected ? s.byId[s.selected] : undefined));
   return w ? (
     <Inspector
       key={w.id + ':' + w.type}
@@ -743,6 +745,7 @@ function Inspector({
   const [schema, setSchema] = useState<Record<string, Schema>>({});
   const [fields, setFields] = useState<string[]>([]);
   const pid = useCanvas((s) => s.pid);
+  const documentId = useCanvas((s) => s.documentId);
   const rev = useCanvas((s) => s.revisions[w.id]);
   const result = useCanvas((s) => s.results[w.id]);
   const page = useCanvas((s) => s.page)!;
@@ -765,7 +768,9 @@ function Inspector({
     let current = true;
     setFields([]);
     if (q?.view)
-      request<{ columns: { name: string }[] }>(`${path(pid)}/relations/${encodeURIComponent(q.view)}/schema`)
+      request<{ columns: { name: string }[] }>(
+        `${path(pid, documentId)}/relations/${encodeURIComponent(q.view)}/schema`,
+      )
         .then((r) => {
           if (current) setFields(r.columns.map((c) => c.name));
         })
@@ -773,11 +778,11 @@ function Inspector({
     return () => {
       current = false;
     };
-  }, [pid, q?.view]);
+  }, [pid, documentId, q?.view]);
   const change = (k: string, v: unknown) => {
-    if (pid !== useCanvas.getState().pid) return;
     const state = useCanvas.getState();
-    const latest = state.page?.widgets.find((x) => x.id === w.id);
+    if (pid !== state.pid || documentId !== state.documentId) return;
+    const latest = state.byId[w.id];
     // A debounce for field B may span acknowledgment of field A. Only rebase
     // when the specific field being edited has not changed in the meantime.
     if (latest && JSON.stringify(latest[k]) === JSON.stringify(w[k]))

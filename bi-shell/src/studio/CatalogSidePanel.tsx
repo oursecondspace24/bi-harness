@@ -3,9 +3,11 @@ import { apiFetch } from '../platform/bridge';
 import { THEME_PALETTES } from '../themes/tokens';
 import type { CatalogData, ThemeId } from '../types';
 import { IconSparkles } from '../components/Icons';
+import { path } from './canvasStore';
 
 interface CatalogSidePanelProps {
   projectId: string;
+  documentId: string;
   catalog: CatalogData | null;
   activeThemeId?: string;
   hasPage: boolean;
@@ -16,6 +18,7 @@ interface CatalogSidePanelProps {
 
 export function CatalogSidePanel({
   projectId,
+  documentId,
   catalog,
   activeThemeId,
   hasPage,
@@ -35,7 +38,7 @@ export function CatalogSidePanel({
     setBusyId(moduleId);
     setStatusMsg(null);
     try {
-      const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/catalog/apply-module`, {
+      const r = await apiFetch(`${path(projectId, documentId)}/catalog/apply-module`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -95,7 +98,11 @@ export function CatalogSidePanel({
         ))}
       </div>
 
-      {statusMsg && <div className="cdx-notice" style={{ margin: '8px 12px 0' }}>{statusMsg}</div>}
+      {statusMsg && (
+        <div className="cdx-notice" style={{ margin: '8px 12px 0' }}>
+          {statusMsg}
+        </div>
+      )}
 
       <div className="cdx-sidepanel-scroll">
         {tab === 'themes' && (
@@ -111,7 +118,11 @@ export function CatalogSidePanel({
                   {(t.palette || []).slice(0, 6).map((c, i) => (
                     <span key={i} className="cdx-swatch" style={{ background: c }} title={c} />
                   ))}
-                  <span className="cdx-swatch" style={{ background: t.tokens.bg, borderColor: t.tokens.border }} title="背景色" />
+                  <span
+                    className="cdx-swatch"
+                    style={{ background: t.tokens.bg, borderColor: t.tokens.border }}
+                    title="背景色"
+                  />
                 </div>
                 <div className="cdx-cat-actions">
                   <code style={{ fontSize: '11px', color: '#6b7280' }}>{t.id}</code>
@@ -160,7 +171,7 @@ export function CatalogSidePanel({
             <div className="cdx-cat-group-label">自定义页面模板 ({catalog?.custom_templates?.length || 0})</div>
             {(catalog?.custom_templates || []).length === 0 ? (
               <div className="cdx-empty-card">
-                暂无自定义模板。你可以让 Agent 通过 <code>catalog_upsert_template</code> 将当前优秀看板沉淀为团队复用模板。
+                暂无自定义模板。你可以让助手通过 <code>catalog_upsert_template</code> 将当前优秀看板沉淀为团队复用模板。
               </div>
             ) : (
               (catalog?.custom_templates || []).map((tpl) => (
@@ -175,9 +186,11 @@ export function CatalogSidePanel({
                     <button
                       type="button"
                       className="cdx-btn cdx-btn-sm"
-                      onClick={() => onAskAgentPrompt(`请使用模板 \`${tpl.id}\` 为当前项目初始化 BI 看板，并绑定现有数据视图。`)}
+                      onClick={() =>
+                        onAskAgentPrompt(`请使用模板 \`${tpl.id}\` 为当前项目初始化 BI 看板，并绑定现有数据视图。`)
+                      }
                     >
-                      让 Agent 应用
+                      让助手应用
                     </button>
                   </div>
                 </div>
@@ -201,7 +214,8 @@ export function CatalogSidePanel({
           <div className="cdx-cat-list">
             {(catalog?.modules || []).length === 0 ? (
               <div className="cdx-empty-card">
-                暂无可复用模块预设。可点击右上角「AI 生成」或向 Agent 指令：<code>创建一个高管达成率模块预设并保存到组件库</code>。
+                暂无可复用模块预设。可点击右上角「AI 生成」或在会话中输入：
+                <code>创建一个高管达成率模块预设并保存到组件库</code>。
               </div>
             ) : (
               (catalog?.modules || []).map((m) => (
@@ -232,7 +246,9 @@ export function CatalogSidePanel({
           <div className="cdx-cat-list">
             {(catalog?.components || []).length === 0 ? (
               <div className="cdx-empty-card">
-                暂无声明式自定义组件。支持基于 <code>grid / stack / metric / progress / badge / text / chart / table</code> 安全 DSL 构建，零任意 JS/HTML，100% 兼容离线 WASM 导出。
+                暂无声明式自定义组件。支持基于{' '}
+                <code>grid / stack / metric / progress / badge / text / chart / table</code> 安全 DSL 构建，零任意
+                JS/HTML，100% 兼容离线 WASM 导出。
               </div>
             ) : (
               (catalog?.components || []).map((c) => (

@@ -20,6 +20,16 @@ import type {
   UIStateConfig,
   WidgetSpec,
 } from '../types';
+import {
+  BoardDialog,
+  SessionList,
+  models,
+  type Board,
+  type Mode,
+  type Provider,
+  type Session,
+  type HarnessOverview,
+} from './Harness';
 import { StudioHome } from './StudioHome';
 import { StudioCanvas } from './StudioCanvas';
 import { WidgetInspector } from './WidgetInspector';
@@ -27,9 +37,11 @@ import {
   checkDisk,
   clearCanvas,
   initCanvas,
+  mutate,
   refreshViews,
   restore,
   setCanvas,
+  settleCanvas,
   useCanvas,
   request,
   path,
@@ -88,7 +100,7 @@ interface OpenDynamicTab {
   isNewUnsaved?: boolean;
 }
 
-interface ProjectOverviewResponse {
+interface ProjectOverviewResponse extends HarnessOverview {
   metadata_revision: string;
   revisions: Record<string, string>;
   history: { undo?: string; redo?: string; widget_id?: string };
@@ -104,7 +116,7 @@ interface ProjectOverviewResponse {
     description: string;
     phase: ProjectPhase;
     inherit_global_calibers?: boolean;
-    permission_mode?: 'strict' | 'auto_write' | 'auto_all';
+    permission_mode?: Mode | 'inherit';
   };
   decisions: Record<string, unknown> | null;
   patch_lock: PatchLock | null;
@@ -147,7 +159,7 @@ interface MaterializeRowSpec {
 
 const DEFAULT_UI_STATE: UIStateConfig = {
   left_panel: 'files',
-  left_open: false,
+  left_open: true,
   left_width: 268,
   right_panel: 'agent',
   right_open: true,
@@ -171,10 +183,18 @@ export function StudioApp() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [overview, setOverview] = useState<ProjectOverviewResponse | null>(null);
+  const sid = useRef('default'),
+    did = useRef('');
+  const [dialog, boardDialog] = useState<'create' | Board>();
+  const [documentAction, setDocumentAction] = useState<'save' | 'refresh'>();
+  const [providerList, providers] = useState<Provider[]>([]);
+  const [temporary, setTemporary] = useState<Record<string, Mode | undefined>>({});
   const [workspaceTab, setWorkspaceTab] = useState<'explore' | 'bi' | 'memory'>('explore');
   const currentPid = useRef<string | null>(null);
   const switching = useRef(0),
     overviewSeq = useRef(0),
+    selectionSeq = useRef(0),
+    documentsSeq = useRef(0),
     treeSeq = useRef(0),
     started = useRef(false);
   const [opening, setOpening] = useState(false);
@@ -194,11 +214,11 @@ export function StudioApp() {
   const [proposals, setProposals] = useState<ProposalItem[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
 
-  // Persisted v5 Dual-Sidecar UI Layout State (Right defaults to Agent open!)
+  // Persisted sidebar layout
   const [uiState, setUiState] = useState<UIStateConfig>(() => loadCachedUiState());
   const uiSaveTimerRef = useRef<number | null>(null);
 
-  // Multi-workbench & File Tree state
+  // Project and file tree state
   const [recentWorkspaces, setRecentWorkspaces] = useState<RecentWorkspaceEntry[]>([]);
   const [fileTree, setFileTree] = useState<FileTreeNode[]>([]);
   const [fileRoots, setFileRoots] = useState<FileRootTree[]>([]);
@@ -226,7 +246,7 @@ export function StudioApp() {
   const [dirtyFiles, setDirtyFiles] = useState<Record<string, boolean>>({});
   const [tabMenuOpen, setTabMenuOpen] = useState(false);
 
-  // Background Jobs across ALL workbenches
+  // Background jobs across all projects
   const [allJobs, setAllJobs] = useState<AgentJobSummary[]>([]);
   const [bgToast, setBgToast] = useState<string | null>(null);
 
@@ -279,9 +299,7 @@ export function StudioApp() {
       }
       if (uiSaveTimerRef.current) window.clearTimeout(uiSaveTimerRef.current);
       uiSaveTimerRef.current = window.setTimeout(() => {
-        void request('/api/ui-state', 'POST', next).catch(() =>
-          setBgToast('布局已在本机应用，但未能同步到工作台设置。'),
-        );
+        void request('/api/ui-state', 'POST', next).catch(() => setBgToast('布局已在本机应用，但未能同步到项目设置。'));
       }, 220);
       return next;
     });
@@ -339,21 +357,20 @@ export function StudioApp() {
     }
   }, []);
 
-  const handleQuickModelChange = async (nextModel: string) => {
-    if (!nextModel) return;
-    try {
-      const r = await apiFetch('/api/llm/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: nextModel }),
-      });
-      if (r.ok) setLlmStatus(await r.json());
-    } catch {
-      // ignore
-    }
-  };
-
+  useEffect(() => {
+    let current = true;
+    if (!settingsOpen)
+      void request<{ providers: Provider[] }>('/api/llm/providers')
+        .then((d) => {
+          if (current) providers(d.providers);
+        })
+        .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [settingsOpen, llmStatus]);
   const quickModelOptions = useMemo(() => {
+    if (providerList.length) return models(providerList);
     const seen = new Set<string>();
     const list: Array<{ id: string; label: string }> = [];
     const add = (id: string, label?: string) => {
@@ -365,7 +382,7 @@ export function StudioApp() {
     for (const m of llmStatus?.claude_code.models || []) add(m.id, m.label);
     for (const cm of llmStatus?.manual.custom_models || []) add(cm, `${cm} (自定义)`);
     return list;
-  }, [llmStatus]);
+  }, [llmStatus, providerList]);
 
   const loadRecentWorkspaces = useCallback(async () => {
     try {
@@ -403,13 +420,36 @@ export function StudioApp() {
   }, []);
 
   const loadProjectOverview = useCallback(
-    async (projectId: string, preserveFilters = true, enter = false, nav = switching.current, reset = false) => {
+    async (
+      projectId: string,
+      preserveFilters = true,
+      enter = false,
+      nav = switching.current,
+      reset = false,
+      select?: { document?: string; session?: string },
+    ) => {
       if (!enter && currentPid.current !== projectId) return;
-      const seq = enter ? 0 : ++overviewSeq.current;
-      const data = await request<ProjectOverviewResponse>(`${path(projectId)}/overview`);
-      if (enter ? nav !== switching.current : seq !== overviewSeq.current || projectId !== currentPid.current) return;
-      if (enter) {
+      // Background refreshes still read the visible document until navigation commits.
+      // A late response must not overwrite a newer explicit selection (or vice versa).
+      const seq = select ? ++selectionSeq.current : ++overviewSeq.current;
+      const docSeq = documentsSeq.current;
+      const target = select?.document ?? (enter ? '' : did.current),
+        session = select?.session ?? (enter ? 'default' : sid.current);
+      const data = await request<ProjectOverviewResponse>(`${path(projectId, target)}/overview?session_id=${session}`);
+      if (
+        nav !== switching.current ||
+        (!enter && (projectId !== currentPid.current || seq !== (select ? selectionSeq.current : overviewSeq.current)))
+      )
+        return;
+      if (enter || select) {
         overviewSeq.current++;
+        sid.current = session;
+        did.current = target;
+      }
+      if (enter) {
+        selectionSeq.current++;
+        documentsSeq.current++;
+        boardDialog(undefined);
         treeSeq.current++;
         currentPid.current = projectId;
         setSelectedProjectId(projectId);
@@ -421,8 +461,8 @@ export function StudioApp() {
         setExportResult(null);
         const tab = data.state.phase === 'phase_2_modeling' && data.page ? 'bi' : 'explore';
         setWorkspaceTab(tab);
-        setActiveTabId(tab);
-        updateUiState({ last_project_id: projectId, right_panel: 'agent' });
+        setActiveTabId('chat');
+        updateUiState({ last_project_id: projectId, right_panel: 'agent', left_open: true, left_panel: 'files' });
         void loadFileTree(projectId);
       }
       if (data.catalog?.custom_themes) registerCustomThemes(data.catalog.custom_themes);
@@ -431,11 +471,18 @@ export function StudioApp() {
         prev?.project_id === projectId
           ? {
               ...data,
+              documents: !select && !enter && docSeq !== documentsSeq.current ? prev.documents : data.documents,
               catalog: JSON.stringify(data.catalog) === JSON.stringify(prev.catalog) ? prev.catalog : data.catalog,
             }
           : data,
       );
-      if (enter || reset || !preserveFilters || data.metadata_revision !== useCanvas.getState().metadataRevision) {
+      if (
+        enter ||
+        reset ||
+        data.document_id !== useCanvas.getState().documentId ||
+        !preserveFilters ||
+        data.metadata_revision !== useCanvas.getState().metadataRevision
+      ) {
         initCanvas(
           data,
           () =>
@@ -444,16 +491,17 @@ export function StudioApp() {
             ),
         );
       }
+      return true;
     },
     [loadFileTree, updateUiState, showToast],
   );
   const enterWorkspace = useCallback(
-    async (resolve: () => Promise<string>) => {
+    async (resolve: () => Promise<string>, session?: string) => {
       const nav = ++switching.current;
       setOpening(true);
       try {
         const pid = await resolve();
-        if (nav === switching.current) await loadProjectOverview(pid, false, true, nav);
+        if (nav === switching.current) await loadProjectOverview(pid, false, true, nav, false, { session });
       } catch (e) {
         if (nav === switching.current) showToast(`打开失败：${String(e)}`);
       } finally {
@@ -463,7 +511,7 @@ export function StudioApp() {
     [loadProjectOverview, showToast],
   );
 
-  // Guarded workbench switch helper (warns on unsaved files, seamlessly keeps running Agents alive in background!)
+  // Switching projects keeps running tasks alive, but discards unsaved editor changes.
   const guardSwitchWorkspace = useCallback(
     (action: () => Promise<void> | void) => {
       const unsaved = Object.entries(dirtyFilesRef.current)
@@ -479,7 +527,7 @@ export function StudioApp() {
 
       const proceed = () => {
         if (currentRunningJob) {
-          showToast(`「${currentRunningJob.project_title}」的 Agent 已转入后台继续运行，可随时切回查看`);
+          showToast(`「${currentRunningJob.project_title}」的任务将在后台继续运行，可随时切回查看`);
         }
         void action();
       };
@@ -487,9 +535,9 @@ export function StudioApp() {
       if (unsaved.length > 0) {
         setGuardDialog({
           title: '存在未保存的更改',
-          body: `当前工作台有以下内容尚未保存：${unsaved.join('、')}。${
-            currentRunningJob ? '（注意：运行中的 Agent 将继续在后台执行，不受切换影响。）' : ''
-          }确认放弃未保存的更改并切换工作台吗？`,
+          body: `当前项目有以下内容尚未保存：${unsaved.join('、')}。${
+            currentRunningJob ? '（运行中的任务将继续在后台执行。）' : ''
+          }确认放弃未保存的更改并切换项目吗？`,
           confirmLabel: '放弃未保存更改并切换',
           onConfirm: () => {
             setGuardDialog(null);
@@ -516,7 +564,10 @@ export function StudioApp() {
       }),
     [enterWorkspace],
   );
-  const openProjectDirect = useCallback((pid: string) => enterWorkspace(async () => pid), [enterWorkspace]);
+  const openProjectDirect = useCallback(
+    (pid: string, session?: string) => enterWorkspace(async () => pid, session),
+    [enterWorkspace],
+  );
 
   const openProject = useCallback(
     (pid: string) => {
@@ -535,6 +586,171 @@ export function StudioApp() {
     }
   }, [guardSwitchWorkspace, openLocalFolder]);
 
+  useEffect(() => {
+    if (activeTabId !== 'chat' && width - uiState.right_width - uiState.left_width < 660) {
+      updateUiState({ left_open: false });
+    }
+  }, [activeTabId]);
+  const changeDocument = useCallback(
+    async (id: string) => {
+      const pid = currentPid.current;
+      if (!pid) return;
+      try {
+        if (id === did.current) selectionSeq.current++;
+        else if (!(await loadProjectOverview(pid, true, false, switching.current, false, { document: id }))) return;
+        setActiveTabId('bi');
+        setWorkspaceTab('bi');
+        updateUiState({
+          right_panel: 'agent',
+          right_open: true,
+          ...(window.innerWidth < 1360 ? { left_open: false } : {}),
+        });
+      } catch (e) {
+        if (pid === currentPid.current) showToast(String(e));
+      }
+    },
+    [loadProjectOverview, updateUiState, showToast],
+  );
+  const openBoard = useCallback(
+    async (file?: string, inProject = false) => {
+      try {
+        if (!file) {
+          if (getConnectionSync().isTauri) {
+            const { open } = await import('@tauri-apps/plugin-dialog');
+            file =
+              (await open({ multiple: false, filters: [{ name: 'BI Harness', extensions: ['bihx'] }] })) || undefined;
+          } else file = window.prompt('本地 .bihx 文件路径') || undefined;
+        }
+        if (!file) return;
+        const result = await request<{ project_id: string; document_id: string }>('/api/documents/open', 'POST', {
+          path: file,
+          project_id: inProject ? currentPid.current : undefined,
+        });
+        if (result.project_id !== currentPid.current) await openProjectDirect(result.project_id);
+        if (currentPid.current === result.project_id) await changeDocument(result.document_id);
+      } catch (e) {
+        showToast(String(e));
+      }
+    },
+    [changeDocument, openProjectDirect, showToast],
+  );
+  const readDocuments = useCallback(async (pid: string) => {
+    const seq = ++documentsSeq.current;
+    const data = await request<Pick<HarnessOverview, 'documents'>>(path(pid) + '/documents');
+    if (seq === documentsSeq.current)
+      setOverview((old) => (old?.project_id === pid ? { ...old, documents: data.documents } : old));
+    return data.documents;
+  }, []);
+  useEffect(() => {
+    let timer = 0;
+    function refresh() {
+      clearTimeout(timer);
+      timer = window.setTimeout(async () => {
+        const pid = currentPid.current;
+        if (!pid) return;
+        try {
+          await readDocuments(pid);
+        } catch (e) {
+          showToast(String(e));
+        }
+      }, 160);
+    }
+    window.addEventListener('bih-board-changed', refresh);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('bih-board-changed', refresh);
+    };
+  }, [showToast, readDocuments]);
+  const recordDocument = useCallback(
+    (project: string, result: Board, saved: boolean) => {
+      if (currentPid.current !== project) return;
+      documentsSeq.current++;
+      setOverview((prev) =>
+        prev?.project_id === project
+          ? {
+              ...prev,
+              documents: prev.documents.map((d) => (d.document_id === result.document_id ? result : d)),
+            }
+          : prev,
+      );
+      if (saved) void loadFileTree(project);
+      showToast(saved ? `已保存「${result.title}」` : `「${result.title}」快照已更新，请保存文件`);
+    },
+    [loadFileTree, showToast],
+  );
+  const board = overview?.documents.find((d) => d.document_id === overview.document_id);
+  const fileAction = useCallback(
+    async (action: 'save' | 'saveAs' | 'refresh') => {
+      const pid = selectedProjectId;
+      if (!pid || !board || documentAction || dialog) return;
+      const id = board.document_id;
+      const visible = () => pid === currentPid.current && id === did.current;
+      setDocumentAction(action === 'refresh' ? 'refresh' : 'save');
+      try {
+        if (!(await settleCanvas()) || !visible()) return;
+        const root = path(pid, id);
+        if (action === 'refresh') {
+          recordDocument(pid, await request<Board>(root + '/refresh', 'POST', {}), false);
+          return;
+        }
+        // The list in the sidebar is debounced; it can lag behind the last local edit.
+        const fresh = (await readDocuments(pid)).find((d) => d.document_id === id);
+        if (!visible()) return;
+        if (!fresh) throw Error('看板已不存在');
+        if (action === 'saveAs' || !fresh.path) {
+          boardDialog(fresh);
+          return;
+        }
+        if (fresh.path !== board.path) throw Error('看板保存路径已变化，请确认后重新保存。');
+        const result = await request<Board>(root + '/save', 'POST', { path: fresh.path, revision: fresh.revision });
+        recordDocument(pid, result, true);
+      } catch (e) {
+        if (visible()) showToast(String(e));
+      } finally {
+        setDocumentAction(undefined);
+      }
+    },
+    [selectedProjectId, board, documentAction, dialog, readDocuments, recordDocument, showToast],
+  );
+  useEffect(() => {
+    if (activeTabId !== 'bi' || !board) return;
+    const save = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 's') return;
+      e.preventDefault();
+      if (e.repeat || e.isComposing || document.querySelector('dialog[open]')) return;
+      void fileAction(e.shiftKey ? 'saveAs' : 'save');
+    };
+    window.addEventListener('keydown', save);
+    return () => window.removeEventListener('keydown', save);
+  }, [activeTabId, board, fileAction]);
+  const switchSession = async (s: string) => {
+    const pid = currentPid.current;
+    if (!pid) return;
+    try {
+      if (!(await loadProjectOverview(pid, true, false, switching.current, false, { session: s }))) return;
+      setCanvas({ target: null, selected: null, focus: false });
+      setAgentDraftPrompt(null);
+      setActiveTabId('chat');
+      updateUiState({ right_panel: 'agent' });
+    } catch (e) {
+      if (pid === currentPid.current) showToast(String(e));
+    }
+  };
+  const editSession = async (s: string, patch: Partial<Session>) => {
+    const pid = currentPid.current;
+    if (!pid) return;
+    try {
+      await request(path(pid) + '/sessions/' + s, 'PATCH', patch);
+      await loadProjectOverview(pid);
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+  const openRunningJob = (job: AgentJobSummary) => {
+    const session = job.session_id || 'default';
+    if (job.project_id === selectedProjectId) void switchSession(session);
+    else guardSwitchWorkspace(() => openProjectDirect(job.project_id, session));
+  };
   // Initial load
   useEffect(() => {
     if (started.current) return;
@@ -546,7 +762,8 @@ export function StudioApp() {
     void loadJobs();
     const initialFolder = getConnectionSync().initialFolder;
     if (initialFolder) {
-      void openLocalFolder(initialFolder, false);
+      if (initialFolder.toLowerCase().endsWith('.bihx')) void openBoard(initialFolder);
+      else void openLocalFolder(initialFolder, false);
     }
   }, [loadProjects, loadRecentWorkspaces, loadProposals, loadLlmStatus, loadJobs, openLocalFolder]);
 
@@ -628,7 +845,7 @@ export function StudioApp() {
         }
         const parts: string[] = [];
         if (running.length > 0) {
-          parts.push(`正在后台运行的 Agent（${running.length} 个）：${running.map((j) => j.project_title).join('、')}`);
+          parts.push(`后台任务（${running.length} 个）：${running.map((j) => j.project_title).join('、')}`);
         }
         if (unsaved.length > 0) {
           parts.push(`尚未保存的内容（${unsaved.length} 个）：${unsaved.join('、')}`);
@@ -765,9 +982,9 @@ export function StudioApp() {
     const ext = clean.split('.').pop()?.toLowerCase() || '';
     const starter =
       ext === 'sql'
-        ? '-- 在当前工作台执行 DuckDB SQL (Cmd+Enter 运行, Cmd+S 保存)\nSHOW TABLES;\n'
+        ? '-- 在当前项目执行 DuckDB SQL (Cmd+Enter 运行, Cmd+S 保存)\nSHOW TABLES;\n'
         : ext === 'py'
-          ? '# 在当前工作台执行 Python (Cmd+Enter 运行, 支持 bih_show & matplotlib)\nimport duckdb\nprint("DB:", BIH_DB_PATH)\n'
+          ? '# 在当前项目执行 Python (Cmd+Enter 运行, 支持 bih_show & matplotlib)\nimport duckdb\nprint("DB:", BIH_DB_PATH)\n'
           : '';
     const r = await apiFetch(`/api/projects/${encodeURIComponent(selectedProjectId)}/files/write`, {
       method: 'POST',
@@ -889,7 +1106,7 @@ export function StudioApp() {
 
   const handleUpdateFolderSettings = async (patch: {
     inherit_global_calibers?: boolean;
-    permission_mode?: 'strict' | 'auto_write' | 'auto_all';
+    permission_mode?: Mode | 'inherit';
   }) => {
     if (!selectedProjectId) return;
     await apiFetch(`/api/projects/${encodeURIComponent(selectedProjectId)}/settings`, {
@@ -1006,11 +1223,7 @@ export function StudioApp() {
 
   const handleThemeSwitch = async (theme: ThemeId) => {
     if (!selectedProjectId || !overview?.page) return;
-    try {
-      await request(`${path(selectedProjectId)}/theme`, 'POST', { theme });
-    } catch (e) {
-      showToast(String(e));
-    }
+    await mutate('/theme', 'POST', { theme });
   };
 
   const handleReleasePatch = async () => {
@@ -1041,7 +1254,7 @@ export function StudioApp() {
     setExportBusy(true);
     setExportResult(null);
     try {
-      const r = await apiFetch(`/api/projects/${encodeURIComponent(selectedProjectId)}/export`, {
+      const r = await apiFetch(`${path(selectedProjectId, did.current)}/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1084,19 +1297,26 @@ export function StudioApp() {
     (j) => j.status === 'running' || j.status === 'waiting_approval' || j.status === 'waiting_user',
   );
 
-  const rightWidth = uiState.right_open && !focus ? Math.min(uiState.right_width, Math.max(340, width - 818)) : 0;
-  const overlay = uiState.left_open && width - rightWidth - uiState.left_width < 770;
-  const rightPanel = uiState.right_panel === 'patch' ? 'agent' : uiState.right_panel;
+  const chat = activeTabId === 'chat';
+  const rightWidth = chat
+    ? 0
+    : uiState.right_open && !focus
+      ? Math.min(uiState.right_width, Math.max(340, width - 818))
+      : 0;
+  const overlay = uiState.left_open && width - rightWidth - uiState.left_width < 660;
+  const rightPanel = chat ? 'agent' : uiState.right_panel === 'patch' ? 'agent' : uiState.right_panel;
   const homeSettings = () => {
     setSettingsSection('llm');
     setSettingsOpen(true);
   };
-  const job = allJobs.find((j) => j.project_id === selectedProjectId);
+  const job = allJobs.find((j) => j.project_id === selectedProjectId && j.session_id === overview?.session.session_id);
+  const sessionKey = selectedProjectId + ':' + overview?.session.session_id;
+  const currentMode = temporary[sessionKey] || overview?.permission || 'strict';
   return (
-    <div className={`cdx-app-root ${focus ? 'st-focus' : ''} ${overlay ? 'st-overlay' : ''}`}>
+    <div className={`cdx-app-root ${chat ? 'hs-chat' : ''} ${focus ? 'st-focus' : ''} ${overlay ? 'st-overlay' : ''}`}>
       <header className="cdx-topbar">
         <div className="cdx-topbar-left">
-          <button className="cdx-brand-btn" onClick={leave} title="工作台首页">
+          <button className="cdx-brand-btn" onClick={leave} title="项目首页">
             <span className="cdx-brand-mark">
               <svg
                 width="17"
@@ -1117,7 +1337,7 @@ export function StudioApp() {
               <span className="cdx-sep-slash">/</span>
               <select
                 value={overview.project_id}
-                aria-label="快速切换工作台"
+                aria-label="快速切换项目"
                 className="cdx-ws-switcher"
                 onChange={(e) => openProject(e.target.value)}
               >
@@ -1132,11 +1352,15 @@ export function StudioApp() {
               </select>
               <span className="sync-state" role="status">
                 <i className={`cdx-sse-dot ${sseConnected ? 'online' : 'offline'}`} />
-                {busy
-                  ? '保存中'
+                {busy || documentAction
+                  ? documentAction === 'refresh'
+                    ? '更新快照中'
+                    : documentAction === 'save'
+                      ? '保存中'
+                      : '同步草稿中'
                   : !sseConnected
                     ? '重连中'
-                    : Object.values(dirtyFiles).some(Boolean)
+                    : Object.values(dirtyFiles).some(Boolean) || board?.dirty
                       ? '有未保存更改'
                       : '已连接'}
               </span>
@@ -1146,6 +1370,23 @@ export function StudioApp() {
         <div className="cdx-topbar-right">
           {overview && !focus && (
             <>
+              {board && activeTabId === 'bi' && (
+                <>
+                  <button
+                    className="cdx-btn"
+                    title="保存看板 (Ctrl/⌘+S)"
+                    disabled={!!documentAction}
+                    onClick={() => void fileAction('save')}
+                  >
+                    保存{board.dirty ? ' •' : ''}
+                  </button>
+                  {board.can_refresh && (
+                    <button className="cdx-btn" disabled={!!documentAction} onClick={() => void fileAction('refresh')}>
+                      刷新数据
+                    </button>
+                  )}
+                </>
+              )}
               {runningGlobalJobs.length > 0 && (
                 <button className="cdx-btn cdx-btn-sm" onClick={() => handleLeftRailClick('workspaces')}>
                   {runningGlobalJobs.length} 个任务
@@ -1203,7 +1444,16 @@ export function StudioApp() {
                 </button>
                 {menu && (
                   <div className="st-menu" onClick={() => setMenu(false)}>
-                    <button onClick={() => setNewWsModalOpen(true)}>新建工作台</button>
+                    {board && activeTabId === 'bi' && (
+                      <button
+                        title="Ctrl/⌘+Shift+S"
+                        disabled={!!documentAction}
+                        onClick={() => void fileAction('saveAs')}
+                      >
+                        看板另存为…
+                      </button>
+                    )}
+                    <button onClick={() => setNewWsModalOpen(true)}>新建项目</button>
                     <button onClick={() => void handleTriggerOpenFolder()}>打开目录</button>
                     {overview.folder_path && (
                       <button onClick={() => void openFolderInNewWindow(overview.folder_path!)}>在新窗口打开</button>
@@ -1235,7 +1485,7 @@ export function StudioApp() {
       </header>
       {opening && (
         <div className="st-opening" role="status">
-          正在打开工作台…
+          正在打开项目…
         </div>
       )}
       {(bgToast || notice) && (
@@ -1268,8 +1518,10 @@ export function StudioApp() {
           recent={recentWorkspaces}
           jobs={runningGlobalJobs}
           open={openProject}
+          openJob={openRunningJob}
           folder={(fp) => (fp ? void openLocalFolder(fp) : void handleTriggerOpenFolder())}
           create={() => setNewWsModalOpen(true)}
+          openBoard={() => void openBoard()}
           settings={homeSettings}
         />
       ) : (
@@ -1284,6 +1536,19 @@ export function StudioApp() {
           )}
           {/* Left Sidecar */}
           <LeftSidebar
+            sessions={
+              <SessionList
+                info={overview}
+                project={overview.project_id}
+                select={switchSession}
+                edit={editSession}
+                openDoc={changeDocument}
+                createBoard={() => boardDialog('create')}
+                running={runningGlobalJobs
+                  .filter((j) => j.project_id === selectedProjectId)
+                  .map((j) => j.session_id || 'default')}
+              />
+            }
             projectId={overview.project_id}
             folderPath={overview.folder_path}
             extraDirs={overview.extra_dirs || []}
@@ -1302,6 +1567,7 @@ export function StudioApp() {
             projects={projects}
             recentWorkspaces={recentWorkspaces}
             allJobs={allJobs}
+            openJob={openRunningJob}
             activeFilePath={activeTabId.includes(':') ? activeTabId.split(':').slice(1).join(':') : null}
             onChangePanel={handleLeftRailClick}
             onRefreshTree={() => {
@@ -1309,7 +1575,8 @@ export function StudioApp() {
               void loadProjectOverview(overview.project_id, true, false);
             }}
             onOpenFile={(node) => {
-              handleOpenFileNode(node);
+              if (node.path.toLowerCase().endsWith('.bihx')) void openBoard(node.path, true);
+              else handleOpenFileNode(node);
               if (overlay) updateUiState({ left_open: false });
             }}
             onCreateNewFile={handleCreateNewFile}
@@ -1347,10 +1614,19 @@ export function StudioApp() {
           )}
 
           {/* Center Pane: Fixed Two-Segment Tab Bar + Sole Vertically Scrolling Main Canvas */}
-          <div className="cdx-center-col">
+          <div className="cdx-center-col" hidden={chat}>
             <div className="cdx-two-seg-tabbar" role="tablist" aria-label="核心视图与打开的文件标签页">
               {/* Segment 1: Pinned Core Views — NEVER Scrolls Off-Screen! */}
               <div className="cdx-tabs-pinned">
+                <button
+                  className="cdx-core-pill"
+                  onClick={() => {
+                    setActiveTabId('chat');
+                    setCanvas({ focus: false });
+                  }}
+                >
+                  会话
+                </button>
                 <button
                   type="button"
                   id="tab-explore"
@@ -1471,7 +1747,9 @@ export function StudioApp() {
                     assets={overview.assets || []}
                     imageTags={overview.image_tags || {}}
                     cards={overview.explore_cards || []}
-                    onRefresh={() => loadProjectOverview(overview.project_id, true, false)}
+                    onRefresh={async () => {
+                      await loadProjectOverview(overview.project_id);
+                    }}
                     onOpenMaterializeWizard={openMaterializeWizard}
                   />
                 </div>
@@ -1479,11 +1757,30 @@ export function StudioApp() {
 
               {activeTabId === 'bi' && (
                 <div role="tabpanel" aria-labelledby="tab-bi">
-                  {overview.state.phase !== 'phase_2_modeling' && (
+                  {!focus && (
+                    <div className="board-tabs">
+                      <button data-active={!board} onClick={() => void changeDocument('')}>
+                        项目页面
+                      </button>
+                      {overview.documents.map((d) => (
+                        <button
+                          key={d.document_id}
+                          data-active={d.document_id === overview.document_id}
+                          onClick={() => void changeDocument(d.document_id)}
+                        >
+                          {d.title}
+                          {d.dirty ? ' •' : ''}
+                        </button>
+                      ))}
+                      <button onClick={() => boardDialog('create')}>＋ 新建</button>
+                      <button onClick={() => void openBoard(undefined, true)}>打开…</button>
+                    </div>
+                  )}
+                  {!board && overview.state.phase !== 'phase_2_modeling' && (
                     <div style={{ maxWidth: '1360px', margin: '14px auto 0', padding: '0 20px' }}>
                       <div className="gate-banner">
                         <div>
-                          <strong>当前工作台尚未解锁 BI 正式建表阶段</strong>
+                          <strong>当前项目尚未解锁 BI 正式建表阶段</strong>
                           <div style={{ fontSize: '12.5px', marginTop: '4px' }}>
                             请先在「探查画布」或左侧文件树完成数据探查，确认后点击右侧按钮建表并解锁 BI 阶段。
                           </div>
@@ -1497,16 +1794,17 @@ export function StudioApp() {
 
                   {overview.patch_lock && !focus && (
                     <div className="st-lock">
-                      正在定向编辑 · {overview.patch_lock.target_widget_id}
+                      旧版编辑锁 · {overview.patch_lock.target_widget_id}
                       {!runningGlobalJobs.some((j) => j.project_id === selectedProjectId) && (
                         <button className="cdx-btn" onClick={() => void handleReleasePatch()}>
-                          释放工单
+                          解除旧版编辑锁
                         </button>
                       )}
                     </div>
                   )}
                   {canvasPage ? (
                     <StudioCanvas
+                      key={overview.document_id}
                       inspect={inspect}
                       reference={reference}
                       catalog={() => updateUiState({ right_panel: 'catalog', right_open: true })}
@@ -1527,7 +1825,7 @@ export function StudioApp() {
                           已建物理表/视图：
                           {overview.relations.map((r) => `${r.name}(${r.kind})`).join('、') ||
                             '暂无（点击左侧数据文件可一键建表）'}
-                          。 在右侧 BI Agent 直接输入需求或 <code>/plan</code> 即可实时生成并渲染看板。
+                          。在右侧会话中输入需求或 <code>/plan</code> 即可实时生成并渲染看板。
                         </p>
                       </div>
                     </div>
@@ -1541,7 +1839,9 @@ export function StudioApp() {
                     projectId={overview.project_id}
                     memory={overview.memory}
                     onDirtyChange={handleDirtyChange}
-                    onRefresh={() => loadProjectOverview(overview.project_id, true, false)}
+                    onRefresh={async () => {
+                      await loadProjectOverview(overview.project_id);
+                    }}
                   />
                 </div>
               )}
@@ -1603,7 +1903,7 @@ export function StudioApp() {
           </div>
 
           {/* Draggable Right Splitter */}
-          {uiState.right_open && (
+          {uiState.right_open && !chat && (
             <div
               className="cdx-splitter"
               role="separator"
@@ -1613,43 +1913,67 @@ export function StudioApp() {
             />
           )}
 
-          {/* Right Sidecar (Defaults to Agent Mode Open!) + Right Switchable Icon Rail */}
+          {/* Conversation and property inspector */}
           <aside
             className="cdx-right-shell"
             style={{ width: rightWidth }}
-            hidden={!rightWidth}
+            hidden={!rightWidth && !chat}
             aria-label="协作与组件属性"
           >
             <div className="cdx-side-body">
-              <div className="panel-switch">
-                <button aria-pressed={rightPanel === 'agent'} onClick={() => updateUiState({ right_panel: 'agent' })}>
-                  <IconSparkles />
-                  Agent{job?.status === 'waiting_user' ? ' · 待回答' : ''}
-                </button>
-                <button
-                  aria-pressed={rightPanel === 'properties'}
-                  onClick={() => updateUiState({ right_panel: 'properties' })}
-                >
-                  属性
-                </button>
-                <span />
-                <button title="设置" onClick={homeSettings}>
-                  <IconSettings />
-                </button>
-              </div>
+              {chat ? (
+                <div className="panel-switch hs-header">
+                  <b>{overview.session.title}</b>
+                  <span />
+                  <button onClick={() => setActiveTabId('explore')}>探查</button>
+                  <button onClick={() => setActiveTabId('bi')}>看板</button>
+                  <button onClick={() => boardDialog('create')}>＋ 新建看板</button>
+                </div>
+              ) : (
+                <div className="panel-switch">
+                  <button aria-pressed={rightPanel === 'agent'} onClick={() => updateUiState({ right_panel: 'agent' })}>
+                    <IconSparkles />
+                    助手{job?.status === 'waiting_user' ? ' · 待回答' : ''}
+                  </button>
+                  <button
+                    aria-pressed={rightPanel === 'properties'}
+                    onClick={() => updateUiState({ right_panel: 'properties' })}
+                  >
+                    属性
+                  </button>
+                  <span />
+                  <button title="设置" onClick={homeSettings}>
+                    <IconSettings />
+                  </button>
+                </div>
+              )}
               <div className="agent-host" hidden={rightPanel !== 'agent'}>
                 <StreamingChatPanel
+                  key={sessionKey}
+                  session={overview.session}
+                  projectMode={overview.state.permission_mode}
+                  queued={overview.queued}
+                  documentId={overview.document_id}
+                  onBoard={changeDocument}
+                  onSession={(patch) => void editSession(overview.session.session_id, patch)}
+                  sourceLabel={
+                    temporary[sessionKey] ? '会话' : overview.permission_source === 'project' ? '项目' : '全局'
+                  }
+                  onProjectMode={(mode) => {
+                    setTemporary((prev) => ({ ...prev, [sessionKey]: undefined }));
+                    void handleUpdateFolderSettings({ permission_mode: mode });
+                  }}
                   projectId={overview.project_id}
                   chatHistory={overview.chat_history || []}
                   contextUsage={overview.context_usage || null}
                   activeJob={job || overview.active_job || null}
-                  permissionMode={overview.state.permission_mode || 'auto_all'}
+                  permissionMode={currentMode}
                   llmStatus={llmStatus}
                   availableModels={quickModelOptions}
                   draftPrompt={agentDraftPrompt}
                   onConsumeDraftPrompt={() => setAgentDraftPrompt(null)}
-                  onChangePermissionMode={(mode) => void handleUpdateFolderSettings({ permission_mode: mode })}
-                  onQuickSwitchModel={(modelId) => void handleQuickModelChange(modelId)}
+                  onChangePermissionMode={(mode) => setTemporary((prev) => ({ ...prev, [sessionKey]: mode }))}
+                  onQuickSwitchModel={(modelId) => void editSession(overview.session.session_id, { planner: modelId })}
                   onOpenLlmSettings={() => {
                     setSettingsSection('llm');
                     setSettingsOpen(true);
@@ -1663,6 +1987,7 @@ export function StudioApp() {
               </div>
               {rightPanel === 'properties' && (
                 <WidgetInspector
+                  key={overview.document_id}
                   componentIds={Object.keys(customComponentsMap)}
                   reference={reference}
                   relations={overview.relations.map((r) => r.name)}
@@ -1679,7 +2004,7 @@ export function StudioApp() {
                   >
                     {proposals.length === 0 ? (
                       <div className="cdx-empty-card">
-                        暂无待审批草案。可在「记忆口径」晋升口径，或由 Agent 执行 <code>context_propose</code> 提交。
+                        暂无待审批草案。可在「记忆口径」晋升口径，或由助手执行 <code>context_propose</code> 提交。
                       </div>
                     ) : (
                       proposals.map((prop) => (
@@ -1727,15 +2052,23 @@ export function StudioApp() {
 
               {uiState.right_panel === 'catalog' && (
                 <CatalogSidePanel
+                  key={overview.document_id}
+                  documentId={overview.document_id}
                   projectId={overview.project_id}
                   catalog={overview.catalog || null}
                   activeThemeId={canvasPage?.theme}
                   hasPage={Boolean(canvasPage)}
                   onApplyTheme={handleThemeSwitch}
-                  onCatalogMutated={() => loadProjectOverview(overview.project_id, true, false)}
+                  onCatalogMutated={async () => {
+                    await loadProjectOverview(overview.project_id);
+                  }}
                   onAskAgentPrompt={(prompt) => {
                     setAgentDraftPrompt(prompt);
-                    updateUiState({ right_panel: 'agent', right_open: true });
+                    updateUiState({
+                      right_panel: 'agent',
+                      right_open: true,
+                      ...(window.innerWidth < 1360 ? { left_open: false } : {}),
+                    });
                   }}
                 />
               )}
@@ -1760,6 +2093,21 @@ export function StudioApp() {
       />
 
       {/* Unified Bottom-Left Settings Modal (LLM API + Global Knowledge + Skills & MCP) */}
+      {dialog && selectedProjectId && (
+        <BoardDialog
+          action={dialog === 'create' ? 'create' : 'save'}
+          legacy={!board && !!canvasPage}
+          project={selectedProjectId}
+          board={dialog === 'create' ? undefined : dialog}
+          close={() => boardDialog(undefined)}
+          onComplete={(result) => {
+            if (currentPid.current !== selectedProjectId) return;
+            boardDialog(undefined);
+            if (dialog === 'create') void changeDocument(result.document_id);
+            else recordDocument(selectedProjectId, result, true);
+          }}
+        />
+      )}
       <UnifiedSettingsModal
         open={settingsOpen}
         initialSection={settingsSection}

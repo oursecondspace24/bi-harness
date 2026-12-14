@@ -515,6 +515,7 @@ export interface ContextUsage {
 }
 
 export interface AgentJobSummary {
+  session_id?:string;
   source?:string;target_widget_id?:string|null;partial?:boolean;
   job_id: string;
   project_id: string;

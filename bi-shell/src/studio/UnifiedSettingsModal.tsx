@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../platform/bridge';
 import type { LLMModelOption, PublicLLMStatus, UIStateConfig } from '../types';
+import { ModelCenter, UpdatePanel } from './Harness';
 import { NativeDialog } from './NativeDialog';
 
 interface SkillInfo {
@@ -56,7 +57,8 @@ export function UnifiedSettingsModal({
 
   // Global / Skills / MCP state
   const [sharedDir, setSharedDir] = useState('');
-  const [defaultPerm, setDefaultPerm] = useState<'strict' | 'auto_write' | 'auto_all'>('strict');
+  const [extra, setExtra] = useState({ mcp_client: false, mcp_server: false, swarm_concurrency: 3, swarm_limit: 8 });
+  const [defaultPerm, setDefaultPerm] = useState<'strict' | 'auto_write' | 'full'>('strict');
   const [defaultEditor, setDefaultEditor] = useState<'code' | 'cursor' | 'system'>('code');
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [mcpServers, setMcpServers] = useState<Record<string, McpServerEntry>>({});
@@ -77,6 +79,9 @@ export function UnifiedSettingsModal({
     setMsg(null);
     setTestResult(null);
     setFetchMsg('');
+    setRemoteModels([]);
+    setCustomModelInput('');
+    setModelSearch('');
 
     if (llmStatus) {
       setMode(llmStatus.mode);
@@ -91,6 +96,12 @@ export function UnifiedSettingsModal({
         const [rSet, rMcp] = await Promise.all([apiFetch('/api/settings/global'), apiFetch('/api/mcp/servers')]);
         if (rSet.ok) {
           const d = await rSet.json();
+          setExtra({
+            mcp_client: d.settings.mcp_client,
+            mcp_server: d.settings.mcp_server,
+            swarm_concurrency: d.settings.swarm_concurrency,
+            swarm_limit: d.settings.swarm_limit,
+          });
           setSharedDir(d.settings?.shared_knowledge_dir || '');
           setDefaultPerm(d.settings?.default_permission_mode || 'strict');
           setDefaultEditor(d.settings?.default_editor || 'code');
@@ -116,12 +127,15 @@ export function UnifiedSettingsModal({
       list.push(m);
     };
     for (const m of remoteModels) add(m);
-    for (const m of llmStatus?.claude_code.models || []) add(m);
-    for (const cm of llmStatus?.manual.custom_models || []) add({ id: cm, label: cm, description: '自定义模型' });
+    if (mode === 'claude_code') {
+      for (const m of llmStatus?.claude_code.models || []) add(m);
+    } else {
+      for (const cm of llmStatus?.manual.custom_models || []) add({ id: cm, label: cm, description: '自定义模型' });
+    }
     if (model && !seen.has(model)) add({ id: model, label: model, description: '当前选中' });
     const q = modelSearch.trim().toLowerCase();
     return q ? list.filter((m) => `${m.id} ${m.label} ${m.description || ''}`.toLowerCase().includes(q)) : list;
-  }, [remoteModels, llmStatus, model, modelSearch]);
+  }, [remoteModels, llmStatus, mode, model, modelSearch]);
 
   const buildLlmPayload = () => ({
     mode,
@@ -157,7 +171,12 @@ export function UnifiedSettingsModal({
         setApiKey('');
         onLlmSaved(next);
         setMsg('模型与 API 配置已保存');
+      } else {
+        const error = await r.json();
+        setMsg(`保存失败：${error.message || error.detail || r.status}`);
       }
+    } catch (e) {
+      setMsg(`保存失败：${String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -175,10 +194,13 @@ export function UnifiedSettingsModal({
       const data = await r.json();
       if (data.ok && Array.isArray(data.models)) {
         setRemoteModels(data.models);
+        if (!model && data.models.length) setModel(data.models[0].id);
         setFetchMsg(`已从 ${data.url} 拉取 ${data.count} 个可用模型`);
       } else {
         setFetchMsg(`拉取失败：${data.error || '未知错误'}`);
       }
+    } catch (e) {
+      setFetchMsg(`拉取失败：${String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -194,6 +216,8 @@ export function UnifiedSettingsModal({
         body: JSON.stringify(buildLlmPayload()),
       });
       setTestResult(await r.json());
+    } catch (e) {
+      setMsg(`测试失败：${String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -207,6 +231,7 @@ export function UnifiedSettingsModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          ...extra,
           shared_knowledge_dir: sharedDir,
           default_permission_mode: defaultPerm,
           default_editor: defaultEditor,
@@ -310,7 +335,7 @@ export function UnifiedSettingsModal({
   return (
     <NativeDialog
       open={open}
-      title="工作台设置"
+      title="BI Harness 设置"
       onClose={onClose}
       footer={
         <>
@@ -391,7 +416,7 @@ export function UnifiedSettingsModal({
           )}
           {section === 'layout' && (
             <div>
-              <strong>工作台布局</strong>
+              <strong>项目布局</strong>
               <p>更改即时生效并自动保存。窄窗口会优先保留画布空间。</p>
               <label className="prop">
                 展开左侧资源
@@ -410,7 +435,7 @@ export function UnifiedSettingsModal({
                 />
               </label>
               <label className="prop">
-                Agent 与属性面板宽度
+                会话与属性面板宽度
                 <div className="layout-width">
                   <input
                     type="range"
@@ -441,6 +466,7 @@ export function UnifiedSettingsModal({
 
           {section === 'llm' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {open && <ModelCenter />}
               <div style={{ display: 'flex', gap: '6px' }}>
                 <button
                   type="button"
@@ -448,15 +474,29 @@ export function UnifiedSettingsModal({
                   onClick={() => {
                     setMode('claude_code');
                     setProtocol('anthropic');
-                    if (!model && llmStatus?.claude_code.default_model) setModel(llmStatus.claude_code.default_model);
+                    if (mode !== 'claude_code') {
+                      setRemoteModels([]);
+                      setCustomModelInput('');
+                      setModelSearch('');
+                      setModel(llmStatus?.claude_code.default_model || '');
+                    }
                   }}
                 >
-                  Claude Code / Codex 本地 API
+                  Claude Code 本地 API
                 </button>
                 <button
                   type="button"
                   className={`cdx-btn ${mode === 'manual' ? 'cdx-btn-dark' : ''}`}
-                  onClick={() => setMode('manual')}
+                  onClick={() => {
+                    if (mode !== 'manual') {
+                      setMode('manual');
+                      setProtocol(llmStatus?.manual.protocol || 'openai');
+                      setRemoteModels([]);
+                      setCustomModelInput('');
+                      setModelSearch('');
+                      setModel(llmStatus?.manual.model || '');
+                    }
+                  }}
                 >
                   手动配置 API
                 </button>
@@ -467,9 +507,7 @@ export function UnifiedSettingsModal({
                   <div>
                     <strong>本地代理状态：</strong>
                     {llmStatus?.claude_code.available ? (
-                      <span style={{ color: '#15803d', fontWeight: 600 }}>
-                        已读取 ~/.claude/settings.json &amp; ~/.codex/config.toml
-                      </span>
+                      <span style={{ color: '#15803d', fontWeight: 600 }}>已读取 ~/.claude/settings.json</span>
                     ) : (
                       <span style={{ color: '#b45309' }}>未检测到本地代理配置，可切至「手动配置 API」</span>
                     )}
@@ -589,6 +627,7 @@ export function UnifiedSettingsModal({
             </div>
           )}
 
+          {section === 'general' && <UpdatePanel />}
           {section === 'general' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <label className="cdx-field">
@@ -604,18 +643,40 @@ export function UnifiedSettingsModal({
               </label>
 
               <label className="cdx-field">
-                <span>默认 Agent 权限档位</span>
+                <span>Harness 默认权限</span>
                 <select
                   className="cdx-select"
                   value={defaultPerm}
-                  onChange={(e) => setDefaultPerm(e.target.value as 'strict' | 'auto_write' | 'auto_all')}
+                  onChange={(e) => setDefaultPerm(e.target.value as 'strict' | 'auto_write' | 'full')}
                 >
-                  <option value="strict">谨慎审批（写文件与运行脚本/MCP 均确认）</option>
-                  <option value="auto_write">仅审运行（改代码/看板放行，仅执行与 MCP 审批）</option>
-                  <option value="auto_all">完全访问（全自动执行，支持后台无人值守）</option>
+                  <option value="strict">Request · 谨慎审批（写文件与运行脚本/MCP 均确认）</option>
+                  <option value="auto_write">Auto · 项目内编辑免确认，运行命令、删除与写库先确认</option>
+                  <option value="full">Full · 当前系统用户能访问的文件和命令均免审批</option>
                 </select>
               </label>
 
+              <label className="cdx-field">
+                <span>蜂群最大并发数</span>
+                <input
+                  type="number"
+                  className="cdx-input"
+                  min={1}
+                  max={32}
+                  value={extra.swarm_concurrency}
+                  onChange={(e) => setExtra({ ...extra, swarm_concurrency: Number(e.target.value) })}
+                />
+              </label>
+              <label className="cdx-field">
+                <span>蜂群任务总量上限</span>
+                <input
+                  className="cdx-input"
+                  type="number"
+                  min={1}
+                  max={32}
+                  value={extra.swarm_limit}
+                  onChange={(e) => setExtra({ ...extra, swarm_limit: Number(e.target.value) })}
+                />
+              </label>
               <label className="cdx-field">
                 <span>外部代码编辑器</span>
                 <select
@@ -643,6 +704,25 @@ export function UnifiedSettingsModal({
 
           {section === 'skills_mcp' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={extra.mcp_client}
+                  onChange={(e) => setExtra({ ...extra, mcp_client: e.target.checked })}
+                />{' '}
+                MCP Client · 允许 Harness 调用外部工具
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={extra.mcp_server}
+                  onChange={(e) => setExtra({ ...extra, mcp_server: e.target.checked })}
+                />{' '}
+                MCP Server · 允许其他客户端操作项目
+              </label>
+              <button className="cdx-btn" onClick={() => void handleSaveGeneral()}>
+                保存 MCP 开关
+              </button>
               <div>
                 <div style={{ fontSize: '12.5px', fontWeight: 700, marginBottom: '6px' }}>
                   已发现领域 Skills ({skills.length})

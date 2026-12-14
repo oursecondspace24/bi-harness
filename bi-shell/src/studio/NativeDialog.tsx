@@ -4,6 +4,7 @@ interface NativeDialogProps {
   open: boolean;
   title: string;
   onClose: () => void;
+  busy?: boolean;
   children: ReactNode;
   footer?: ReactNode;
 }
@@ -14,7 +15,7 @@ interface NativeDialogProps {
  * - Resets dialog.returnValue on close
  * - Prevents background scroll via CSS overscroll-behavior: contain
  */
-export function NativeDialog({ open, title, onClose, children, footer }: NativeDialogProps) {
+export function NativeDialog({ open, title, onClose, busy, children, footer }: NativeDialogProps) {
   const ref = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
 
@@ -40,10 +41,17 @@ export function NativeDialog({ open, title, onClose, children, footer }: NativeD
   }, [onClose]);
 
   return (
-    <dialog ref={ref} className="bih-dialog" aria-labelledby={titleId}>
+    <dialog
+      ref={ref}
+      className="bih-dialog"
+      aria-labelledby={titleId}
+      onCancel={(e) => {
+        if (busy) e.preventDefault();
+      }}
+    >
       <div className="bih-dialog-head">
         <h2 id={titleId}>{title}</h2>
-        <button type="button" className="bih-btn" onClick={onClose} aria-label="关闭弹窗">
+        <button type="button" className="bih-btn" disabled={busy} onClick={onClose} aria-label="关闭弹窗">
           关闭
         </button>
       </div>

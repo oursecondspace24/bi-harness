@@ -695,7 +695,7 @@ export function ExploreWorkbench({
 
             {cards.length === 0 ? (
               <div style={{ padding: '24px', textAlign: 'center', color: 'var(--bih-text-muted)', fontSize: '13px' }}>
-                让 Agent 分析数据，或添加一组口径对比。
+                让助手分析数据，或添加一组口径对比。
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
@@ -779,7 +779,7 @@ export function ExploreWorkbench({
               }}
             />
             <div style={{ fontSize: '11.5px', color: 'var(--bih-text-muted)' }}>
-              本地路径（供外部 Agent 读取）：<code>{inspectAsset.abs_path}</code>
+              本地路径：<code>{inspectAsset.abs_path}</code>
             </div>
             <label style={{ fontSize: '13px', fontWeight: 600 }}>
               用途标签：

@@ -22,34 +22,11 @@ export function Message({ value }: { value: string }) {
   }, [value]);
   return <div className="chat-markdown" ref={ref} />;
 }
-export function Handoff({ projectId, ticket }: { projectId: string; ticket: string }) {
-  const [copied, set] = useState(false);
-  const fallback = useRef<HTMLTextAreaElement>(null);
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
-      set(true);
-    } catch {
-      fallback.current?.focus();
-      fallback.current?.select();
-      set(false);
-    }
-  }
-  const text = `请使用 BI Harness MCP 领取工单：patch_claim(project_id="${projectId}", ticket_id="${ticket}")。按 context 仅修改目标组件，每步用 widget_patch 带上 project_id 和 ticket_id；patch_progress 回传进度。需要确认时 patch_ask_user 逐题提问，patch_get_answer 获取回复；涉及共享逻辑时不要修改，说明影响另开任务。结束时务必 patch_finish。`;
-  return (
-    <div className="handoff">
-      <b>交给已有 Codex 会话</b>
-      <p>复制指令至已接入 BI Harness MCP 的会话。进度和问题将在这里显示。</p>
-      <textarea ref={fallback} value={text} readOnly onFocus={(e) => e.target.select()} />
-      <button className="cdx-btn" onClick={() => void copy()}>
-        {copied ? '已复制' : '复制工单指令'}
-      </button>
-    </div>
-  );
-}
 export function useMentions(input: string, setInput: (s: string) => void) {
   const widgets = useCanvas((s) => s.page?.widgets);
-  const target = useCanvas((s) => s.page?.widgets.find((w) => w.id === s.target));
+  const target = useCanvas((s) =>
+    s.target ? s.byId[s.target] || s.page?.widgets.find((w) => w.id === s.target) : undefined,
+  );
   const editor = useRef<HTMLTextAreaElement>(null);
   const [cursor, moveCursor] = useState(0);
   const [index, setIndex] = useState(0);

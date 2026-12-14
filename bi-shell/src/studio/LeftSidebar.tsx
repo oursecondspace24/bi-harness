@@ -64,6 +64,7 @@ export interface RecentWorkspaceEntry {
 }
 
 interface LeftSidebarProps {
+  sessions?: React.ReactNode;
   projectId: string;
   folderPath?: string;
   extraDirs?: string[];
@@ -82,6 +83,7 @@ interface LeftSidebarProps {
   projects: ProjectSummary[];
   recentWorkspaces: RecentWorkspaceEntry[];
   allJobs: AgentJobSummary[];
+  openJob: (job: AgentJobSummary) => void;
   activeFilePath: string | null;
   onChangePanel: (panel: 'files' | 'tables' | 'workspaces' | 'skills') => void;
   onRefreshTree: () => void;
@@ -127,6 +129,7 @@ function formatBytes(n?: number): string {
 }
 
 export function LeftSidebar({
+  sessions,
   projectId,
   folderPath,
   extraDirs = [],
@@ -145,6 +148,7 @@ export function LeftSidebar({
   projects,
   recentWorkspaces,
   allJobs,
+  openJob,
   activeFilePath,
   onChangePanel,
   onRefreshTree,
@@ -179,7 +183,9 @@ export function LeftSidebar({
       } else {
         setDocExportMsg(`已导出 ${docId}.html (${d.file_size_kb} KB)`);
         const dl = document.createElement('a');
-        dl.href = apiUrl(`/api/projects/${encodeURIComponent(projectId)}/exports/${encodeURIComponent(`${docId}.html`)}`);
+        dl.href = apiUrl(
+          `/api/projects/${encodeURIComponent(projectId)}/exports/${encodeURIComponent(`${docId}.html`)}`,
+        );
         dl.download = `${docId}.html`;
         dl.click();
       }
@@ -208,13 +214,11 @@ export function LeftSidebar({
     }
   };
 
-  const jobByProject = new Map<string, AgentJobSummary>();
-  for (const j of allJobs) {
-    jobByProject.set(j.project_id, j);
-  }
-  const activeJobCount = allJobs.filter(
+  const activeJobs = allJobs.filter(
     (j) => j.status === 'running' || j.status === 'waiting_approval' || j.status === 'waiting_user',
-  ).length;
+  );
+  const activeJobCount = activeJobs.length;
+  const jobByProject = new Map(activeJobs.map((job) => [job.project_id, job]));
 
   const toggleDir = (p: string) => {
     setCollapsedDirs((prev) => ({ ...prev, [p]: !prev[p] }));
@@ -324,11 +328,7 @@ export function LeftSidebar({
         ];
 
   return (
-    <aside
-      className="cdx-left-shell"
-      style={{ width: open ? `${width}px` : '48px' }}
-      aria-label="左侧工作区侧边栏"
-    >
+    <aside className="cdx-left-shell" style={{ width: open ? `${width}px` : '48px' }} aria-label="项目侧边栏">
       {/* Left Fixed Icon Rail + Bottom Settings Button */}
       <div className="cdx-rail cdx-rail-left">
         <div className="cdx-rail-group">
@@ -353,14 +353,14 @@ export function LeftSidebar({
           <button
             type="button"
             className={`cdx-rail-btn ${open && activePanel === 'workspaces' ? 'active' : ''}`}
-            title="多工作台与后台 Agent 任务"
+            title="项目与后台任务"
             onClick={() => onChangePanel('workspaces')}
           >
             <span style={{ position: 'relative', display: 'inline-flex' }}>
               <IconLayers size={17} />
               {activeJobCount > 0 && <span className="cdx-rail-dot" title={`${activeJobCount} 个后台任务运行中`} />}
             </span>
-            <span>工作台</span>
+            <span>项目</span>
           </button>
           <button
             type="button"
@@ -393,6 +393,7 @@ export function LeftSidebar({
         <div className="cdx-side-body">
           {activePanel === 'files' && (
             <>
+              {sessions}
               <div className="cdx-side-hd">
                 <div style={{ minWidth: 0 }}>
                   <div className="cdx-side-title" title={folderPath}>
@@ -405,7 +406,7 @@ export function LeftSidebar({
                         ? initialized
                           ? '.bih 已就绪'
                           : '目录浏览中'
-                        : '项目工作台'}
+                        : '项目文件'}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: '2px', flexShrink: 0 }}>
@@ -474,7 +475,11 @@ export function LeftSidebar({
                     <button type="button" className="cdx-btn cdx-btn-sm" onClick={() => setCreatingMode(null)}>
                       取消
                     </button>
-                    <button type="button" className="cdx-btn cdx-btn-dark cdx-btn-sm" onClick={() => void handleSubmitCreate()}>
+                    <button
+                      type="button"
+                      className="cdx-btn cdx-btn-dark cdx-btn-sm"
+                      onClick={() => void handleSubmitCreate()}
+                    >
                       确定
                     </button>
                   </div>
@@ -491,7 +496,12 @@ export function LeftSidebar({
                     onChange={(e) => void handleUploadFiles(e.target.files)}
                   />
                 </label>
-                <button type="button" className="cdx-mini-btn" onClick={() => void handlePickExtraDir()} title="为当前工作台额外挂载一个本地目录">
+                <button
+                  type="button"
+                  className="cdx-mini-btn"
+                  onClick={() => void handlePickExtraDir()}
+                  title="为当前项目额外挂载一个本地目录"
+                >
                   + 挂载目录
                 </button>
                 <button type="button" className="cdx-mini-btn" onClick={() => void handleReveal('', 'finder')}>
@@ -577,14 +587,22 @@ export function LeftSidebar({
                       })
                     }
                   >
-                    <span className="cdx-tree-icon"><IconFile size={13} /></span>
+                    <span className="cdx-tree-icon">
+                      <IconFile size={13} />
+                    </span>
                     <span className="cdx-tree-name">{v.view_name}.sql</span>
                   </button>
                 ))}
 
                 <div
                   className="cdx-root-hdr"
-                  style={{ marginTop: '10px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: '8px' }}
+                  style={{
+                    marginTop: '10px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    paddingRight: '8px',
+                  }}
                 >
                   <span>数据集文档 ({dataDocs.length})</span>
                   {dataDocs.length > 0 && (
@@ -604,7 +622,7 @@ export function LeftSidebar({
                 )}
                 {dataDocs.length === 0 ? (
                   <div className="cdx-empty-note" style={{ paddingTop: '6px' }}>
-                    暂无数据集文档。可通过 <code>bih doc upsert</code> 或 Agent 工具生成。
+                    暂无数据集文档。可通过 <code>bih doc upsert</code> 或让助手生成。
                   </div>
                 ) : (
                   dataDocs.map((doc) => (
@@ -632,12 +650,16 @@ export function LeftSidebar({
                           })
                         }
                       >
-                        <span className="cdx-tree-icon"><IconGlobe size={13} /></span>
+                        <span className="cdx-tree-icon">
+                          <IconGlobe size={13} />
+                        </span>
                         <span className="cdx-tree-name">{doc.table_name}</span>
                         {doc.total_fields ? <span className="cdx-tree-size">{doc.total_fields}列</span> : null}
                       </button>
                       <a
-                        href={apiUrl(`/api/projects/${encodeURIComponent(projectId)}/docs/${encodeURIComponent(doc.doc_id)}/preview`)}
+                        href={apiUrl(
+                          `/api/projects/${encodeURIComponent(projectId)}/docs/${encodeURIComponent(doc.doc_id)}/preview`,
+                        )}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="cdx-icon-ghost"
@@ -665,22 +687,38 @@ export function LeftSidebar({
           {activePanel === 'workspaces' && (
             <>
               <div className="cdx-side-hd">
-                <div className="cdx-side-title">工作台与后台任务</div>
-                <button
-                  type="button"
-                  className="cdx-btn cdx-btn-sm"
-                  onClick={onOpenNewWorkspaceModal}
-                >
+                <div className="cdx-side-title">项目与后台任务</div>
+                <button type="button" className="cdx-btn cdx-btn-sm" onClick={onOpenNewWorkspaceModal}>
                   + 新建
                 </button>
               </div>
-              <div className="cdx-tree-scroll" style={{ padding: '6px 8px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              <div
+                className="cdx-tree-scroll"
+                style={{ padding: '6px 8px', display: 'flex', flexDirection: 'column', gap: '4px' }}
+              >
+                {activeJobCount > 0 && <div className="cdx-cat-group-label">后台任务 ({activeJobCount})</div>}
+                {activeJobs.map((job) => (
+                  <button
+                    key={job.job_id}
+                    type="button"
+                    className="cdx-ws-item"
+                    onClick={() => openJob(job)}
+                    title={job.user_message}
+                  >
+                    <div className="cdx-tree-name">
+                      {job.project_title} · {job.status === 'running' ? '运行中' : '等待确认'}
+                    </div>
+                    <div className="cdx-ws-sub">{job.user_message}</div>
+                  </button>
+                ))}
                 <div className="cdx-cat-group-label" style={{ padding: '4px 4px 2px' }}>
-                  项目工作台 ({projects.length})
+                  项目 ({projects.length})
                 </div>
                 {projects.map((p) => {
                   const job = jobByProject.get(p.project_id);
-                  const isRunning = job && (job.status === 'running' || job.status === 'waiting_approval' || job.status === 'waiting_user');
+                  const isRunning =
+                    job &&
+                    (job.status === 'running' || job.status === 'waiting_approval' || job.status === 'waiting_user');
                   const isCurrent = p.project_id === projectId;
                   return (
                     <button
@@ -693,7 +731,7 @@ export function LeftSidebar({
                         {isRunning ? (
                           <span
                             className={`cdx-pulse-dot ${job.status === 'running' ? 'green' : 'amber'}`}
-                            title={job.status === 'running' ? 'Agent 后台运行中' : '等待用户确认'}
+                            title={job.status === 'running' ? '后台任务运行中' : '等待用户确认'}
                           />
                         ) : (
                           <span className="cdx-idle-dot" />
@@ -718,7 +756,7 @@ export function LeftSidebar({
                 {recentWorkspaces.filter((r) => r.exists !== false).length > 0 && (
                   <>
                     <div className="cdx-cat-group-label" style={{ padding: '10px 4px 2px' }}>
-                      本地目录工作台 ({recentWorkspaces.filter((r) => r.exists !== false).length})
+                      本地目录项目 ({recentWorkspaces.filter((r) => r.exists !== false).length})
                     </div>
                     {recentWorkspaces
                       .filter((r) => r.exists !== false)
@@ -726,7 +764,10 @@ export function LeftSidebar({
                       .map((r) => {
                         const job = jobByProject.get(r.folder_id);
                         const isRunning =
-                          job && (job.status === 'running' || job.status === 'waiting_approval' || job.status === 'waiting_user');
+                          job &&
+                          (job.status === 'running' ||
+                            job.status === 'waiting_approval' ||
+                            job.status === 'waiting_user');
                         const isCurrent = r.folder_id === projectId || r.path === folderPath;
                         return (
                           <button
@@ -760,12 +801,21 @@ export function LeftSidebar({
             <>
               <div className="cdx-side-hd">
                 <div className="cdx-side-title">记忆与领域 Skills</div>
-                <button type="button" className="cdx-btn cdx-btn-sm" onClick={() => onOpenUnifiedSettings('skills_mcp')}>
+                <button
+                  type="button"
+                  className="cdx-btn cdx-btn-sm"
+                  onClick={() => onOpenUnifiedSettings('skills_mcp')}
+                >
                   管理
                 </button>
               </div>
-              <div className="cdx-tree-scroll" style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '12px', cursor: 'pointer' }}>
+              <div
+                className="cdx-tree-scroll"
+                style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '10px' }}
+              >
+                <label
+                  style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '12px', cursor: 'pointer' }}
+                >
                   <input
                     type="checkbox"
                     checked={inheritGlobalCalibers}

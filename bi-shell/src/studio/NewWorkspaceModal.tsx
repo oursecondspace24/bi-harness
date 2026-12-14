@@ -93,7 +93,7 @@ export function NewWorkspaceModal({ open, onClose, beforeCreate, onCreated }: Ne
     setBusy(true);
     setErrMsg(null);
     try {
-      const effectiveTitle = title.trim() || dirs[0].replace(/\/+$/, '').split('/').pop() || '新建分析工作台';
+      const effectiveTitle = title.trim() || dirs[0].replace(/\/+$/, '').split('/').pop() || '新建分析项目';
       const r = await apiFetch('/api/workspaces/create-multi', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -132,7 +132,7 @@ export function NewWorkspaceModal({ open, onClose, beforeCreate, onCreated }: Ne
   return (
     <NativeDialog
       open={open}
-      title="新建分析工作台（支持挂载多个本地目录）"
+      title="新建分析项目（支持挂载多个本地目录）"
       onClose={onClose}
       footer={
         <>
@@ -145,7 +145,7 @@ export function NewWorkspaceModal({ open, onClose, beforeCreate, onCreated }: Ne
             disabled={busy || dirs.length === 0}
             onClick={() => void handleCreate()}
           >
-            {busy ? '初始化工作台...' : '创建并进入工作台'}
+            {busy ? '初始化项目...' : '创建并进入项目'}
           </button>
         </>
       }
@@ -157,7 +157,7 @@ export function NewWorkspaceModal({ open, onClose, beforeCreate, onCreated }: Ne
         </div>
 
         <label className="cdx-field">
-          <span>工作台名称</span>
+          <span>项目名称</span>
           <input
             type="text"
             className="cdx-input"

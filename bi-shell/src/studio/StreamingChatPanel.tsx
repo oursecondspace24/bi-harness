@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiFetch, apiUrl } from '../platform/bridge';
+import { apiFetch, apiUrl, confirmAction } from '../platform/bridge';
 import type { AgentJobSummary, ContextUsage, PublicLLMStatus } from '../types';
 import { IconArrowUp, IconClose, IconPlus, IconStop } from '../components/Icons';
 
-import { Message, Handoff, useMentions } from './AgentExtras';
-import { request, restore, setCanvas, useCanvas } from './canvasStore';
+import { Message, useMentions } from './AgentExtras';
+import { modes, type Mode, type Session, type HarnessOverview } from './Harness';
+import { path, request, restore, setCanvas, useCanvas } from './canvasStore';
 interface ToolStepView {
   tool: string;
   category: string;
@@ -56,6 +57,7 @@ interface BtwCardView {
 }
 
 interface ChatMsg {
+  document_id?: string;
   target_widget_id?: string;
   change_group?: string;
   role: string;
@@ -68,6 +70,20 @@ interface ChatMsg {
 }
 
 const SLASH_COMMANDS = [
+  ...Object.entries({
+    swarm: '确认分工后并行执行',
+    skills: '已安装技能',
+    models: '模型与服务商',
+    tasks: '查看任务',
+    dashboard: '基于选中数据生成交互看板',
+    gap: '对比两份数据的差异',
+    profile: '数据体检',
+    trend: '趋势与同比环比',
+    breakdown: '维度贡献拆解',
+    reconcile: '对账与未匹配记录',
+    funnel: '转化漏斗',
+    retention: '留存分析',
+  }).map(([cmd, desc]) => ({ cmd: '/' + cmd, label: '/' + cmd, desc })),
   { cmd: '/plan', label: '/plan', desc: '只读分析并生成实施计划卡，批准后再修改' },
   { cmd: '/grill-me', label: '/grill-me', desc: '逐题点选交互式对齐口径与设计决策' },
   { cmd: '/goal', label: '/goal', desc: '高步数（25 步）自主闭环执行并自我核验' },
@@ -76,16 +92,24 @@ const SLASH_COMMANDS = [
 ];
 
 interface StreamingChatPanelProps {
+  session?: Session;
+  queued?: HarnessOverview['queued'];
+  documentId?: string;
+  sourceLabel?: string;
+  projectMode?: Mode | 'inherit';
+  onBoard?: (id: string) => void;
+  onSession?: (patch: Partial<Session>) => void;
+  onProjectMode?: (mode: Mode | 'inherit') => void;
   projectId: string;
   chatHistory: ChatMsg[];
   contextUsage: ContextUsage | null;
   activeJob: AgentJobSummary | null;
-  permissionMode: 'strict' | 'auto_write' | 'auto_all';
+  permissionMode: Mode;
   llmStatus: PublicLLMStatus | null;
   availableModels: Array<{ id: string; label: string }>;
   draftPrompt?: string | null;
   onConsumeDraftPrompt?: () => void;
-  onChangePermissionMode: (mode: 'strict' | 'auto_write' | 'auto_all') => void;
+  onChangePermissionMode: (mode: Mode) => void;
   onQuickSwitchModel: (modelId: string) => void;
   onOpenLlmSettings: () => void;
   onLiveCanvasRefresh: (targets: string[], toolName?: string) => void;
@@ -139,6 +163,14 @@ function ContextRing({
 }
 
 export function StreamingChatPanel({
+  session,
+  queued = [],
+  documentId = '',
+  onBoard,
+  onSession,
+  sourceLabel,
+  projectMode,
+  onProjectMode,
   projectId,
   chatHistory,
   contextUsage,
@@ -154,9 +186,24 @@ export function StreamingChatPanel({
   onLiveCanvasRefresh,
   onTurnFinished,
 }: StreamingChatPanelProps) {
-  const [input, setInput] = useState('');
-  const [source, setSource] = useState('builtin');
-  const [handoff, setHandoff] = useState('');
+  const sid = session?.session_id || 'default';
+  const sessionQuery = `session_id=${sid}`;
+  const draftKey = `bih:draft:${projectId}:${sid}`;
+  const [input, setInput] = useState(() => sessionStorage.getItem(draftKey) || '');
+  useEffect(() => {
+    if (input) sessionStorage.setItem(draftKey, input);
+    else sessionStorage.removeItem(draftKey);
+  }, [draftKey, input]);
+  const [swarm, setSwarm] = useState<{
+    prompt_id: string;
+    tasks: { role: string; model: string; task: string }[];
+    models: string[];
+    parallel: number;
+  }>();
+  const [workers, setWorkers] = useState<
+    Record<string, { worker: string; state: string; model: string; message?: string }>
+  >({});
+  const [config, showConfig] = useState(false);
   const [starting, setStarting] = useState(false);
   const { widgets, target, editor, moveCursor, key, popup } = useMentions(input, setInput);
   const alive = useRef(false);
@@ -244,7 +291,7 @@ export function StreamingChatPanel({
       if (lastJob.current !== jobId) {
         lastJob.current = jobId;
         seq.current = 0;
-        setHandoff('');
+        setSwarm(undefined);
         setLiveAssistantText('');
         setLiveTools([]);
         setPendingApproval(null);
@@ -255,7 +302,7 @@ export function StreamingChatPanel({
 
       try {
         const resp = await apiFetch(
-          `/api/projects/${encodeURIComponent(pid)}/agent/stream?after_seq=${seq.current}&job_id=${encodeURIComponent(jobId)}`,
+          `/api/projects/${encodeURIComponent(pid)}/agent/stream?${sessionQuery}&after_seq=${seq.current}&job_id=${encodeURIComponent(jobId)}`,
           {
             method: 'GET',
             signal: ctrl.signal,
@@ -297,9 +344,16 @@ export function StreamingChatPanel({
             if (Number(ev.seq) !== seq.current + 1) throw Error('需要补发事件');
             seq.current = Number(ev.seq);
             const et = String(ev.type || '');
-            if (et === 'handoff') {
-              setHandoff(jobId);
-              setStatusLine('等待外部 Agent 领取');
+            if (et === 'document_created') {
+              onBoard?.(String(ev.document_id));
+              continue;
+            }
+            if (et === 'swarm_plan') {
+              setSwarm(ev as unknown as NonNullable<typeof swarm>);
+              continue;
+            }
+            if (et === 'worker') {
+              setWorkers((w) => ({ ...w, [String(ev.child_id)]: ev as unknown as (typeof w)[string] }));
               continue;
             }
             if (et === 'status') {
@@ -381,7 +435,7 @@ export function StreamingChatPanel({
             } else if (et === 'done' || et === 'cancelled') {
               setStatusLine(null);
               ended.current = jobId;
-              setHandoff('');
+              setSwarm(undefined);
               setStreaming(false);
               setPendingApproval(null);
               setPendingGrill(null);
@@ -467,7 +521,7 @@ export function StreamingChatPanel({
     setCompacting(true);
     setCompactNotice(null);
     try {
-      const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/chat/compact`, {
+      const r = await apiFetch(`${path(projectId, documentId)}/chat/compact?${sessionQuery}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ focus_note: focusNote }),
@@ -475,13 +529,13 @@ export function StreamingChatPanel({
       const d = await r.json();
       if (d.usage) setLiveUsage(d.usage);
       if (d.status === 'ok') {
-        setCompactNotice(
-          `已压缩 ${d.archived_count} 条历史消息（节省 ${d.saved_pct}% token，归档至 .bih/chat_archive.jsonl）`,
-        );
+        setCompactNotice(`已压缩 ${d.archived_count} 条历史消息（节省 ${d.saved_pct}% token，原文仍在会话日志）`);
         onTurnFinished();
       } else {
         setCompactNotice(d.message || '当前历史较短，无需压缩');
       }
+    } catch (e) {
+      setCompactNotice(`压缩失败：${String(e)}`);
     } finally {
       setCompacting(false);
     }
@@ -491,12 +545,13 @@ export function StreamingChatPanel({
     const cid = `btw_${Date.now()}`;
     setBtwCards((prev) => [...prev, { id: cid, question, answer: '', loading: true }]);
     try {
-      const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/chat/btw`, {
+      const r = await apiFetch(`${path(projectId, documentId)}/chat/btw?${sessionQuery}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question }),
       });
       const d = await r.json();
+      if (!r.ok || d.error) throw Error(d.message || d.error || d.detail || `HTTP ${r.status}`);
       setBtwCards((prev) =>
         prev.map((c) =>
           c.id === cid ? { ...c, answer: d.answer || '（无回答）', model: d.model, loading: false } : c,
@@ -534,15 +589,49 @@ export function StreamingChatPanel({
       return;
     }
 
+    if (text === '/models') {
+      setInput('');
+      onOpenLlmSettings();
+      return;
+    }
+    if (text === '/skills' || text === '/tasks') {
+      try {
+        const info = await request<{ skills: { name: string }[]; jobs: AgentJobSummary[] }>(
+          text === '/tasks' ? '/api/agent/jobs' : path(projectId) + '/overview',
+        );
+        setCompactNotice(
+          text === '/tasks'
+            ? info.jobs.map((j) => j.project_title + ' · ' + j.user_message + ' · ' + j.status).join(' ｜ ') ||
+                '暂无任务'
+            : info.skills.map((s) => '/' + s.name).join(' '),
+        );
+        setInput('');
+      } catch (e) {
+        setCompactNotice(String(e));
+      }
+      return;
+    }
+    if (streaming && !starting) {
+      if (target || attachedImageIds.length) {
+        setCompactNotice('排队仅支持纯文本消息');
+        return;
+      }
+      await submit(
+        path(projectId) + '/sessions/' + sid + '/queue',
+        { message: text, document_id: documentId, permission_mode: permissionMode },
+        () => {
+          setInput((prev) => (prev.trim() === text ? '' : prev));
+          onTurnFinished();
+        },
+      );
+      return;
+    }
     if (streaming || starting) return;
     if (/(^|\s)@[^@\n]*$/u.test(text)) {
       setCompactNotice('请从 @ 列表选择组件，或删除未完成的引用。');
       return;
     }
-    if (source === 'external' && !target) {
-      setCompactNotice('请先输入 @ 选择一个看板组件。');
-      return;
-    }
+    setWorkers({});
     setStarting(true);
     setCompactNotice(null);
     setLiveCanvasBadge(null);
@@ -550,12 +639,12 @@ export function StreamingChatPanel({
     const imgIds = [...attachedImageIds];
 
     try {
-      const resp = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/agent/start`, {
+      const resp = await apiFetch(`${path(projectId, documentId)}/agent/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: text,
-          source,
+          session_id: sid,
           target_widget_id: target?.id,
           revision: target ? useCanvas.getState().revisions[target.id] : undefined,
           active_global_filters: useCanvas.getState().filters,
@@ -596,7 +685,8 @@ export function StreamingChatPanel({
     }
   }
   const root = `/api/projects/${encodeURIComponent(projectId)}/agent`;
-  const handleCancelJob = () => submit(root + '/cancel', {}, () => setStatusLine('正在停止…'));
+  const handleCancelJob = () =>
+    submit(root + '/cancel?' + sessionQuery + '&job_id=' + lastJob.current, {}, () => setStatusLine('正在停止…'));
   const handleResolveApproval = (decision: string) => {
     if (!pendingApproval) return;
     const id = pendingApproval.approval_id;
@@ -609,7 +699,7 @@ export function StreamingChatPanel({
     if (!pendingGrill) return;
     const prompt_id = pendingGrill.prompt_id;
     return submit(
-      root + '/answer',
+      root + '/answer?' + sessionQuery,
       { prompt_id, answer: { selected, custom: grillCustomText.trim() || undefined } },
       () => setPendingGrill((p) => (p?.prompt_id === prompt_id ? null : p)),
     );
@@ -617,8 +707,10 @@ export function StreamingChatPanel({
   const handleSubmitPlan = (approved: boolean) => {
     if (!pendingPlan) return;
     const prompt_id = pendingPlan.prompt_id;
-    return submit(root + '/answer', { prompt_id, answer: { approved, note: planFeedback.trim() } }, () =>
-      setPendingPlan((p) => (p?.prompt_id === prompt_id ? null : p)),
+    return submit(
+      root + '/answer?' + sessionQuery,
+      { prompt_id, answer: { approved, note: planFeedback.trim() } },
+      () => setPendingPlan((p) => (p?.prompt_id === prompt_id ? null : p)),
     );
   };
 
@@ -626,12 +718,103 @@ export function StreamingChatPanel({
     const found = availableModels.find((m) => m.id === id);
     return (found?.label || id || '未选模型').replace(/-local-proxy$/, ' · oneapi');
   };
+  const planner = session?.planner || availableModels[0]?.id || '';
+  async function chooseModel(id: string, executor = false) {
+    const previous = executor ? session?.executor || planner : planner;
+    if (id && id.split('::')[0] !== previous.split('::')[0]) {
+      const label = shortModelLabel(id);
+      if (!(await confirmAction(`切换模型服务商后，必要的会话上下文和项目数据将发送至 ${label}。继续？`))) return;
+    }
+    if (!alive.current) return;
+    if (executor) onSession?.({ executor: id });
+    else onQuickSwitchModel(id);
+  }
 
   const completedGoals = goalItems.filter((g) => g.status === 'done').length;
 
   return (
-    <div className="cdx-agent-panel" aria-label="Agent 协作面板">
-      {handoff && streaming && <Handoff projectId={projectId} ticket={handoff} />}
+    <div className="cdx-agent-panel" aria-label="会话与任务">
+      {swarm && (
+        <section className="hs-stack hs-plan">
+          <b>蜂群分工 · 最多并行 {swarm.parallel} 项</b>
+          <small>所选服务商将收到任务与必要项目上下文。子任务只读，由主模型应用变更。</small>
+          {swarm.tasks.map((t, i) => (
+            <div key={i}>
+              <b>{t.role}</b>
+              <input
+                className="cdx-input"
+                value={t.task}
+                onChange={(e) =>
+                  setSwarm({
+                    ...swarm,
+                    tasks: swarm.tasks.map((v, j) => (j === i ? { ...v, task: e.target.value } : v)),
+                  })
+                }
+              />
+              <select
+                className="cdx-select"
+                value={t.model}
+                onChange={(e) =>
+                  setSwarm({
+                    ...swarm,
+                    tasks: swarm.tasks.map((v, j) => (j === i ? { ...v, model: e.target.value } : v)),
+                  })
+                }
+              >
+                <option value="">请选择模型</option>
+                {swarm.models.map((m) => (
+                  <option key={m} value={m}>
+                    {availableModels.find((a) => a.id === m)?.label || m}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ))}
+          <div className="hs-row">
+            {[false, true].map((approved) => (
+              <button
+                key={String(approved)}
+                disabled={approved && swarm.tasks.some((t) => !t.model || !t.task)}
+                className="cdx-btn"
+                onClick={() =>
+                  void submit(
+                    root + '/answer?' + sessionQuery,
+                    { prompt_id: swarm.prompt_id, answer: { approved, tasks: swarm.tasks } },
+                    () => setSwarm(undefined),
+                  )
+                }
+              >
+                {approved ? '确认分工' : '取消'}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+      {!!Object.keys(workers).length && (
+        <details className="hs-plan" open={streaming}>
+          <summary>并行任务 · {Object.keys(workers).length}</summary>
+          {Object.entries(workers).map(([id, w]) => (
+            <div className="hs-row" key={id}>
+              <span title={w.message || w.model}>
+                {w.worker} · {w.state}
+              </span>
+              {w.state === 'running' && (
+                <button
+                  onClick={() =>
+                    void submit(
+                      path(projectId) + '/sessions/' + sid + '/workers/' + id + '/cancel',
+                      { job_id: lastJob.current },
+                      () => {},
+                    )
+                  }
+                >
+                  停止
+                </button>
+              )}
+            </div>
+          ))}
+        </details>
+      )}
       {liveCanvasBadge && <div className="cdx-sync-banner">{liveCanvasBadge}</div>}
       {compactNotice && (
         <div className="cdx-sync-banner" style={{ justifyContent: 'space-between' }}>
@@ -700,16 +883,16 @@ export function StreamingChatPanel({
         {chatHistory.length === 0 && !streaming && (
           <div className="cdx-chat-welcome">
             <div style={{ fontSize: '13.5px', fontWeight: 600, color: '#18181b', marginBottom: '6px' }}>
-              从一个问题开始
+              今天想完成什么？
             </div>
             <p style={{ margin: '0 0 10px', fontSize: '12px', color: '#71717a', lineHeight: 1.6 }}>
-              描述你的分析目标，或输入 @ 引用看板组件。
+              描述任务，输入 / 选择技能，或用 @ 引用看板组件。
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
               {[
-                '/plan 梳理当前目录数据并规划经营看板架构',
+                '/plan 梳理项目结构和待办事项',
                 '/grill-me 对齐当前业务核心指标口径与筛选维度',
-                '检查现有数据的质量和异常分布',
+                '/gap 对比两份数据，生成差异看板',
               ].map((q) => (
                 <button key={q} type="button" className="cdx-prompt-chip" onClick={() => setInput(q)}>
                   {q}
@@ -735,13 +918,16 @@ export function StreamingChatPanel({
               )}
               {m.target_widget_id && (
                 <div className="mention-tag">
-                  @ {widgets?.find((w) => w.id === m.target_widget_id)?.title || m.target_widget_id}
+                  @{' '}
+                  {(m.document_id || '') === documentId
+                    ? widgets?.find((w) => w.id === m.target_widget_id)?.title || m.target_widget_id
+                    : m.target_widget_id}
                 </div>
               )}
               {m.role === 'assistant' ? <Message value={m.content} /> : <div className="cdx-msg-body">{m.content}</div>}
-              {m.change_group && (
+              {m.change_group && (m.document_id || '') === documentId && (
                 <button className="cdx-link-btn" onClick={() => void restore(false, m.change_group)}>
-                  撤销本轮修改
+                  撤销本轮画布修改
                 </button>
               )}
               {m.tool_calls && m.tool_calls.length > 0 && (
@@ -978,7 +1164,27 @@ export function StreamingChatPanel({
         )}
       </div>
 
-      {/* Codex-Style Rounded Pill Composer (Matches Reference Screenshot 1!) */}
+      {/* Pending messages are withdrawable until dispatched. */}
+      {queued.map((q) => (
+        <div key={q.id} className="hs-row hs-queue">
+          <span>
+            {q.paused ? '已暂停 · 撤回后可重发' : '排队'} · {q.message}
+          </span>
+          <button
+            onClick={async () => {
+              try {
+                await request(path(projectId) + '/sessions/' + sid + '/queue/' + q.id, 'DELETE');
+                setInput((prev) => [prev, q.message].filter(Boolean).join('\n'));
+                onTurnFinished();
+              } catch (e) {
+                setCompactNotice(String(e));
+              }
+            }}
+          >
+            撤回
+          </button>
+        </div>
+      ))}
       <div className="cdx-composer-wrap">
         {popup}
         {!popup && slashSuggestions.length > 0 && (
@@ -1067,16 +1273,59 @@ export function StreamingChatPanel({
             >
               @
             </button>
-            <select
-              value={source}
-              aria-label="执行来源"
-              disabled={streaming}
-              onChange={(e) => setSource(e.target.value)}
-            >
-              <option value="builtin">内置 Agent</option>
-              <option value="external">外部 Codex · MCP</option>
-            </select>
-            {!llmStatus?.configured && source === 'builtin' && <button onClick={onOpenLlmSettings}>配置模型</button>}
+            <button disabled={streaming} onClick={() => showConfig(!config)}>
+              {session?.orchestrate ? '编排中' : '单模型'} ▾
+            </button>
+            <span>{sourceLabel}权限</span>
+            {streaming && input.trim() && <button onClick={() => void handleSend()}>排队</button>}
+            {!llmStatus?.configured && !availableModels.length && <button onClick={onOpenLlmSettings}>配置模型</button>}
+            {config && session && (
+              <div className="hs-config hs-stack">
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={session.orchestrate}
+                    onChange={(e) => onSession?.({ orchestrate: e.target.checked })}
+                  />{' '}
+                  Orchestrator · 规划与执行分工
+                </label>
+                <label>
+                  执行 / 子任务默认模型
+                  <select value={session.executor} onChange={(e) => void chooseModel(e.target.value, true)}>
+                    <option value="">跟随主模型</option>
+                    {availableModels.map((m) => (
+                      <option value={m.id} key={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  项目权限
+                  <select
+                    aria-label="记住项目权限"
+                    value={projectMode || 'inherit'}
+                    onChange={(e) => onProjectMode?.(e.target.value as Mode | 'inherit')}
+                  >
+                    <option value="inherit">继承 Harness 默认</option>
+                    {modes.map(([k, v]) => (
+                      <option key={k} value={k}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <small>Full：可按当前系统权限跨目录读写和执行命令，不逐次审批。</small>
+                <button
+                  onClick={() => {
+                    showConfig(false);
+                    onOpenLlmSettings();
+                  }}
+                >
+                  管理模型与服务商
+                </button>
+              </div>
+            )}
           </div>
           <div className="cdx-composer-bar">
             <div className="cdx-composer-left">
@@ -1103,12 +1352,13 @@ export function StreamingChatPanel({
               <select
                 aria-label="权限档位"
                 className="cdx-perm-select"
+                title="仅切换当前会话"
                 value={permissionMode}
-                onChange={(e) => onChangePermissionMode(e.target.value as 'strict' | 'auto_write' | 'auto_all')}
+                onChange={(e) => onChangePermissionMode(e.target.value as Mode)}
               >
-                <option value="auto_all">完全访问</option>
-                <option value="auto_write">仅审运行</option>
-                <option value="strict">谨慎审批</option>
+                <option value="full">Full</option>
+                <option value="auto_write">Auto</option>
+                <option value="strict">Request</option>
               </select>
             </div>
 
@@ -1117,10 +1367,15 @@ export function StreamingChatPanel({
               <select
                 aria-label="切换模型"
                 className="cdx-model-inline-select"
-                value={llmStatus?.model || ''}
-                onChange={(e) => onQuickSwitchModel(e.target.value)}
-                title={shortModelLabel(llmStatus?.model || '')}
+                value={planner}
+                onChange={(e) => void chooseModel(e.target.value)}
+                title={shortModelLabel(planner)}
               >
+                {planner && !availableModels.some((m) => m.id === planner) && (
+                  <option value={planner} disabled>
+                    模型不可用 · {planner.split('::').at(-1)}
+                  </option>
+                )}
                 {availableModels.length === 0 ? (
                   <option value="">未配置模型</option>
                 ) : (

@@ -507,7 +507,7 @@
 
 
 /* ============================================================================
-   BI Harness v5: Codex Minimalist 100vh Desktop IDE Chrome & Dual Sidecar Shell
+   Desktop shell and sidebars
    (Strictly isolated from `.bih-page-container` BI Dashboard business themes!)
    ============================================================================ */
 
@@ -645,7 +645,7 @@
   white-space: nowrap;
 }
 
-/* Codex Minimalist Controls */
+/* Compact controls */
 .cdx-btn {
   display: inline-flex;
   align-items: center;
@@ -1433,7 +1433,7 @@
   height: 100%;
 }
 
-/* Right Sidecar Inner Panel & Codex Agent Chat */
+/* Right sidebar and conversation */
 .cdx-sidepanel-inner,
 .cdx-agent-panel {
   height: 100%;
@@ -1685,7 +1685,7 @@
   color: #3f3f46;
 }
 
-/* Codex Rounded Pill Composer (Matches Reference Screenshot 1!) */
+/* Message composer */
 .cdx-composer-wrap {
   position: relative;
   flex-shrink: 0;
@@ -1813,7 +1813,7 @@
   background: #f4f4f5;
 }
 
-/* Warm-brown clean permission dropdown matching Codex Screenshot 1 */
+/* Permission selector */
 .cdx-perm-select {
   border: none;
   background: transparent;

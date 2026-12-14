@@ -1,17 +1,23 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { apiFetch } from '../platform/bridge';
 import type { PageSpec, WidgetSpec } from '../types';
 import { applyFilters, clearCanvas, initCanvas, saveWidget, setCanvas, useCanvas } from './canvasStore';
 import { CodeEditorTab } from './CodeEditorTab';
 import { MemoryWorkspace } from './MemoryWorkspace';
 import { StreamingChatPanel } from './StreamingChatPanel';
+import { StudioApp } from './StudioApp';
 import { emptyWidget } from './WidgetInspector';
 import { DataTableBlock } from '../blocks/DataTableBlock';
 import { MultiFilter } from '../components/HeroFilterBar';
 
-vi.mock('../platform/bridge', () => ({ apiFetch: vi.fn(), apiUrl: (s: string) => s, confirmAction: vi.fn() }));
+vi.mock('../platform/bridge', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../platform/bridge')>()),
+  apiFetch: vi.fn(),
+  apiUrl: (s: string) => s,
+  confirmAction: vi.fn(),
+}));
 const http = vi.mocked(apiFetch);
 const get = useCanvas.getState;
 const ok = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
@@ -266,4 +272,61 @@ test('title, theme and layout deltas never re-run board SQL', async () => {
   expect(get().page?.widgets.map((w) => w.id)).toEqual(['b', 'a']);
   expect(http).toHaveBeenCalledTimes(1);
   expect(reload).not.toHaveBeenCalled();
+});
+
+test('Mod+S uses the latest draft revision, keeps the current canvas and supports Save As', async () => {
+  const session = { session_id: 'default', title: '新会话', archived: false };
+  const board = { document_id: 'doc', path: 'sales.bihx', title: 'Sales', dirty: true, revision: '1', datasets: [] };
+  const overview = {
+    project_id: 'p',
+    state: { title: 'Sales project' },
+    session,
+    sessions: [session],
+    documents: [board],
+    revisions: {},
+    history: {},
+    change_cursor: 0,
+    relations: [],
+    explore_cards: [],
+    metadata_revision: '1',
+  };
+  const save = vi.fn();
+  http.mockImplementation(async (url, init) => {
+    if (url === '/api/projects') return ok({ projects: [{ project_id: 'p', title: 'Sales project' }] });
+    if (url === '/api/llm/config') return ok({}, 404);
+    if (url === '/api/llm/providers') return ok({ providers: [] });
+    if (url.startsWith('/api/projects/p/overview?')) return ok({ ...overview, document_id: '', page: null });
+    if (url.startsWith('/api/projects/p/documents/doc/overview?'))
+      return ok({ ...overview, document_id: 'doc', page: { ...page, widgets: [] } });
+    if (url === '/api/projects/p/documents') return ok({ documents: [{ ...board, revision: '2' }] });
+    if (url === '/api/projects/p/documents/doc/save') {
+      save(JSON.parse(String(init?.body)));
+      return ok({ ...board, revision: '2', dirty: false });
+    }
+    return ok({});
+  });
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+  const prototype = HTMLDialogElement.prototype;
+  const original = prototype.showModal;
+  prototype.showModal = function () {
+    this.open = true;
+  };
+  try {
+    render(<StudioApp />);
+    fireEvent.click(await screen.findByText('Sales project'));
+    fireEvent.click(await screen.findByTitle('sales.bihx'));
+    const button = await screen.findByTitle('保存看板 (Ctrl/⌘+S)');
+    const current = get().page;
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(button.textContent).toBe('保存'));
+    expect(save).toHaveBeenCalledWith({ path: 'sales.bihx', revision: '2' });
+    expect(get().page).toBe(current);
+    fireEvent.keyDown(window, { key: 's', metaKey: true, shiftKey: true });
+    const dialog = await screen.findByRole('dialog', { name: '另存为 BIHX' });
+    expect(within(dialog).getByDisplayValue('sales 副本.bihx')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 's', metaKey: true });
+    expect(save).toHaveBeenCalledTimes(1);
+  } finally {
+    prototype.showModal = original;
+  }
 });

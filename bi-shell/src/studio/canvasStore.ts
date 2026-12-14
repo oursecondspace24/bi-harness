@@ -18,6 +18,7 @@ type Delta = {
 };
 type ResponseWidget = { widget: WidgetSpec; revision: string; result?: WidgetQueryResult; group_id?: string };
 type Snapshot = {
+  document_id?: string;
   project_id: string;
   metadata_revision: string;
   page: PageSpec | null;
@@ -27,6 +28,9 @@ type Snapshot = {
 };
 export type CanvasState = {
   pid: string;
+  documentId: string;
+  byId: Record<string, WidgetSpec>;
+  positions: Map<string, number>;
   metadataRevision: string;
   page: PageSpec | null;
   filters: Filters;
@@ -47,6 +51,9 @@ export type CanvasState = {
 function empty(): CanvasState {
   return {
     pid: '',
+    documentId: '',
+    byId: {},
+    positions: new Map(),
     metadataRevision: '',
     page: null,
     filters: {},
@@ -67,8 +74,38 @@ function empty(): CanvasState {
 export const useCanvas = create<CanvasState>(() => empty());
 const get = useCanvas.getState;
 export const setCanvas = useCanvas.setState;
-export function path(pid: string) {
-  return `/api/projects/${encodeURIComponent(pid)}`;
+
+// An inspector edit can still be debounced when the user presses Mod+S. Blurring
+// flushes it synchronously; wait for the PATCH response before reading the revision.
+export async function settleCanvas() {
+  const token = epoch;
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active.closest('.inspector')) active.blur();
+  if (get().busy) {
+    await new Promise<void>((resolve) => {
+      const stop = useCanvas.subscribe((state) => {
+        if (state.busy) return;
+        stop();
+        resolve();
+      });
+    });
+  }
+  if (token !== epoch) return false;
+  if (get().conflict || get().notice) return false;
+  if (document.querySelector('.inspector [aria-invalid="true"]')) throw Error('请先修正属性面板中的输入错误。');
+  return true;
+}
+export function path(pid: string, did = '') {
+  return `/api/projects/${encodeURIComponent(pid)}` + (did ? `/documents/${did}` : '');
+}
+export function canvasPath(pid: string) {
+  return path(pid, get().pid === pid ? get().documentId : '');
+}
+function indexed(widgets: WidgetSpec[]) {
+  return {
+    byId: Object.fromEntries(widgets.map((w) => [w.id, w])),
+    positions: new Map(widgets.map((w, i) => [w.id, i])),
+  };
 }
 export async function request<T>(url: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const r = await apiFetch(url, {
@@ -114,7 +151,7 @@ export async function checkDisk(pid: string) {
   const state = get();
   const token = epoch;
   const data = await request<{ order: string[]; revisions: Record<string, string>; metadata_revision: string }>(
-    `${path(pid)}/changes/check`,
+    `${canvasPath(pid)}/changes/check`,
   );
   if (token !== epoch || pid !== get().pid || state.busy || get().busy) return false;
   const widgets = get().page?.widgets || [];
@@ -141,7 +178,7 @@ export function clearCanvas() {
 }
 export function initCanvas(s: Snapshot, reload: () => void) {
   const previous = get();
-  const same = previous.pid === s.project_id;
+  const same = previous.pid === s.project_id && previous.documentId === (s.document_id || '');
   clearCanvas();
   const token = epoch;
   const page = s.page;
@@ -149,6 +186,8 @@ export function initCanvas(s: Snapshot, reload: () => void) {
   const live = (id: string | null) => (id && page?.widgets.some((w) => w.id === id) ? id : null);
   setCanvas({
     pid: s.project_id,
+    documentId: s.document_id || '',
+    ...indexed(page?.widgets || []),
     metadataRevision: s.metadata_revision,
     page,
     filters,
@@ -165,7 +204,9 @@ export function initCanvas(s: Snapshot, reload: () => void) {
         }
       : {}),
   });
-  changes = new EventSource(apiUrl(`${path(s.project_id)}/changes/stream?after=${s.change_cursor || 0}`));
+  changes = new EventSource(
+    apiUrl(`${path(s.project_id, s.document_id)}/changes/stream?after=${s.change_cursor || 0}`),
+  );
   let chain = Promise.resolve();
   changes.onmessage = (msg) => {
     const batch = JSON.parse(msg.data);
@@ -178,6 +219,15 @@ export function initCanvas(s: Snapshot, reload: () => void) {
         }
         for (const ev of batch.events as Delta[]) {
           if (epoch !== token) return;
+          if (ev.kind === 'datasets') refreshViews(new Set((ev as Delta & { names: string[] }).names));
+          if (
+            ev.kind === 'saved' ||
+            ev.kind === 'datasets' ||
+            ev.kind === 'widget' ||
+            ev.kind === 'display' ||
+            ev.kind === 'layout'
+          )
+            window.dispatchEvent(new CustomEvent('bih-board-changed'));
           if (ev.kind === 'display' && ev.metadata_revision) {
             const page = get().page;
             if (page) setCanvas({ page: { ...page, ...ev.fields }, metadataRevision: ev.metadata_revision });
@@ -185,7 +235,7 @@ export function initCanvas(s: Snapshot, reload: () => void) {
           if (ev.kind === 'widget' && ev.action === 'deleted') removeLocal(ev.widget_id);
           else if (ev.kind === 'widget' && get().revisions[ev.widget_id] !== ev.revision) {
             const item = await request<ResponseWidget>(
-              `${path(s.project_id)}/widgets/${encodeURIComponent(ev.widget_id)}`,
+              `${path(s.project_id, s.document_id)}/widgets/${encodeURIComponent(ev.widget_id)}`,
             );
             if (epoch !== token) return;
             install(item);
@@ -205,7 +255,7 @@ export function initCanvas(s: Snapshot, reload: () => void) {
     const markers = new Map(pending);
     setCanvas({ loading: new Set(markers.keys()) });
     void request<{ results: Record<string, WidgetQueryResult> }>(
-      `${path(s.project_id)}/query_all`,
+      `${path(s.project_id, s.document_id)}/query_all`,
       'POST',
       { active_global_filters: initial },
       bulk.signal,
@@ -239,6 +289,7 @@ function sortLocal(order: string[]) {
       ...page,
       widgets: [...page.widgets].sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity)),
     },
+    positions: rank,
   });
 }
 function removeLocal(id: string) {
@@ -253,6 +304,7 @@ function removeLocal(id: string) {
   delete v[id];
   delete e[id];
   setCanvas({
+    ...indexed(page.widgets.filter((w) => w.id !== id)),
     page: { ...page, widgets: page.widgets.filter((w) => w.id !== id) },
     target: target === id ? null : target,
     selected: selected === id ? null : selected,
@@ -272,10 +324,10 @@ function install(item: ResponseWidget, submittedFilters?: Filters) {
   const id = w.id;
   if (revisions[id] === revision) return;
   const widgets = [...page.widgets];
-  const i = widgets.findIndex((o) => o.id === id);
+  const i = prev.positions.get(id) ?? widgets.findIndex((o) => o.id === id);
   if (i < 0) widgets.push(w);
   else widgets[i] = w;
-  setCanvas({ page: { ...page, widgets }, revisions: { ...revisions, [id]: revision } });
+  setCanvas({ page: { ...page, widgets }, ...indexed(widgets), revisions: { ...revisions, [id]: revision } });
   const previous = page.widgets[i];
   if (w.type === 'control_bar' || previous?.type === 'control_bar') applyFilters(reconcileFilters(prev, get().page));
   // GET may return a newer version than the triggering SSE event. Compare the
@@ -297,7 +349,7 @@ export async function refreshWidget(id: string) {
   setCanvas({ loading: new Set(pending.keys()) });
   try {
     const data = await request<WidgetQueryResult>(
-      `${path(pid)}/widgets/${encodeURIComponent(id)}/query`,
+      `${canvasPath(pid)}/widgets/${encodeURIComponent(id)}/query`,
       'POST',
       { active_global_filters: filters },
       ctrl.signal,
@@ -340,8 +392,11 @@ export async function mutate<T>(route: string, method: string, body?: unknown): 
   const pid = get().pid;
   setCanvas((s) => ({ busy: s.busy + 1, notice: '' }));
   try {
-    const data = await request<T>(path(pid) + route, method, body);
-    if (token === epoch) return data;
+    const data = await request<T>(canvasPath(pid) + route, method, body);
+    if (token === epoch) {
+      if (get().documentId) window.dispatchEvent(new CustomEvent('bih-board-changed'));
+      return data;
+    }
   } catch (e) {
     if (token === epoch) {
       const err = e as Error & { current?: WidgetSpec };

@@ -62,7 +62,7 @@ export function SmartFilePreviewTab({ projectId, filePath, kind, onOpenSqlForTab
           </div>
           <div style={{ display: 'flex', gap: '8px' }}>
             <button type="button" className="cdx-btn cdx-btn-sm" onClick={() => setEmbedHtml((v) => !v)}>
-              {embedHtml ? '关闭内嵌预览' : '在工作台内预览'}
+              {embedHtml ? '关闭内嵌预览' : '在当前标签页预览'}
             </button>
             <a href={rawUrl} target="_blank" rel="noopener noreferrer" className="cdx-btn cdx-btn-dark cdx-btn-sm" style={{ textDecoration: 'none' }}>
               新标签页打开 ↗
