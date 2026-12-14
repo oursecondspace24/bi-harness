@@ -40,6 +40,7 @@ src-tauri/gen/
 !/shared/macros.sql
 /docs/project-hub/
 /docs/CHANGELOG_data_doc.md
+/docs/STUDIO_2.md
 /examples/*/data/
 .bih/
 *.bihx

@@ -105,19 +105,37 @@ fn find_python_executable(ws_root: &Path) -> PathBuf {
     PathBuf::from("python3")
 }
 
-fn spawn_python_sidecar(ws_root: &Path, token: &str) -> Result<(String, Child), String> {
-    let python = find_python_executable(ws_root);
+fn spawn_python_sidecar(
+    ws_root: &Path,
+    token: &str,
+    bundled: bool,
+    data: &Path,
+) -> Result<(String, Child), String> {
+    let python = if bundled {
+        std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name(if cfg!(windows) {
+                "bih-server.exe"
+            } else {
+                "bih-server"
+            })
+    } else {
+        find_python_executable(ws_root)
+    };
     let mut cmd = Command::new(&python);
-    cmd.arg("-m")
-        .arg("bi_harness.cli.main")
-        .arg("serve")
+    if bundled {
+        cmd.env("BIH_DATA_DIR", data);
+    } else {
+        cmd.args(["-m", "bi_harness.cli.main"]);
+    }
+    cmd.arg("serve")
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
         .arg("0")
         .arg("--token-stdin")
         .arg("--sidecar")
-        .current_dir(ws_root)
+        .current_dir(data)
         .env("BIH_WORKSPACE", ws_root)
         .env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::piped())
@@ -152,7 +170,7 @@ fn spawn_python_sidecar(ws_root: &Path, token: &str) -> Result<(String, Child), 
             }
         }
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(25)) {
+    match rx.recv_timeout(std::time::Duration::from_secs(120)) {
         Ok(url) => Ok((url, child)),
         Err(err) => {
             let _ = child.kill();
@@ -321,34 +339,32 @@ fn url_encode(input: &str) -> String {
     out
 }
 
+#[tauri::command]
+fn updates_enabled(app: AppHandle) -> bool {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+#[tauri::command]
+fn restart_updated_app(app: AppHandle) {
+    EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+    app.state::<SidecarState>().terminate_sidecar();
+    app.restart();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let ws_root = resolve_workspace_root();
-    let token = generate_session_token();
-    let initial_folder = std::env::args().nth(1).filter(|a| Path::new(a).is_dir());
-
-    let (base_url, child) = match spawn_python_sidecar(&ws_root, &token) {
-        Ok(pair) => (pair.0, Some(pair.1)),
-        Err(err) => {
-            eprintln!("[BI Harness Tauri] Sidecar startup warning: {}", err);
-            ("http://127.0.0.1:8765".to_string(), None)
-        }
-    };
-
-    let state = SidecarState {
-        base_url,
-        token,
-        initial_folder,
-        child: Mutex::new(child),
-        watchers: Mutex::new(HashMap::new()),
-        dirty: Mutex::new(HashMap::new()),
-    };
-
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(state)
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_backend_connection,
+            updates_enabled,
+            restart_updated_app,
             open_folder_window,
             watch_folder,
             unwatch_folders,
@@ -376,6 +392,33 @@ pub fn run() {
             _ => {}
         })
         .setup(|app| {
+            let runtime = app.path().resource_dir()?.join("runtime");
+            let bundled = runtime.join("prompts/system_prompt.md").is_file();
+            let ws_root = if bundled {
+                runtime
+            } else {
+                resolve_workspace_root()
+            };
+            let data = if bundled {
+                app.path().app_data_dir()?
+            } else {
+                ws_root.clone()
+            };
+            std::fs::create_dir_all(&data)?;
+            let token = generate_session_token();
+            let initial_folder = std::env::args()
+                .nth(1)
+                .filter(|a| Path::new(a).is_dir() || a.to_lowercase().ends_with(".bihx"));
+            let (base_url, child) = spawn_python_sidecar(&ws_root, &token, bundled, &data)
+                .map_err(std::io::Error::other)?;
+            app.manage(SidecarState {
+                base_url,
+                token,
+                initial_folder,
+                child: Mutex::new(Some(child)),
+                watchers: Mutex::new(HashMap::new()),
+                dirty: Mutex::new(HashMap::new()),
+            });
             let open_folder_item = MenuItemBuilder::with_id("open_folder", "打开分析目录...")
                 .accelerator("CmdOrCtrl+O")
                 .build(app)?;
@@ -448,6 +491,22 @@ pub fn run() {
         .expect("error while building BI Harness Studio Tauri app");
 
     app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Opened { ref urls } = event {
+            for url in urls {
+                if let Ok(file) = url.to_file_path() {
+                    if file
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("bihx"))
+                    {
+                        let _ = open_folder_window(
+                            app_handle.clone(),
+                            file.to_string_lossy().into_owned(),
+                        );
+                    }
+                }
+            }
+        }
         if let RunEvent::ExitRequested { ref api, .. } = event {
             if !EXIT_CONFIRMED.load(Ordering::SeqCst) {
                 let wins = app_handle.webview_windows();

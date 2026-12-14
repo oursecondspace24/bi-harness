@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/bih-server"],
+    "resources": {"runtime/": "runtime/"},
+    "fileAssociations": [{"ext": ["bihx"], "name": "BI Harness Dashboard", "role": "Editor", "mimeType": "application/vnd.biharness.dashboard+zip"}]
+  }
+}

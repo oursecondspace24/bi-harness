@@ -1,0 +1,25 @@
+name: Manual checks
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - run: python -m pip install -e '.[dev]'
+      - run: npm ci && npm test && npm run build
+        working-directory: bi-shell
+      - run: python -m pytest -q
+        env:
+          BIH_HOME: ${{ runner.temp }}/bih-test
+      - run: cargo check --manifest-path src-tauri/Cargo.toml --locked

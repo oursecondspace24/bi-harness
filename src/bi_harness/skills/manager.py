@@ -145,7 +145,7 @@ class SkillManager:
 
         t0 = time.monotonic()
         proc = subprocess.run(
-            [sys.executable, str(bootstrap)],
+            [sys.executable, "--bootstrap" if getattr(sys, "frozen", False) else str(bootstrap)],
             capture_output=True,
             text=True,
             timeout=timeout_sec,
