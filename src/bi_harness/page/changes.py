@@ -10,7 +10,7 @@ import uuid
 from contextvars import ContextVar
 from functools import wraps
 
-from bi_harness.core.errors import HarnessError, NotFoundError, ScopeLockViolationError
+from bi_harness.core.errors import HarnessError, NotFoundError
 from bi_harness.core.storage import RevisionConflict, fingerprint, replace_json
 from bi_harness.core.workspace import ProjectPaths, utc_now_iso
 
@@ -20,7 +20,7 @@ _current = ContextVar("studio_db", default=None)
 
 
 def _file(p: ProjectPaths):
-    return p.runtime_dir / ".studio-runtime" / "changes.sqlite3"
+    return p.document_dir / ".studio-runtime" / "changes.sqlite3"
 
 
 @contextlib.contextmanager
@@ -44,7 +44,6 @@ def database(p: ProjectPaths, *, write=False):
                 "CREATE TABLE IF NOT EXISTS changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, gid TEXT, widget TEXT, before TEXT, after TEXT, undone INTEGER DEFAULT 0)"
             )
             db.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT)")
-            db.execute("CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, data TEXT)")
         elif not db.execute("SELECT name FROM sqlite_master WHERE name='events'").fetchone():
             yield None
             return
@@ -78,7 +77,7 @@ def revisions(page):
 
 
 def get_widget(pm, wid):
-    w = index(pm._load_page()).get(wid)
+    w = pm.find_widget(wid)
     if not w:
         raise NotFoundError(f"组件已删除：{wid}")
     return {"widget": w, "revision": fingerprint(w)}
@@ -319,125 +318,3 @@ def validate_candidate(pm, previous, w, filters):
         return pm.query_widget_data(w["id"], filters, candidate=w)
     except Exception as exc:
         raise HarnessError(f"查询未通过，已保留原组件：{exc}") from exc
-
-
-def ticket(p, tid):
-    with database(p) as db:
-        row = db.execute("SELECT data FROM tickets WHERE id=?", (tid,)).fetchone() if db else None
-        if not row:
-            raise NotFoundError("工单不存在")
-        return json.loads(row[0])
-
-
-def _save_ticket(db, t):
-    db.execute(
-        "INSERT OR REPLACE INTO tickets(id,data) VALUES (?,?)",
-        (t["id"], json.dumps(t, ensure_ascii=False)),
-    )
-
-
-def begin_turn(pm, gid, wid, instruction, filters, images, external, revision=None):
-    from bi_harness.data.duckdb_conn import get_relation_schema, open_project_db
-
-    with database(pm.project, write=True) as db:
-        if pm.state_mgr.get_patch_lock():
-            raise RevisionConflict("已有定向任务，请先完成或取消它。")
-        w = get_widget(pm, wid)["widget"]
-        check_revision(w, revision)
-        view = (w.get("query") or {}).get("view")
-        schema = None
-        if view:
-            # A missing relation is itself a common reason to ask the agent for help.
-            try:
-                with open_project_db(pm.project, read_only=True, attach_scratch=True) as con:
-                    schema = {"view": view, "columns": get_relation_schema(con, view)}
-            except Exception as exc:
-                schema = {"view": view, "columns": [], "error": str(exc)}
-        lock = pm.state_mgr.create_patch_lock(
-            target_widget_id=wid,
-            current_widget_spec=w,
-            view_schema=schema,
-            allowed_views=[],
-            active_global_filters=filters,
-            user_instruction=instruction,
-            turn_id=gid,
-        )
-        if external:
-            db.execute(
-                "DELETE FROM tickets WHERE rowid NOT IN (SELECT rowid FROM tickets ORDER BY rowid DESC LIMIT 99)"
-            )
-            _save_ticket(
-                db,
-                {
-                    "id": gid,
-                    "project_id": pm.project.project_id,
-                    "target_widget_id": wid,
-                    "instruction": instruction,
-                    "image_ids": images,
-                    "stage": "pending",
-                    "messages": [],
-                    "revision": fingerprint(w),
-                },
-            )
-        return lock
-
-
-def external_step(pm, tid, action, **args):
-    """MCP and Studio exchange questions and acknowledgements across processes."""
-    with database(pm.project, write=True) as db:
-        t = ticket(pm.project, tid)
-        lock = pm.state_mgr.get_patch_lock()
-        if action == "status":
-            if t["stage"] in ("pending", "running", "waiting") and (lock or {}).get("turn_id") != tid:
-                return {**t, "stage": "cancelled"}
-            return t
-        if not lock or lock.get("turn_id") != tid:
-            raise RevisionConflict("工单已结束或已切换")
-        if action == "claim":
-            if t["stage"] != "pending":
-                raise RevisionConflict("工单已领取")
-            t["stage"] = "running"
-        elif action == "answer":
-            if t["stage"] != "waiting" or t["prompt_id"] != args["prompt_id"]:
-                raise RevisionConflict("问题已更新")
-            t.update(stage="running", answer=args["answer"])
-        elif action == "cancel":
-            t.update(stage="cancelled")
-        elif t["stage"] != "running":
-            raise RevisionConflict("请先领取工单或等待用户回答")
-        elif action == "progress":
-            t["messages"].append(args["message"])
-        elif action == "ask":
-            t.update(
-                stage="waiting",
-                prompt_id=uuid.uuid4().hex,
-                question=args["question"],
-                options=args["options"],
-                answer=None,
-            )
-        elif action == "finish":
-            t.update(
-                stage="failed" if args.get("failed") else "done",
-                summary=args["summary"],
-            )
-        elif action == "patch":
-            if args["widget_id"] != t["target_widget_id"]:
-                raise ScopeLockViolationError("定向任务只能修改引用的组件")
-            token = active_turn.set(tid)
-            try:
-                res = edit(
-                    pm,
-                    args["widget_id"],
-                    args["patch"],
-                    revision=t["revision"],
-                    filters=lock["active_global_filters"],
-                )
-                t["revision"] = res["revision"]
-                _save_ticket(db, t)
-                return res
-            finally:
-                active_turn.reset(token)
-        else:
-            raise HarnessError("未知工单操作")
-        _save_ticket(db, t)
-        return {**t, "context": lock} if action == "claim" else t

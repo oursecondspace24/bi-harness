@@ -3,6 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
+from pathlib import Path
+
+from bi_harness.agent.sessions import Journal, current_permission, current_session
+from bi_harness.page import changes
+
+turn_scope = ContextVar("turn_scope", default=None)
+worker_mode = ContextVar("worker_mode", default=False)
+file_versions = ContextVar("file_versions", default=None)
 import json
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -64,6 +73,8 @@ class LLMConfig:
 
 def _all_openai_tools() -> list[dict[str, Any]]:
     tools = list(OPENAI_TOOL_SCHEMAS)
+    if worker_mode.get():
+        return [t for t in tools if t["function"]["name"] in WORKER_TOOLS]
     for _srv, mcp_tools in get_cached_mcp_tools().items():
         for mt in mcp_tools:
             tools.append(
@@ -711,9 +722,60 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+WORKER_TOOLS = {
+    "schema_list",
+    "schema_block",
+    "skill_list",
+    "skill_load",
+    "fs_tree",
+    "fs_glob",
+    "page_inspect",
+    "source_list",
+    "memory_read",
+    "catalog_list",
+    "dataset_schema",
+}
+for name, desc, props in [
+    (
+        "data_ingest",
+        "导入用户指定的本地文件到项目 DuckDB",
+        {"source": {"type": "string"}, "table_name": {"type": "string"}},
+    ),
+    ("terminal_run", "执行本地终端命令，返回退出码与输出。无需交互，120 秒超时。", {"command": {"type": "string"}}),
+    ("dataset_schema", "获取本地关系、字段和行数，不返回明细", {}),
+    (
+        "dashboard_draft",
+        "Create an interactive BIHX draft from selected existing relations and validated widget specs. Do not save to disk as a final file.",
+        {
+            "title": {"type": "string"},
+            "datasets": {"type": "array", "items": {"type": "string"}},
+            "widgets": {"type": "array", "items": {"type": "object"}},
+        },
+    ),
+]:
+    OPENAI_TOOL_SCHEMAS.append(
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
+                "parameters": {"type": "object", "properties": props, "required": list(props)},
+            },
+        }
+    )
+
+
 def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Execute a tool call against the unified BI Harness core runtime."""
     try:
+        if name == "dataset_schema":
+            from bi_harness.page.documents import schema
+
+            return {"datasets": schema(project)}
+        if name == "dashboard_draft":
+            from bi_harness.page.documents import create_draft
+
+            return create_draft(workspace, project, **args)
         if name == "context_index":
             return ContextManager(workspace).read_index()
         if name == "context_propose":
@@ -724,11 +786,13 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 project_id=project.project_id,
             )
         if name == "skill_list":
-            return {"skills": SkillManager(workspace).list_skills()}
+            return {"skills": SkillManager(workspace, project).list_skills()}
         if name == "skill_load":
-            return SkillManager(workspace).load_skill(args["skill_name"])
+            return SkillManager(workspace, project).load_skill(args["skill_name"])
         if name == "skill_run":
-            return SkillManager(workspace).run_skill_audit(project, command=args["command"], args=args.get("args"))
+            return SkillManager(workspace, project).run_skill_audit(
+                project, command=args["command"], args=args.get("args")
+            )
         if name == "data_ingest":
             return ingest_data(workspace, project, source=args["source"], table_name=args["table_name"])
         if name == "audit_discover":
@@ -770,10 +834,24 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 title=args.get("title"),
                 subtitle=args.get("subtitle"),
             )
-        if name == "widget_upsert":
-            return PageManager(workspace, project).upsert_widget(widget_id=args["widget_id"], spec=args["spec"])
-        if name == "widget_patch":
-            return PageManager(workspace, project).patch_widget(widget_id=args["widget_id"], patch=args["patch"])
+        if name in ("widget_upsert", "widget_patch"):
+            pm = PageManager(workspace, project)
+            scope = turn_scope.get()
+            wid = args["widget_id"]
+            replacement = name == "widget_upsert"
+            with changes.database(project, write=True):
+                existing = changes.index(pm._load_page()).get(wid)
+                result = changes.edit(
+                    pm,
+                    wid,
+                    args["spec"] if replacement else args["patch"],
+                    create=not existing and replacement,
+                    replace=replacement,
+                    revision=scope.get("revision") if scope else args.get("revision"),
+                )
+                if scope:
+                    scope["revision"] = changes.get_widget(pm, wid)["revision"]
+                return result
         if name == "insight_set":
             return PageManager(workspace, project).set_insight(slot_id=args["slot_id"], markdown=args["markdown"])
         if name == "gate_request":
@@ -839,9 +917,17 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
         if name == "fs_tree":
             return DirectorySandbox(workspace, project).list_tree(max_depth=int(args.get("max_depth", 4)))
         if name == "fs_read":
-            return DirectorySandbox(workspace, project).read_file(args["path"])
+            data = DirectorySandbox(workspace, project).read_file(args["path"])
+            if file_versions.get() is not None:
+                file_versions.get()[args["path"]] = data.get("revision")
+            return data
         if name == "fs_write":
-            return DirectorySandbox(workspace, project).write_file(args["path"], args["content"])
+            files = DirectorySandbox(workspace, project)
+            rev = (file_versions.get() or {}).get(args["path"])
+            data = files.write_file(args["path"], args["content"], revision=rev, create=not rev)
+            if file_versions.get() is not None:
+                file_versions.get()[args["path"]] = data["revision"]
+            return data
         if name == "fs_edit":
             return DirectorySandbox(workspace, project).edit_file(args["path"], args["old_text"], args["new_text"])
         if name == "fs_glob":
@@ -895,304 +981,6 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
         return exc.to_dict()
     except Exception as exc:
         return {"error": True, "code": "EXECUTION_ERROR", "message": str(exc)}
-
-
-async def _run_anthropic_turn(
-    workspace: Workspace,
-    project: ProjectPaths,
-    cfg: LLMConfig,
-    system_prompt: str,
-    user_message: str,
-    image_ids: list[str] | None,
-    history: list[dict[str, Any]] | None,
-    max_steps: int,
-) -> dict[str, Any]:
-    """Multi-step tool-calling turn against Anthropic Messages API (`/v1/messages`, incl. Claude Code proxy)."""
-    messages: list[dict[str, Any]] = []
-    for h in (history or [])[-12:]:
-        if h.get("role") in ("user", "assistant") and h.get("content"):
-            messages.append({"role": h["role"], "content": str(h["content"])})
-
-    if image_ids:
-        asset_mgr = AssetManager(workspace, project)
-        parts: list[dict[str, Any]] = [{"type": "text", "text": user_message}]
-        for aid in image_ids:
-            try:
-                mime, b64, meta = asset_mgr.get_asset_base64(aid)
-                parts.append(
-                    {
-                        "type": "text",
-                        "text": f"[Attached Image asset_id={aid}, tag={meta.get('tag')}, file={meta.get('filename')}]",
-                    }
-                )
-                parts.append(
-                    {
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": mime, "data": b64},
-                    }
-                )
-            except Exception:
-                continue
-        messages.append({"role": "user", "content": parts})
-    else:
-        messages.append({"role": "user", "content": user_message})
-
-    anth_tools = _to_anthropic_tools()
-    base = cfg.base_url.rstrip("/")
-    url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
-    tool_trace: list[dict[str, Any]] = []
-    consecutive_errors = 0
-
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        for _step in range(max_steps):
-            try:
-                resp = await client.post(
-                    url,
-                    headers={
-                        "x-api-key": cfg.api_key,
-                        "x-codex-mixin-client-key": cfg.api_key,
-                        "Authorization": f"Bearer {cfg.api_key}",
-                        "anthropic-version": "2023-06-01",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": cfg.model,
-                        "max_tokens": 4096,
-                        "system": system_prompt,
-                        "messages": messages,
-                        "tools": anth_tools,
-                        "temperature": 0.1,
-                    },
-                )
-            except httpx.HTTPError as exc:
-                return {
-                    "status": "error",
-                    "assistant_message": f"模型请求失败（{type(exc).__name__}）：请检查本地 API 服务或模型设置后重试。",
-                    "tool_calls": tool_trace,
-                    "model": cfg.model,
-                    "protocol": "anthropic",
-                    "at": utc_now_iso(),
-                }
-            if resp.status_code >= 400:
-                detail = resp.text[:300].strip()
-                return {
-                    "status": "error",
-                    "assistant_message": f"模型接口返回 HTTP {resp.status_code}（{cfg.model}）：{detail or resp.reason_phrase}",
-                    "tool_calls": tool_trace,
-                    "model": cfg.model,
-                    "protocol": "anthropic",
-                    "at": utc_now_iso(),
-                }
-            data = resp.json()
-            blocks = data.get("content") or []
-            tool_uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
-            text_parts = [str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
-
-            if not tool_uses:
-                return {
-                    "status": "ok",
-                    "assistant_message": "\n".join(p for p in text_parts if p).strip(),
-                    "tool_calls": tool_trace,
-                    "model": cfg.model,
-                    "protocol": "anthropic",
-                    "at": utc_now_iso(),
-                }
-
-            messages.append({"role": "assistant", "content": blocks})
-            tool_results: list[dict[str, Any]] = []
-            for tu in tool_uses:
-                fn = str(tu.get("name") or "")
-                fn_args = tu.get("input") if isinstance(tu.get("input"), dict) else {}
-                result = dispatch_tool(workspace, project, fn, fn_args)
-                is_err = bool(result.get("error"))
-                consecutive_errors = consecutive_errors + 1 if is_err else 0
-                tool_trace.append({"tool": fn, "args": fn_args, "error": is_err, "result_preview": str(result)[:300]})
-                tool_results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": tu["id"],
-                        "content": json.dumps(result, ensure_ascii=False)[:12000],
-                        "is_error": is_err,
-                    }
-                )
-                if consecutive_errors >= 3:
-                    return {
-                        "status": "stopped_3_strike",
-                        "assistant_message": (
-                            f"已触发 3 次连续工具校验/执行失败止损机制，最后报错：{result.get('message')}。"
-                            "请核对报错原因或补充缺失口径信息后再继续。"
-                        ),
-                        "tool_calls": tool_trace,
-                        "model": cfg.model,
-                        "protocol": "anthropic",
-                    }
-            messages.append({"role": "user", "content": tool_results})
-
-    return {
-        "status": "max_steps",
-        "assistant_message": "本轮工具调用已达步骤上限，已保留中间进度。请继续指示下一步。",
-        "tool_calls": tool_trace,
-        "model": cfg.model,
-        "protocol": "anthropic",
-    }
-
-
-async def run_agent_turn(
-    workspace: Workspace,
-    project: ProjectPaths,
-    *,
-    user_message: str,
-    image_ids: list[str] | None = None,
-    history: list[dict[str, Any]] | None = None,
-    llm_override: dict[str, Any] | None = None,
-    mode: str = "full",
-    max_steps: int = 8,
-) -> dict[str, Any]:
-    """Run one multi-step tool-calling turn against an Anthropic Messages or OpenAI-compatible endpoint."""
-    cfg = LLMConfig.from_env_or_override(llm_override, workspace=workspace)
-    if cfg is None:
-        return {
-            "status": "unconfigured",
-            "assistant_message": (
-                "未检测到可用模型配置（可在右上角「模型设置」启用 Claude Code 本地 API 或手动填写 Base URL / API Key）。"
-                "当前处于「外部 Agent 协同模式」：上传的文件、粘贴的图片与探查记录均已持久落盘，"
-                "Antigravity / Claude Code / Codex 可直接通过 CLI (`bih`) 或 MCP (`bih mcp`) 读图并热更新画布。"
-            ),
-            "tool_calls": [],
-        }
-
-    system_prompt = build_system_prompt(workspace, project, mode=mode)
-    if cfg.protocol == "anthropic":
-        return await _run_anthropic_turn(
-            workspace,
-            project,
-            cfg,
-            system_prompt,
-            user_message,
-            image_ids,
-            history,
-            max_steps,
-        )
-
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-    for h in (history or [])[-12:]:
-        if h.get("role") in ("user", "assistant") and h.get("content"):
-            messages.append({"role": h["role"], "content": str(h["content"])})
-
-    # Attach multimodal image_url content blocks when user pasted/uploaded images
-    if image_ids:
-        asset_mgr = AssetManager(workspace, project)
-        parts: list[dict[str, Any]] = [{"type": "text", "text": user_message}]
-        for aid in image_ids:
-            try:
-                mime, b64, meta = asset_mgr.get_asset_base64(aid)
-                parts.append(
-                    {
-                        "type": "text",
-                        "text": f"[Attached Image asset_id={aid}, tag={meta.get('tag')}, file={meta.get('filename')}]",
-                    }
-                )
-                parts.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{mime};base64,{b64}"},
-                    }
-                )
-            except Exception:
-                continue
-        messages.append({"role": "user", "content": parts})
-    else:
-        messages.append({"role": "user", "content": user_message})
-
-    tool_trace: list[dict[str, Any]] = []
-    consecutive_errors = 0
-
-    base = cfg.base_url.rstrip("/")
-    chat_url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        for _step in range(max_steps):
-            try:
-                resp = await client.post(
-                    chat_url,
-                    headers={
-                        "Authorization": f"Bearer {cfg.api_key}",
-                        "x-codex-mixin-client-key": cfg.api_key,
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": cfg.model,
-                        "messages": messages,
-                        "tools": OPENAI_TOOL_SCHEMAS,
-                        "tool_choice": "auto",
-                        "temperature": 0.1,
-                    },
-                )
-            except httpx.HTTPError as exc:
-                return {
-                    "status": "error",
-                    "assistant_message": f"模型请求失败（{type(exc).__name__}）：请检查本地 API 服务或模型设置后重试。",
-                    "tool_calls": tool_trace,
-                    "model": cfg.model,
-                    "protocol": "openai",
-                    "at": utc_now_iso(),
-                }
-            if resp.status_code >= 400:
-                detail = resp.text[:300].strip()
-                return {
-                    "status": "error",
-                    "assistant_message": f"模型接口返回 HTTP {resp.status_code}（{cfg.model}）：{detail or resp.reason_phrase}",
-                    "tool_calls": tool_trace,
-                    "model": cfg.model,
-                    "protocol": "openai",
-                    "at": utc_now_iso(),
-                }
-            data = resp.json()
-            choice = data["choices"][0]["message"]
-            tcalls = choice.get("tool_calls") or []
-
-            if not tcalls:
-                content = choice.get("content") or ""
-                return {
-                    "status": "ok",
-                    "assistant_message": content,
-                    "tool_calls": tool_trace,
-                    "model": cfg.model,
-                    "at": utc_now_iso(),
-                }
-
-            messages.append(choice)
-            for tc in tcalls:
-                fn = tc["function"]["name"]
-                try:
-                    fn_args = json.loads(tc["function"].get("arguments") or "{}")
-                except Exception:
-                    fn_args = {}
-                result = dispatch_tool(workspace, project, fn, fn_args)
-                is_err = bool(result.get("error"))
-                consecutive_errors = consecutive_errors + 1 if is_err else 0
-                tool_trace.append({"tool": fn, "args": fn_args, "error": is_err, "result_preview": str(result)[:300]})
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "content": json.dumps(result, ensure_ascii=False)[:12000],
-                    }
-                )
-                if consecutive_errors >= 3:
-                    return {
-                        "status": "stopped_3_strike",
-                        "assistant_message": (
-                            f"已触发 3 次连续工具校验/执行失败止损机制，最后报错：{result.get('message')}。"
-                            "请核对报错原因或补充缺失口径信息后再继续。"
-                        ),
-                        "tool_calls": tool_trace,
-                    }
-
-    return {
-        "status": "max_steps",
-        "assistant_message": "本轮工具调用已达步骤上限，已保留中间进度。请继续指示下一步。",
-        "tool_calls": tool_trace,
-    }
 
 
 def _canvas_targets_for_tool(tool_name: str) -> list[str]:
@@ -1256,6 +1044,10 @@ def _build_approval_preview(
 async def _execute_tool_async(
     workspace: Workspace, project: ProjectPaths, name: str, args: dict[str, Any]
 ) -> dict[str, Any]:
+    if name == "terminal_run":
+        from bi_harness.agent.terminal import run
+
+        return await run(project.root, args["command"])
     if name.startswith("mcp__"):
         parts = name.split("__", 2)
         if len(parts) == 3:
@@ -1436,7 +1228,7 @@ async def run_agent_turn_stream(
     if cfg is None:
         msg = (
             "未检测到可用模型配置（可在左下角「⚙️ 设置 → 模型与本地 API」启用 Claude Code 本地 API 或手动填写 Base URL / API Key）。"
-            "当前处于「外部 Agent 协同模式」：工作区文件、图片与探查记录均已持久落盘。"
+            "工作区文件、图片与探查记录均已持久落盘。"
         )
         yield {"type": "assistant_delta", "delta": msg}
         yield {
@@ -1449,7 +1241,15 @@ async def run_agent_turn_stream(
         return
 
     system_prompt = build_system_prompt(workspace, project, mode=mode, command_mode=command_mode)
-    scope = StateManager(project).get_patch_lock() if mode == "patch_widget" else None
+    file_versions.set({})
+    scope = turn_scope.get() if mode == "patch_widget" else None
+    if worker_mode.get():
+        system_prompt += "\nYou are a read-only worker. Return findings and proposed changes only; do not attempt to execute changes."
+    if user_message.startswith("/"):
+        skill = user_message.split()[0][1:]
+        sm = SkillManager(workspace, project)
+        if any(s["name"] == skill for s in sm.list_skills()):
+            system_prompt += "\n" + sm.load_skill(skill)["skill_md"]
     if scope:
         system_prompt += "\n定向修改上下文：" + json.dumps(scope, ensure_ascii=False)
     allowed = {
@@ -1492,20 +1292,10 @@ async def run_agent_turn_stream(
             persist=False,
         )
         working_history = comp["compacted_history"]
-        # Persist compacted history + keep current user turn already appended at end of chat_history.json
-        try:
-            disk_hist = (
-                json.loads(project.chat_history_path.read_text(encoding="utf-8"))
-                if project.chat_history_path.exists()
-                else []
+        if not worker_mode.get():
+            Journal(project, current_session.get()).append(
+                "checkpoint", {"summary": working_history[0], "count": comp["archived_count"]}
             )
-            tail = disk_hist[-1:] if disk_hist and disk_hist[-1].get("role") == "user" else []
-            project.chat_history_path.write_text(
-                json.dumps([*working_history, *tail], ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
         usage = comp["usage"]
         yield {
             "type": "context_compacted",
@@ -1556,7 +1346,6 @@ async def run_agent_turn_stream(
     headers = (
         {
             "x-api-key": cfg.api_key,
-            "x-codex-mixin-client-key": cfg.api_key,
             "Authorization": f"Bearer {cfg.api_key}",
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
@@ -1564,7 +1353,6 @@ async def run_agent_turn_stream(
         if is_anthropic
         else {
             "Authorization": f"Bearer {cfg.api_key}",
-            "x-codex-mixin-client-key": cfg.api_key,
             "Content-Type": "application/json",
         }
     )
@@ -1714,7 +1502,11 @@ async def run_agent_turn_stream(
                 }
 
                 # Special Harness Interactive Tools
-                if scope and (
+                if worker_mode.get() and fn not in WORKER_TOOLS:
+                    approved = True
+                    is_err = True
+                    result = {"error": True, "message": "子任务仅允许只读工具"}
+                elif scope and (
                     fn not in allowed
                     or (
                         fn in ("widget_patch", "widget_upsert")
@@ -1800,7 +1592,20 @@ async def run_agent_turn_stream(
                     # Check 3-mode HITL approval gate
                     approved = True
                     reject_feedback = ""
-                    if GLOBAL_APPROVAL_BROKER.needs_approval(project.project_id, fn, permission_mode):
+                    raw_path = str(fn_args.get("path", ""))
+                    outside = False
+                    if raw_path:
+                        try:
+                            DirectorySandbox(workspace, project).resolve_safe_path(raw_path)
+                        except HarnessError:
+                            outside = True
+                    detail = fn in ("data_preview_path", "source_preview", "audit_reconcile", "audit_discover") or (
+                        fn == "fs_read"
+                        and Path(raw_path).suffix.lower() in (".csv", ".tsv", ".jsonl", ".parquet", ".xlsx", ".json")
+                    )
+                    if (permission_mode != "full" and (outside or detail)) or GLOBAL_APPROVAL_BROKER.needs_approval(
+                        project.project_id, fn, permission_mode
+                    ):
                         summary, diff_prev = _build_approval_preview(workspace, project, fn, fn_args)
                         req = GLOBAL_APPROVAL_BROKER.create_request(
                             project_id=project.project_id,
@@ -1824,7 +1629,13 @@ async def run_agent_turn_stream(
                         }
                         is_err = True
                     else:
-                        result = await _execute_tool_async(workspace, project, fn, fn_args)
+                        token = current_permission.set("full" if outside else permission_mode)
+                        try:
+                            result = await _execute_tool_async(workspace, project, fn, fn_args)
+                        finally:
+                            current_permission.reset(token)
+                        if result.get("document_id"):
+                            yield {"type": "document_created", "document_id": result["document_id"]}
                         is_err = bool(result.get("error")) or result.get("status") == "error"
 
                 consecutive_errors = consecutive_errors + 1 if (is_err and approved) else 0
@@ -1942,7 +1753,6 @@ async def run_btw_question(
                     url,
                     headers={
                         "x-api-key": cfg.api_key,
-                        "x-codex-mixin-client-key": cfg.api_key,
                         "Authorization": f"Bearer {cfg.api_key}",
                         "anthropic-version": "2023-06-01",
                         "Content-Type": "application/json",
@@ -1966,7 +1776,6 @@ async def run_btw_question(
                     url,
                     headers={
                         "Authorization": f"Bearer {cfg.api_key}",
-                        "x-codex-mixin-client-key": cfg.api_key,
                         "Content-Type": "application/json",
                     },
                     json={

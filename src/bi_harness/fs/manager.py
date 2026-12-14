@@ -103,6 +103,10 @@ class DirectorySandbox:
                 return self.root
             raise HarnessError("Path cannot be empty.")
 
+        from bi_harness.agent.sessions import current_permission
+
+        if current_permission.get() == "full" and not raw.startswith("@"):
+            return (self.root / Path(raw).expanduser()).resolve()
         # Multi-root prefix: `@<alias>/<subpath>`
         if raw.startswith("@"):
             body = raw[1:]
@@ -544,10 +548,9 @@ class DirectorySandbox:
             ensure_project_runtime_initialized(self.project)
 
         t0 = time.perf_counter()
-        prev_cwd = os.getcwd()
         try:
-            os.chdir(self.root)
             with open_project_db(self.project, read_only=read_only, attach_scratch=True) as con:
+                con.execute("SET file_search_path=?", [str(self.root)])
                 try:
                     load_all_macros(con, self.project)
                 except Exception:
@@ -584,8 +587,6 @@ class DirectorySandbox:
                 "error": str(exc),
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
-        finally:
-            os.chdir(prev_cwd)
 
     # --- Controlled Python Execution in Opened Folder (Captures Tables + Matplotlib PNGs!) ---
 

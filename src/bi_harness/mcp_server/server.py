@@ -15,6 +15,7 @@ from bi_harness.audit.reconcile import reconcile_metrics
 from bi_harness.context.manager import ContextManager
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.events import emit_event
+from bi_harness.core.global_config import load_global_settings
 from bi_harness.core.state import StateManager
 from bi_harness.core.workspace import Workspace
 from bi_harness.data.ingest import ingest_data
@@ -22,7 +23,7 @@ from bi_harness.doc.manager import DataDocManager
 from bi_harness.explore.manager import ExploreManager
 from bi_harness.export.exporter import export_page
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
-from bi_harness.page import changes
+from bi_harness.page import changes, documents
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
 from bi_harness.sandbox.runner import run_python_sandbox
@@ -42,7 +43,19 @@ def _safe_json(fn) -> str:
 
 def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
     ws = workspace or Workspace()
+    if not load_global_settings()["mcp_server"]:
+        raise HarnessError("MCP Server 已关闭，请在设置中开启")
     mcp = MCPServer("bi-harness-studio")
+    from functools import wraps
+
+    def exposed(fn):
+        @wraps(fn)
+        def checked(*a, **kw):
+            if not load_global_settings()["mcp_server"]:
+                raise HarnessError("MCP Server 已关闭")
+            return fn(*a, **kw)
+
+        return mcp.tool()(checked)
 
     @mcp.prompt()
     def bi_harness_system_prompt(project_id: str | None = None) -> str:
@@ -50,12 +63,12 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         proj = ws.get_project(project_id) if project_id else None
         return build_system_prompt(ws, proj)
 
-    @mcp.tool()
+    @exposed
     def project_list() -> str:
         """List all analysis projects in the BI Harness workspace."""
         return _safe_json(lambda: {"projects": ws.list_projects()})
 
-    @mcp.tool()
+    @exposed
     def project_init(project_id: str, title: str | None = None, description: str = "") -> str:
         """Initialize an isolated project directory in Phase 1 discovery mode."""
 
@@ -65,7 +78,7 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
 
         return _safe_json(_run)
 
-    @mcp.tool()
+    @exposed
     def data_ingest(source: str, table_name: str, project_id: str | None = None, sheet_name: str | None = None) -> str:
         """Ingest CSV/Parquet/JSON/Excel/SQL into project workspace.duckdb and return single-table profiling."""
         return _safe_json(
@@ -74,7 +87,7 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def view_upsert(
         view_name: str,
         sql_text: str | None = None,
@@ -89,17 +102,17 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def view_list(project_id: str | None = None) -> str:
         """List saved DuckDB views and their contract metadata."""
         return _safe_json(lambda: {"views": list_views(ws.get_project(project_id))})
 
-    @mcp.tool()
+    @exposed
     def audit_discover(tables: list[str] | None = None, project_id: str | None = None) -> str:
         """Run blind multi-table key collision (exact + dirty-key cleaned), cardinality, fan-out, orphan & interval overlap audit."""
         return _safe_json(lambda: discover_relationships(ws, ws.get_project(project_id), tables=tables))
 
-    @mcp.tool()
+    @exposed
     def audit_reconcile(
         left_relation: str,
         right_relation: str,
@@ -127,46 +140,46 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def py_run(script_path: str, hypothesis: str, project_id: str | None = None) -> str:
         """Execute an exploration script in the controlled Python sandbox (read-only main DB, rw scratch DB, stdout circuit breaker)."""
         return _safe_json(
             lambda: run_python_sandbox(ws, ws.get_project(project_id), script_path=script_path, hypothesis=hypothesis)
         )
 
-    @mcp.tool()
+    @exposed
     def skill_list() -> str:
         """List installed domain skills metadata index."""
         return _safe_json(lambda: {"skills": SkillManager(ws).list_skills()})
 
-    @mcp.tool()
+    @exposed
     def skill_load(skill_name: str) -> str:
         """Load complete SKILL.md methodology and macros for a domain skill."""
         return _safe_json(lambda: SkillManager(ws).load_skill(skill_name))
 
-    @mcp.tool()
+    @exposed
     def skill_run(command: str, args: dict[str, Any] | None = None, project_id: str | None = None) -> str:
         """Execute a deterministic domain skill audit `<skill_name>:<audit_cmd>`."""
         return _safe_json(
             lambda: SkillManager(ws).run_skill_audit(ws.get_project(project_id), command=command, args=args)
         )
 
-    @mcp.tool()
+    @exposed
     def schema_list() -> str:
         """List available themes, templates, and preset block types."""
         return _safe_json(list_all_schemas)
 
-    @mcp.tool()
+    @exposed
     def schema_block(block_type: str) -> str:
         """Read JSON Schema, global filter rules, and minimal example for a preset block type."""
         return _safe_json(lambda: get_block_schema(block_type))
 
-    @mcp.tool()
+    @exposed
     def page_inspect(project_id: str | None = None) -> str:
         """Inspect current page.json configuration, widgets, insights, phase, and active patch lock."""
         return _safe_json(lambda: PageManager(ws, ws.get_project(project_id)).inspect_page())
 
-    @mcp.tool()
+    @exposed
     def page_init(
         template: str,
         theme: str,
@@ -182,36 +195,60 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
-    def widget_upsert(widget_id: str, spec: dict[str, Any], project_id: str | None = None) -> str:
-        """Add or replace a widget after JSON Schema & static contract validation, pushing GUI hot-reload."""
-        return _safe_json(
-            lambda: PageManager(ws, ws.get_project(project_id)).upsert_widget(widget_id=widget_id, spec=spec)
-        )
+    @exposed
+    def document_list(project_id: str) -> str:
+        return _safe_json(lambda: documents.listing(ws.get_project(project_id)))
 
-    @mcp.tool()
-    def widget_patch(
-        widget_id: str, patch: dict[str, Any], project_id: str | None = None, ticket_id: str | None = None
+    @exposed
+    def document_create(project_id: str, title: str, datasets: list[str], widgets: list[dict[str, Any]]) -> str:
+        return _safe_json(lambda: documents.create_draft(ws, ws.get_project(project_id), title, datasets, widgets))
+
+    def manager(project_id, did):
+        p = ws.get_project(project_id)
+        return PageManager(ws, documents.document(p, did) if did else p)
+
+    @exposed
+    def widget_get(project_id: str, widget_id: str, document_id: str = "") -> str:
+        return _safe_json(lambda: changes.get_widget(manager(project_id, document_id), widget_id))
+
+    @exposed
+    def widget_upsert(
+        project_id: str, widget_id: str, spec: dict[str, Any], document_id: str = "", revision: str | None = None
     ) -> str:
-        """Apply incremental field-level patch to an existing widget."""
-        if ticket_id:
-            return _safe_json(
-                lambda: changes.external_step(
-                    PageManager(ws, ws.get_project(project_id)), ticket_id, "patch", widget_id=widget_id, patch=patch
-                )
-            )
         return _safe_json(
-            lambda: PageManager(ws, ws.get_project(project_id)).patch_widget(widget_id=widget_id, patch=patch)
+            lambda: changes.edit(
+                manager(project_id, document_id), widget_id, spec, revision=revision, create=not revision, replace=True
+            )
         )
 
-    @mcp.tool()
+    @exposed
+    def widget_patch(
+        project_id: str, widget_id: str, revision: str, patch: dict[str, Any], document_id: str = ""
+    ) -> str:
+        return _safe_json(lambda: changes.edit(manager(project_id, document_id), widget_id, patch, revision=revision))
+
+    @exposed
+    def document_read(project_id: str, document_id: str) -> str:
+        return _safe_json(lambda: manager(project_id, document_id).inspect_page())
+
+    @exposed
+    def document_save(project_id: str, document_id: str, revision: str, path: str | None = None) -> str:
+        return _safe_json(
+            lambda: documents.save(ws, documents.document(ws.get_project(project_id), document_id), path, revision)
+        )
+
+    @exposed
+    def document_refresh(project_id: str, document_id: str) -> str:
+        return _safe_json(lambda: documents.refresh(documents.document(ws.get_project(project_id), document_id)))
+
+    @exposed
     def insight_set(slot_id: str, markdown: str, project_id: str | None = None) -> str:
         """Update markdown content in a named insight slot."""
         return _safe_json(
             lambda: PageManager(ws, ws.get_project(project_id)).set_insight(slot_id=slot_id, markdown=markdown)
         )
 
-    @mcp.tool()
+    @exposed
     def page_export(
         mode: str = "snapshot",
         with_lineage: bool = False,
@@ -225,41 +262,41 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def doc_list(project_id: str | None = None) -> str:
         """List all structured dataset documentation contracts (`docs/*.json`) in the project."""
         return _safe_json(lambda: {"docs": DataDocManager(ws, ws.get_project(project_id)).list_docs()})
 
-    @mcp.tool()
+    @exposed
     def doc_inspect(doc_id: str, project_id: str | None = None) -> str:
         """Inspect a dataset documentation contract by doc_id."""
         return _safe_json(lambda: DataDocManager(ws, ws.get_project(project_id)).inspect_doc(doc_id))
 
-    @mcp.tool()
+    @exposed
     def doc_upsert(spec: dict[str, Any], doc_id: str | None = None, project_id: str | None = None) -> str:
         """Validate and upsert a structured 8-section dataset documentation contract (`DataDocSpec`)."""
         return _safe_json(
             lambda: DataDocManager(ws, ws.get_project(project_id)).upsert_doc(payload=spec, doc_id=doc_id)
         )
 
-    @mcp.tool()
+    @exposed
     def doc_export(doc_id: str, output_path: str | None = None, project_id: str | None = None) -> str:
         """Export a dataset documentation contract to a standalone 8-section interactive HTML file."""
         return _safe_json(
             lambda: DataDocManager(ws, ws.get_project(project_id)).export_doc(doc_id, output_path=output_path)
         )
 
-    @mcp.tool()
+    @exposed
     def doc_export_all(output_dir: str | None = None, project_id: str | None = None) -> str:
         """Export all dataset documentation contracts in the project to standalone HTML files."""
         return _safe_json(lambda: DataDocManager(ws, ws.get_project(project_id)).export_all_docs(output_dir=output_dir))
 
-    @mcp.tool()
+    @exposed
     def context_index() -> str:
         """Read read-only shared/INDEX.md summary."""
         return _safe_json(lambda: ContextManager(ws).read_index())
 
-    @mcp.tool()
+    @exposed
     def context_propose(proposal_type: str, title: str, content: str, project_id: str | None = None) -> str:
         """Submit a shared knowledge proposal (`glossary|entity|relation|macro|trap|finding`) for human approval."""
         return _safe_json(
@@ -268,7 +305,7 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def gate_status(project_id: str | None = None) -> str:
         """Return current project Phase (phase_1_discovery / phase_1_gate_pending / phase_2_modeling) and decisions."""
 
@@ -279,7 +316,7 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
 
         return _safe_json(_run)
 
-    @mcp.tool()
+    @exposed
     def gate_request(
         summary_markdown: str, proposed_decisions: list[dict[str, Any]] | None = None, project_id: str | None = None
     ) -> str:
@@ -293,49 +330,7 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
 
         return _safe_json(_run)
 
-    @mcp.tool()
-    def patch_get_active(project_id: str | None = None) -> str:
-        """Retrieve active GUI-initiated Scoped Patch micro-context lock if one exists."""
-
-        def _run():
-            p = ws.get_project(project_id)
-            return {"patch_lock": StateManager(p).get_patch_lock()}
-
-        return _safe_json(_run)
-
-    def step(project_id, ticket_id, action, **args):
-        return _safe_json(
-            lambda: changes.external_step(PageManager(ws, ws.get_project(project_id)), ticket_id, action, **args)
-        )
-
-    @mcp.tool()
-    def patch_claim(project_id: str, ticket_id: str) -> str:
-        """Claim Studio handoff, then use widget_patch with this ticket_id for each complete step. Only edit the referenced widget."""
-        return step(project_id, ticket_id, "claim")
-
-    @mcp.tool()
-    def patch_progress(project_id: str, ticket_id: str, message: str) -> str:
-        """Show a short progress update in the originating Studio conversation."""
-        return step(project_id, ticket_id, "progress", message=message)
-
-    @mcp.tool()
-    def patch_ask_user(project_id: str, ticket_id: str, question: str, options: list[str]) -> str:
-        """Ask one /grill-me question in Studio. Wait for patch_get_answer before continuing."""
-        return step(project_id, ticket_id, "ask", question=question, options=options)
-
-    @mcp.tool()
-    def patch_get_answer(project_id: str, ticket_id: str) -> str:
-        """Read ticket stage and most recent answer. If waiting, check again later."""
-        return step(project_id, ticket_id, "status")
-
-    @mcp.tool()
-    def patch_finish(project_id: str, ticket_id: str, summary: str, failed: bool = False) -> str:
-        """Finish this turn; successful steps remain visible and can be undone as a group."""
-        return step(project_id, ticket_id, "finish", summary=summary, failed=failed)
-
-    # --- V2 Explore-First Sources, Explore Feed, Multimodal Image Assets & 3-Tier Memory ---
-
-    @mcp.tool()
+    @exposed
     def source_add(path: str, copy: bool = False, description: str = "", project_id: str | None = None) -> str:
         """Register an Excel/CSV/Parquet/JSON file for zero-table Explore (by reference or copied into sources/)."""
         return _safe_json(
@@ -344,12 +339,12 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def source_list(project_id: str | None = None) -> str:
         """List raw Explore sources, Excel sheet names, and BI materialization status."""
         return _safe_json(lambda: {"sources": SourceManager(ws, ws.get_project(project_id)).list_sources()})
 
-    @mcp.tool()
+    @exposed
     def source_preview(
         source_id: str, sheet: str | None = None, limit: int = 80, offset: int = 0, project_id: str | None = None
     ) -> str:
@@ -360,12 +355,12 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def source_materialize(specs: list[dict[str, Any]], project_id: str | None = None) -> str:
         """BI stage: truly create/refresh physical DuckDB tables from selected sources/sheets."""
         return _safe_json(lambda: SourceManager(ws, ws.get_project(project_id)).materialize_sources(specs))
 
-    @mcp.tool()
+    @exposed
     def explore_render(
         kind: str,
         title: str,
@@ -382,22 +377,22 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def explore_list(project_id: str | None = None) -> str:
         """List all Explore Feed cards in the project."""
         return _safe_json(lambda: {"cards": ExploreManager(ws, ws.get_project(project_id)).list_cards()})
 
-    @mcp.tool()
+    @exposed
     def explore_pin(card_id: str, project_id: str | None = None) -> str:
         """Pin an Explore card (e.g. caliber_diff or finding) into Tier-2 Project Memory."""
         return _safe_json(lambda: ExploreManager(ws, ws.get_project(project_id)).pin_card_to_memory(card_id))
 
-    @mcp.tool()
+    @exposed
     def asset_list(tag: str | None = None, project_id: str | None = None) -> str:
         """List persistent image assets (screenshots, legacy boards, caliber docs, style refs) with local paths."""
         return _safe_json(lambda: {"assets": AssetManager(ws, ws.get_project(project_id)).list_assets(tag=tag)})
 
-    @mcp.tool()
+    @exposed
     def asset_read_image(asset_id: str, project_id: str | None = None) -> list[Any]:
         """Return an uploaded/pasted project image directly as native MCP ImageContent + metadata for visual inspection."""
         try:
@@ -409,7 +404,7 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         except HarnessError as exc:
             return [TextContent(type="text", text=json.dumps(exc.to_dict(), ensure_ascii=False))]
 
-    @mcp.tool()
+    @exposed
     def asset_update_notes(
         asset_id: str,
         extracted_notes: str,
@@ -429,12 +424,12 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def memory_read(project_id: str | None = None) -> str:
         """Read Tier-2 Project Memory (`MEMORY.md`, structured caliber ledger `calibers.json`, and pinned notes)."""
         return _safe_json(lambda: ProjectMemoryManager(ws, ws.get_project(project_id)).read_memory())
 
-    @mcp.tool()
+    @exposed
     def memory_upsert_caliber(
         metric: str,
         confirmed_formula: str = "",
@@ -456,7 +451,7 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def memory_add_note(
         title: str, content: str, tags: list[str] | None = None, source_ref: str = "", project_id: str | None = None
     ) -> str:
@@ -467,7 +462,7 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             )
         )
 
-    @mcp.tool()
+    @exposed
     def memory_search(query: str, project_id: str | None = None) -> str:
         """Search across Project Memories, Caliber Ledgers, Explore Cards, and Global `shared/` knowledge."""
         return _safe_json(lambda: search_workspace_memory(ws, query, project_id=project_id))

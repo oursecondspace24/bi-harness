@@ -13,7 +13,11 @@ from bi_harness.core.workspace import utc_now_iso
 
 DEFAULT_GLOBAL_SETTINGS: dict[str, Any] = {
     "shared_knowledge_dir": "",
-    "default_permission_mode": "strict",  # strict | auto_write | auto_all
+    "default_permission_mode": "strict",
+    "mcp_client": False,
+    "mcp_server": False,
+    "swarm_concurrency": 3,
+    "swarm_limit": 8,
     "default_editor": "code",  # code | cursor | system
 }
 
@@ -56,6 +60,8 @@ def load_global_settings() -> dict[str, Any]:
                 data.update({k: raw[k] for k in DEFAULT_GLOBAL_SETTINGS if k in raw})
         except Exception:
             pass
+    if data.get("default_permission_mode") == "auto_all":
+        data["default_permission_mode"] = "strict"
     return data
 
 
@@ -64,9 +70,15 @@ def save_global_settings(patch: dict[str, Any]) -> dict[str, Any]:
     if "shared_knowledge_dir" in patch:
         val = str(patch["shared_knowledge_dir"] or "").strip()
         cur["shared_knowledge_dir"] = str(Path(val).expanduser().resolve()) if val else ""
+    for name in ("mcp_client", "mcp_server"):
+        if isinstance(patch.get(name), bool):
+            cur[name] = patch[name]
+    for name in ("swarm_concurrency", "swarm_limit"):
+        if isinstance(patch.get(name), int):
+            cur[name] = min(32, max(1, patch[name]))
     if "default_permission_mode" in patch:
         mode = str(patch["default_permission_mode"] or "").strip()
-        if mode in ("strict", "auto_write", "auto_all"):
+        if mode in ("strict", "auto_write", "full"):
             cur["default_permission_mode"] = mode
     if "default_editor" in patch:
         ed = str(patch["default_editor"] or "").strip()
@@ -171,11 +183,7 @@ def record_recent_workspace(
 
 
 def remove_recent_workspace(path_or_id: str) -> list[dict[str, Any]]:
-    items = [
-        w
-        for w in list_recent_workspaces()
-        if w.get("path") != path_or_id and w.get("folder_id") != path_or_id
-    ]
+    items = [w for w in list_recent_workspaces() if w.get("path") != path_or_id and w.get("folder_id") != path_or_id]
     trimmed = [{k: v for k, v in w.items() if k != "exists"} for w in items]
     _recent_file().write_text(
         json.dumps({"updated_at": utc_now_iso(), "workspaces": trimmed}, ensure_ascii=False, indent=2),
@@ -313,7 +321,7 @@ def import_local_cli_mcp_servers() -> dict[str, Any]:
 
 DEFAULT_UI_STATE: dict[str, Any] = {
     "left_panel": "files",  # files | tables | workspaces | skills
-    "left_open": False,
+    "left_open": True,
     "left_width": 268,
     "right_panel": "agent",  # agent | patch | proposals | catalog
     "right_open": True,

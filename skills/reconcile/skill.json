@@ -1,0 +1,9 @@
+{
+  "name": "reconcile",
+  "title": "跨表对账",
+  "description": "先统一业务键和单位，检查重复与错配，分别报告孤儿、值不一致及舍入误差，用独立总计验证。",
+  "triggers": [
+    "/reconcile",
+    "跨表对账"
+  ]
+}

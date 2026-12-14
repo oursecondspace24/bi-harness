@@ -39,7 +39,7 @@ def _mask_secret(secret: str) -> str:
         return ""
     if len(secret) <= 8:
         return "*" * len(secret)
-    return f"{secret[:4]}…{secret[-4:]}"
+    return "••••••••"
 
 
 def _clean_model_slug(raw_model: str) -> str:
@@ -81,34 +81,10 @@ def read_claude_code_preset(settings_path: Path | None = None) -> dict[str, Any]
     if default_model and default_model not in seen:
         models.insert(0, {"id": default_model, "label": default_model, "description": "Claude Code default"})
 
-    # Also read Codex config (~/.codex/config.toml) as fallback / extra model catalog for the same local proxy
-    codex_client_key = ""
-    if CODEX_CONFIG_PATH.exists():
-        try:
-            import tomllib
-
-            cx = tomllib.loads(CODEX_CONFIG_PATH.read_text(encoding="utf-8"))
-            prov_name = str(cx.get("model_provider") or "")
-            prov = (cx.get("model_providers") or {}).get(prov_name) or {}
-            cx_url = str(prov.get("base_url") or "").strip().rstrip("/")
-            cx_hdrs = prov.get("http_headers") or {}
-            codex_client_key = str(cx_hdrs.get("x-codex-mixin-client-key") or "").strip()
-            if not base_url and cx_url:
-                base_url = cx_url[:-3] if cx_url.endswith("/v1") else cx_url
-            if not auth_token and codex_client_key:
-                auth_token = codex_client_key
-            cx_model = str(cx.get("model") or "").strip()
-            if cx_model and cx_model not in seen:
-                seen.add(cx_model)
-                models.append({"id": cx_model, "label": cx_model, "description": "Codex default"})
-        except Exception:
-            pass
-
     return {
         "available": bool(base_url and auth_token),
         "base_url": base_url,
         "api_key": auth_token,
-        "codex_client_key": codex_client_key,
         "default_model": default_model or (models[0]["id"] if models else ""),
         "models": models,
         "protocol": "anthropic",
@@ -138,16 +114,20 @@ def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str
     if mode not in ("claude_code", "manual"):
         mode = "claude_code"
 
-    protocol = str(payload.get("protocol") or existing.get("protocol") or ("anthropic" if mode == "claude_code" else "openai")).strip()
+    protocol = str(
+        payload.get("protocol") or existing.get("protocol") or ("anthropic" if mode == "claude_code" else "openai")
+    ).strip()
     if protocol not in ("anthropic", "openai"):
         protocol = "anthropic" if mode == "claude_code" else "openai"
 
     model = _clean_model_slug(
         str(payload.get("model") if payload.get("model") is not None else existing.get("model") or "")
     )
-    manual_base_url = str(
-        payload.get("base_url") if payload.get("base_url") is not None else existing.get("base_url") or ""
-    ).strip().rstrip("/")
+    manual_base_url = (
+        str(payload.get("base_url") if payload.get("base_url") is not None else existing.get("base_url") or "")
+        .strip()
+        .rstrip("/")
+    )
 
     incoming_key = payload.get("api_key")
     if incoming_key is not None and str(incoming_key).strip():
@@ -186,6 +166,28 @@ def resolve_effective_llm_config(
 ) -> ResolvedLLMConfig | None:
     """Resolve effective LLM configuration: runtime override -> saved .bih_llm.json -> Claude Code preset -> env."""
     ov = override or {}
+    if pid := ov.get("provider_id"):
+        if pid == "claude":
+            local = read_claude_code_preset()
+            if not local["available"]:
+                return None
+            ov = {"mode": "claude_code", "protocol": "anthropic", "model": ov.get("model") or local["default_model"]}
+        elif pid == "manual":
+            saved = load_saved_llm_settings(workspace)
+            if not saved.get("api_key"):
+                return None
+            ov = {"mode": "manual", "model": ov.get("model") or saved.get("model")}
+        elif pid != "default":
+            provider = providers().get(pid)
+            if not provider:
+                return None
+            return ResolvedLLMConfig(
+                provider["api_key"],
+                provider["base_url"],
+                ov.get("model") or provider["model"],
+                provider["protocol"],
+                pid,
+            )
     saved = load_saved_llm_settings(workspace)
     claude = read_claude_code_preset()
 
@@ -234,9 +236,16 @@ def resolve_effective_llm_config(
         )
 
     # 4. Environment variable fallback
-    env_key = os.environ.get("BIH_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") or ""
+    env_key = (
+        os.environ.get("BIH_LLM_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("ANTHROPIC_API_KEY")
+        or ""
+    )
     if env_key:
-        env_proto = os.environ.get("BIH_LLM_PROTOCOL") or ("anthropic" if os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("OPENAI_API_KEY") else "openai")
+        env_proto = os.environ.get("BIH_LLM_PROTOCOL") or (
+            "anthropic" if os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("OPENAI_API_KEY") else "openai"
+        )
         env_url = (
             os.environ.get("BIH_LLM_BASE_URL")
             or os.environ.get("OPENAI_BASE_URL")
@@ -304,7 +313,6 @@ async def fetch_remote_models(
     headers = {
         "Authorization": f"Bearer {cfg.api_key}",
         "x-api-key": cfg.api_key,
-        "x-codex-mixin-client-key": cfg.api_key,
         "anthropic-version": "2023-06-01",
     }
     try:
@@ -316,14 +324,20 @@ async def fetch_remote_models(
         models: list[dict[str, str]] = []
         seen: set[str] = set()
         for item in raw_list or []:
-            mid = str(item.get("id") or item.get("model") or "").strip() if isinstance(item, dict) else str(item).strip()
+            mid = (
+                str(item.get("id") or item.get("model") or "").strip() if isinstance(item, dict) else str(item).strip()
+            )
             if mid and mid not in seen:
                 seen.add(mid)
                 models.append(
                     {
                         "id": mid,
-                        "label": str(item.get("display_name") or item.get("name") or mid) if isinstance(item, dict) else mid,
-                        "description": str(item.get("owned_by") or "remote /v1/models") if isinstance(item, dict) else "",
+                        "label": str(item.get("display_name") or item.get("name") or mid)
+                        if isinstance(item, dict)
+                        else mid,
+                        "description": str(item.get("owned_by") or "remote /v1/models")
+                        if isinstance(item, dict)
+                        else "",
                     }
                 )
         return {"ok": True, "url": url, "count": len(models), "models": models}
@@ -363,7 +377,9 @@ async def test_llm_connection(
                 resp.raise_for_status()
                 data = resp.json()
                 blocks = data.get("content") or []
-                reply = "".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+                reply = "".join(
+                    str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+                ).strip()
             else:
                 base = cfg.base_url.rstrip("/")
                 url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
@@ -371,7 +387,6 @@ async def test_llm_connection(
                     url,
                     headers={
                         "Authorization": f"Bearer {cfg.api_key}",
-                        "x-codex-mixin-client-key": cfg.api_key,
                         "Content-Type": "application/json",
                     },
                     json={
@@ -405,3 +420,131 @@ async def test_llm_connection(
             "latency_ms": ms,
             "error": str(exc)[:400],
         }
+
+
+def _provider_file():
+    from bi_harness.core.global_config import get_bih_home
+
+    return get_bih_home() / "providers.json"
+
+
+def providers():
+    path = _provider_file()
+    return json.loads(path.read_text("utf8")) if path.exists() else {}
+
+
+def model_ref(ref):
+    pid, sep, model = ref.partition("::")
+    return {"provider_id": pid, "model": model} if sep else {"model": ref}
+
+
+def save_provider(payload):
+    from uuid import uuid4
+
+    from bi_harness.core.errors import HarnessError
+    from bi_harness.core.storage import replace_json
+
+    items = providers()
+    pid = payload.get("id") or uuid4().hex
+    if not re.fullmatch("[a-f0-9]{32}", pid):
+        raise HarnessError("无效服务商")
+    if payload.get("remove"):
+        items.pop(pid, None)
+    else:
+        old = items.get(pid, {})
+        item = {
+            key: str(payload.get(key) or old.get(key) or "").strip()
+            for key in ("name", "protocol", "api_key", "base_url", "model")
+        }
+        if item["protocol"] not in ("anthropic", "openai") or not all(item.values()):
+            raise HarnessError("请填写服务商名称、协议、地址、密钥和模型")
+        if not item["base_url"].startswith(("http://", "https://")):
+            raise HarnessError("API 地址无效")
+        item["models"] = list(dict.fromkeys([item["model"], *payload.get("models", old.get("models", []))]))
+        items[pid] = item
+    replace_json(_provider_file(), items)
+    _provider_file().chmod(0o600)
+    return {"id": pid}
+
+
+def catalog(ws):
+    status = get_public_llm_status(ws)
+    items = []
+    if status["configured"]:
+        items.append({"id": "default", "name": "默认接口", "models": [status["model"]]})
+    c = status["claude_code"]
+    if c["available"]:
+        items.append({"id": "claude", "name": "Claude Code · API", "models": [m["id"] for m in c["models"]]})
+    m = status["manual"]
+    if m["has_api_key"]:
+        items.append(
+            {"id": "manual", "name": "手动接口", "models": list(dict.fromkeys([m["model"], *m["custom_models"]]))}
+        )
+    return items + [
+        {"id": k, "name": v["name"], "models": v["models"], "protocol": v["protocol"], "base_url": v["base_url"]}
+        for k, v in providers().items()
+    ]
+
+
+async def benchmark(ws, ref):
+    """Stream a bounded synthetic prompt, never project data. No automatic invocation."""
+    from bi_harness.core.workspace import utc_now_iso
+
+    cfg = resolve_effective_llm_config(ws, model_ref(ref))
+    if not cfg:
+        return {"ok": False, "error": "接口未配置"}
+    anth = cfg.protocol == "anthropic"
+    url = _normalize_models_url(cfg.base_url).removesuffix("models") + ("messages" if anth else "chat/completions")
+    headers = {"Authorization": f"Bearer {cfg.api_key}"}
+    if anth:
+        headers.update({"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"})
+    body = {
+        "model": cfg.model,
+        "max_tokens": 64,
+        "stream": True,
+        "messages": [{"role": "user", "content": "Count from 1 to 20, separated by spaces. No explanation."}],
+    }
+    first = None
+    last = None
+    count = None
+    length = 0
+    start = time.perf_counter()
+    try:
+        async with (
+            httpx.AsyncClient(timeout=30) as client,
+            client.stream("POST", url, json=body, headers=headers) as resp,
+        ):
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    break
+                if not raw:
+                    continue
+                ev = json.loads(raw)
+                usage = ev.get("usage") or {}
+                count = usage.get("output_tokens") or usage.get("completion_tokens") or count
+                delta = (
+                    ev.get("delta", {}).get("text")
+                    if anth
+                    else ((ev.get("choices") or [{}])[0].get("delta") or {}).get("content")
+                )
+                if delta:
+                    last = time.perf_counter()
+                    first = first or last
+                    length += len(delta)
+        if not first:
+            return {"ok": False, "error": "未收到流式正文"}
+        return {
+            "ok": True,
+            "model": ref,
+            "at": utc_now_iso(),
+            "latency_ms": round((time.perf_counter() - start) * 1000),
+            "ttft_ms": round((first - start) * 1000),
+            "tokens_per_sec": round((count - 1) / (last - first), 1) if count and last > first else None,
+            "chars": length,
+        }
+    except (ValueError, httpx.HTTPError) as exc:
+        return {"ok": False, "error": type(exc).__name__}

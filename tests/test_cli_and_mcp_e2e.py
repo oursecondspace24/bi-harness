@@ -49,6 +49,8 @@ def test_fastapi_studio_full_lifecycle_api(saas_project):
 
 def test_mcp_server_registers_unified_tools_and_executes(saas_project):
     ws, proj, _ = saas_project
+    from bi_harness.core.global_config import save_global_settings
+    save_global_settings({'mcp_server':True})
     mcp = create_mcp_server(ws)
 
     async def _run():
@@ -75,7 +77,7 @@ def test_mcp_server_registers_unified_tools_and_executes(saas_project):
             "context_propose",
             "gate_status",
             "gate_request",
-            "patch_get_active",
+            "document_list", "document_save", "widget_get",
         }
         assert expected.issubset(tool_names)
 

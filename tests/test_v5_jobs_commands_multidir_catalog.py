@@ -291,7 +291,8 @@ def test_background_concurrent_agent_jobs_replay_and_interactive_prompts(
         assert job_a.status == "done"
 
         # History persisted cleanly
-        hist_a = json.loads(p1.chat_history_path.read_text(encoding="utf-8"))
+        from bi_harness.agent.sessions import Journal
+        hist_a=Journal(p1).history()
         assert len(hist_a) == 2
         assert "排除退款" in hist_a[-1]["content"]
 
@@ -335,7 +336,10 @@ def test_compactor_and_btw_api_isolation(
     assert comp_data["status"] == "ok"
     assert comp_data["archived_count"] == 4
     assert comp_data["after_tokens"] < comp_data["before_tokens"]
-    assert (proj.runtime_dir / "chat_archive.jsonl").exists()
+    from bi_harness.agent.sessions import Journal
+    assert len(Journal(proj).history())==5
+    assert len(Journal(proj).view()['messages'])==8
+    assert json.loads(proj.chat_history_path.read_text())==seed_history
 
     # Check v5 endpoints: /api/ui-state, /api/catalog, /api/agent/jobs
     assert client.get("/api/ui-state").json()["ui_state"]["right_panel"] == "agent"

@@ -103,7 +103,7 @@ def router(ws):
         try:
             return changes.edit(
                 page(project_id),
-                "w_" + uuid.uuid4().hex[:12],
+                "w_" + uuid.uuid4().hex,
                 body.spec,
                 create=True,
                 filters=body.active_global_filters,

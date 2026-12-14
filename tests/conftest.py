@@ -23,6 +23,7 @@ def isolated_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Works
     for k in ("BIH_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.delenv(k, raising=False)
 
+    monkeypatch.setenv("BIH_HOME",str(tmp_path/"home"))
     ws_root = tmp_path / "ws"
     ws_root.mkdir()
     shutil.copytree(REPO_ROOT / "shared", ws_root / "shared")

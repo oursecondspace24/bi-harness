@@ -1,35 +1,31 @@
-"""Background concurrent multi-workbench AgentJobManager with event replay and mid-turn interaction.
-
-Key design invariants:
-- Each workbench (`project_id`) runs its Agent turn in an independent background `asyncio.Task`.
-- Switching away from a workbench (or closing an SSE connection) NEVER cancels the running task.
-- Switching back subscribes with `after_seq=N`, replaying missed events and seamlessly attaching to live tokens.
-- Supports interactive mid-turn pauses for `/grill-me` clickable choice cards and `/plan` approval gates.
-"""
+"""Session-isolated tasks with durable event history and live SSE replay."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
 
 from bi_harness.agent.approvals import GLOBAL_APPROVAL_BROKER
-from bi_harness.page import changes
-from bi_harness.page.manager import PageManager
-from bi_harness.core.storage import replace_json
+from bi_harness.agent.sessions import (
+    Journal,
+    current_permission,
+    current_session,
+    permission,
+)
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.events import emit_event
-from bi_harness.core.global_config import load_global_settings
 from bi_harness.core.state import StateManager
+from bi_harness.core.storage import RevisionConflict
 from bi_harness.core.workspace import (
     ProjectPaths,
     Workspace,
     ensure_project_runtime_initialized,
     utc_now_iso,
 )
-
+from bi_harness.page import changes
+from bi_harness.page.manager import PageManager
 
 TERMINAL_STATUSES = {"done", "error", "cancelled"}
 
@@ -39,6 +35,7 @@ def parse_slash_command(raw_message: str) -> tuple[str, str]:
     text = (raw_message or "").strip()
     lower = text.lower()
     for prefix, mode in (
+        ("/swarm", "swarm"),
         ("/grill-me", "grill"),
         ("/plan", "plan"),
         ("/goal", "goal"),
@@ -88,7 +85,9 @@ class AgentJob:
     events: list[dict[str, Any]] = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     target_widget_id: str | None = None
-    external: bool = False
+    session_id: str = "default"
+    journal: Journal | None = None
+    workers: dict = field(default_factory=dict)
     partial: bool = False
     cancel_requested: bool = False
     task: asyncio.Task[Any] | None = None
@@ -102,6 +101,25 @@ class AgentJob:
             "project_id": self.project_id,
             "at": ev.get("at") or utc_now_iso(),
         }
+        stamped["session_id"] = self.session_id
+        if self.journal and ev.get("type") not in {"assistant_delta", "context_usage", "status", "done", "cancelled"}:
+            fields = (
+                "type",
+                "tool",
+                "ok",
+                "category",
+                "prompt_id",
+                "kind",
+                "answer",
+                "decision",
+                "worker",
+                "state",
+                "model",
+                "usage",
+                "message",
+                "child_id",
+            )
+            self.journal.append("activity", {k: ev[k] for k in fields if k in ev}, self.job_id)
         self.events.append(stamped)
         self.changed.set()
         return stamped
@@ -115,7 +133,8 @@ class AgentJob:
             "project_id": self.project_id,
             "project_title": self.project_title,
             "target_widget_id": self.target_widget_id,
-            "source": "external" if self.external else "builtin",
+            "session_id": self.session_id,
+            "workers": list(self.workers),
             "partial": self.partial,
             "status": self.status,
             "command_mode": self.command_mode,
@@ -135,13 +154,51 @@ class AgentJobManager:
     """In-process registry managing background Agent turns across multiple workbenches concurrently."""
 
     def __init__(self) -> None:
-        self._jobs: dict[str, AgentJob] = {}  # project_id -> latest AgentJob
+        self._jobs: dict[str, AgentJob] = {}
+        self.queue = {}
 
-    def get_job(self, project_id: str) -> AgentJob | None:
-        return self._jobs.get(project_id)
+    @staticmethod
+    def key(project_id, session_id):
+        return project_id if session_id == "default" else f"{project_id}:{session_id}"
 
-    def get_job_summary(self, project_id: str) -> dict[str, Any] | None:
-        job = self._jobs.get(project_id)
+    def enqueue(self, ws, project, sid, message):
+        key = self.key(project.project_id, sid)
+        if not message.strip():
+            raise HarnessError("请输入消息")
+        job = self._jobs.get(key)
+        if not job or job.status in TERMINAL_STATUSES:
+            raise RevisionConflict("当前会话已空闲，请直接发送")
+        qid = uuid.uuid4().hex
+        record = {"id": qid, "message": message}
+        Journal(project, sid).append("queued", record, qid)
+        self.queue.setdefault(key, []).append((ws, project, sid, record))
+        return record
+
+    def withdraw(self, project, sid, qid):
+        key = self.key(project.project_id, sid)
+        j = Journal(project, sid)
+        record = next((r for r in j.view()["queued"] if r["id"] == qid), None)
+        if not record:
+            raise RevisionConflict("消息已执行或已撤回")
+        j.append("withdrawn", {}, qid)
+        self.queue[key] = [item for item in self.queue.get(key, []) if item[3]["id"] != qid]
+        return record
+
+    def _advance(self, key):
+        if not self.queue.get(key):
+            return
+        ws, p, sid, item = self.queue[key][0]
+        try:
+            self.start_job(ws, p, session_id=sid, message=item["message"], queued_id=item["id"])
+        except HarnessError:
+            return
+        self.queue[key].pop(0)
+
+    def get_job(self, project_id: str, session_id="default") -> AgentJob | None:
+        return self._jobs.get(self.key(project_id, session_id))
+
+    def get_job_summary(self, project_id: str, session_id="default") -> dict[str, Any] | None:
+        job = self._jobs.get(self.key(project_id, session_id))
         return job.to_summary() if job else None
 
     def list_jobs(self) -> list[dict[str, Any]]:
@@ -167,43 +224,45 @@ class AgentJobManager:
         target_widget_id: str | None = None,
         filters: dict | None = None,
         revision: str | None = None,
-        external: bool = False,
+        session_id: str = "default",
+        queued_id=None,
         runner_fn: Callable[..., AsyncIterator[dict[str, Any]]] | None = None,
     ) -> AgentJob:
-        existing = self._jobs.get(project.project_id)
+        key = self.key(project.project_id, session_id)
+        existing = self._jobs.get(key)
         if existing and existing.status not in TERMINAL_STATUSES:
             raise HarnessError(
-                "当前工作台已有 Agent 任务正在后台执行。你可以等待完成、点击停止按钮，或使用 `/btw <问题>` 进行不中断任务的旁路快问。"
+                "当前会话已有 Agent 任务正在后台执行。你可以等待完成、点击停止按钮，或使用 `/btw <问题>` 进行不中断任务的旁路快问。"
             )
 
-        if external and not target_widget_id:
-            raise HarnessError("请先引用一个组件")
-        if StateManager(project).get_patch_lock():
-            raise HarnessError("请先完成或释放当前定向任务")
         ensure_project_runtime_initialized(project)
         parsed_cmd, cleaned_msg = parse_slash_command(message)
-        eff_cmd = command_mode or (parsed_cmd if parsed_cmd in ("plan", "grill", "goal") else "normal")
-        eff_message = cleaned_msg if (parsed_cmd in ("plan", "grill", "goal") and cleaned_msg) else message.strip()
+        eff_cmd = command_mode or (parsed_cmd if parsed_cmd in ("plan", "grill", "goal", "swarm") else "normal")
+        eff_message = (
+            cleaned_msg if (parsed_cmd in ("plan", "grill", "goal", "swarm") and cleaned_msg) else message.strip()
+        )
         if not eff_message:
             eff_message = message.strip()
 
         sm = StateManager(project)
         st = sm.load_state()
-        perm = (
-            permission_mode
-            or st.get("permission_mode")
-            or load_global_settings().get("default_permission_mode")
-            or "strict"
-        )
+        perm, _ = permission(project, permission_mode)
+        journal = Journal(project, session_id)
+        meta = journal.view()["meta"]
+        if not llm_config and meta["planner"]:
+            from bi_harness.agent.llm_config import model_ref
+
+            llm_config = model_ref(meta["planner"])
         project_title = str(st.get("title") or project.root.name or project.project_id)
 
-        history = (
-            json.loads(project.chat_history_path.read_text(encoding="utf-8"))
-            if project.chat_history_path.exists()
-            else []
-        )
-        gid = f"job_{uuid.uuid4().hex[:12]}"
-        history.append(
+        history = journal.history()
+        gid = queued_id or "job_" + uuid.uuid4().hex
+        if target_widget_id:
+            item = changes.get_widget(PageManager(workspace, project), target_widget_id)
+            changes.check_revision(item["widget"], revision)
+            mode = "patch_widget"
+        journal.append(
+            "message",
             {
                 "role": "user",
                 "target_widget_id": target_widget_id,
@@ -212,32 +271,15 @@ class AgentJobManager:
                 "command_mode": eff_cmd,
                 "image_ids": image_ids or [],
                 "at": utc_now_iso(),
-            }
+            },
+            gid,
         )
-        if target_widget_id:
-            changes.begin_turn(
-                PageManager(workspace, project),
-                gid,
-                target_widget_id,
-                message,
-                filters or {},
-                image_ids or [],
-                external,
-                revision,
-            )
-            mode = "patch_widget"
-        try:
-            replace_json(project.chat_history_path, history)
-        except Exception:
-            if target_widget_id:
-                sm.release_patch_lock(summary="无法写入会话")
-            raise
-
         max_steps = 25 if eff_cmd == "goal" else 12
         job = AgentJob(
             job_id=gid,
             target_widget_id=target_widget_id,
-            external=external,
+            journal=journal,
+            session_id=session_id,
             project_id=project.project_id,
             project_title=project_title,
             user_message=message,
@@ -245,7 +287,7 @@ class AgentJobManager:
             status="running",
             max_steps=max_steps,
         )
-        self._jobs[project.project_id] = job
+        self._jobs[key] = job
         self._broadcast_status(workspace, job)
 
         job.task = asyncio.create_task(
@@ -255,7 +297,8 @@ class AgentJobManager:
                 job=job,
                 user_message=eff_message,
                 image_ids=image_ids or [],
-                prior_history=history[:-1],
+                prior_history=history,
+                target_revision=item["revision"] if target_widget_id else None,
                 llm_config=llm_config,
                 permission_mode=perm,
                 mode=mode,
@@ -274,51 +317,26 @@ class AgentJobManager:
         user_message: str,
         image_ids: list[str],
         prior_history: list[dict[str, Any]],
+        target_revision: str | None,
         llm_config: dict[str, Any] | None,
         permission_mode: str,
         mode: str,
         runner_fn: Callable[..., AsyncIterator[dict[str, Any]]] | None,
     ) -> None:
-        from bi_harness.agent.runner import run_agent_turn_stream
+        from bi_harness.agent.orchestration import coordinated
+        from bi_harness.agent.runner import run_agent_turn_stream, turn_scope
 
-        async def external_stream(ws, proj, **kwargs):
-            pm = PageManager(ws, proj)
-            yield {"type": "handoff", "ticket_id": job.job_id}
-            seen = 0
-            claimed = False
-            while True:
-                t = await asyncio.to_thread(changes.ticket, proj, job.job_id)
-                if not claimed and t["stage"] != "pending":
-                    claimed = True
-                    yield {"type": "status", "message": "外部 Agent 已领取工单"}
-                for msg in t["messages"][seen:]:
-                    yield {"type": "status", "message": msg}
-                    seen += 1
-                if t["stage"] == "waiting":
-                    ans = await _on_user_prompt(
-                        "grill_question",
-                        {"question": t["question"], "options": t["options"]},
-                    )
-                    if ans.get("cancelled"):
-                        raise asyncio.CancelledError()
-                    await asyncio.to_thread(
-                        changes.external_step,
-                        pm,
-                        job.job_id,
-                        "answer",
-                        prompt_id=t["prompt_id"],
-                        answer=ans,
-                    )
-                elif t["stage"] in ("done", "failed", "cancelled"):
-                    yield {
-                        "type": "done",
-                        "status": "ok" if t["stage"] == "done" else "error",
-                        "assistant_message": t.get("summary", "工单已结束"),
-                    }
-                    return
-                await asyncio.sleep(0.35)
-
-        stream_fn = external_stream if job.external else (runner_fn or run_agent_turn_stream)
+        current_session.set(job.session_id)
+        current_permission.set(permission_mode)
+        turn_scope.set(None)
+        if job.target_widget_id:
+            turn_scope.set({"target_widget_id": job.target_widget_id, "revision": target_revision})
+        meta = job.journal.view()["meta"]
+        stream_fn = runner_fn or (
+            coordinated(job, meta)
+            if (meta["orchestrate"] or job.command_mode == "swarm") and job.command_mode not in ("grill", "plan")
+            else run_agent_turn_stream
+        )
 
         async def _on_user_prompt(kind: str, payload: dict[str, Any], timeout_sec: float = 600.0) -> dict[str, Any]:
             pid = f"prm_{uuid.uuid4().hex[:8]}"
@@ -418,42 +436,28 @@ class AgentJobManager:
                     if modified and job.status != "done":
                         job.partial = True
                         final_msg = "部分完成 · 已保留成功步骤，可撤销整轮。" + final_msg
-                    if job.target_widget_id:
-                        sm = StateManager(project)
-                        if (sm.get_patch_lock() or {}).get("turn_id") == job.job_id:
-                            if job.external and job.status == "cancelled":
-                                changes.external_step(
-                                    PageManager(workspace, project),
-                                    job.job_id,
-                                    "cancel",
-                                )
-                            sm.release_patch_lock(summary=final_msg[:500])
             except Exception as exc:
                 modified = False
                 job.status = "error"
-                final_msg += f" 清理工单失败：{exc}"
-            # Persist assistant result into chat_history.json (re-read latest in case auto-compact ran!)
+                final_msg += f" 检查变更失败：{exc}"
             try:
-                latest_hist = (
-                    json.loads(project.chat_history_path.read_text(encoding="utf-8"))
-                    if project.chat_history_path.exists()
-                    else []
-                )
-                latest_hist.append(
+                job.journal.append(
+                    "message",
                     {
                         "role": "assistant",
+                        "job_id": job.job_id,
                         "change_group": job.job_id if modified else None,
                         "target_widget_id": job.target_widget_id,
                         "content": final_msg,
-                        "tool_calls": final_tools,
+                        "tool_calls": [{k: t[k] for k in ("tool", "error") if k in t} for t in final_tools],
                         "status": job.status,
                         "command_mode": job.command_mode,
                         "goal_checklist": job.goal_checklist or None,
                         "at": utc_now_iso(),
-                    }
+                    },
+                    job.job_id,
                 )
-                replace_json(project.chat_history_path, latest_hist)
-                emit_event(workspace, "chat_updated", {"project_id": project.project_id})
+                emit_event(workspace, "chat_updated", {"project_id": project.project_id, "session_id": job.session_id})
             except Exception as exc:
                 job.status = "error"
                 final_msg += f" 会话保存失败：{exc}"
@@ -468,12 +472,14 @@ class AgentJobManager:
             )
             self._broadcast_status(workspace, job)
             job.close_subscribers()
+            if job.status == "done":
+                self._advance(self.key(project.project_id, job.session_id))
 
     async def subscribe(
-        self, project_id: str, *, after_seq: int = 0, job_id: str | None = None
+        self, project_id: str, *, session_id="default", after_seq: int = 0, job_id: str | None = None
     ) -> AsyncIterator[dict[str, Any]]:
         # A wake-up is not a message: slow consumers always resume from the log.
-        job = self._jobs.get(project_id)
+        job = self._jobs.get(self.key(project_id, session_id))
         if not job or (job_id and job.job_id != job_id):
             return
         cursor = max(0, after_seq)
@@ -493,10 +499,11 @@ class AgentJobManager:
         self,
         project_id: str,
         *,
+        session_id="default",
         prompt_id: str | None = None,
         answer: dict[str, Any],
     ) -> dict[str, Any]:
-        job = self._jobs.get(project_id)
+        job = self._jobs.get(self.key(project_id, session_id))
         if not job or not job.pending_prompt or job.pending_prompt.event.is_set():
             return {"ok": False, "error": "当前没有等待回复的交互卡片。"}
         if prompt_id and job.pending_prompt.prompt_id != prompt_id:
@@ -505,9 +512,9 @@ class AgentJobManager:
         job.pending_prompt.event.set()
         return {"ok": True, "prompt_id": job.pending_prompt.prompt_id}
 
-    def cancel_job(self, project_id: str) -> dict[str, Any]:
-        job = self._jobs.get(project_id)
-        if not job or job.status in TERMINAL_STATUSES:
+    def cancel_job(self, project_id: str, session_id="default", job_id=None) -> dict[str, Any]:
+        job = self._jobs.get(self.key(project_id, session_id))
+        if not job or (job_id and job.job_id != job_id) or job.status in TERMINAL_STATUSES:
             return {"ok": False, "message": "当前没有正在运行的后台任务。"}
         if not job.cancel_requested:
             job.cancel_requested = True
@@ -515,7 +522,7 @@ class AgentJobManager:
             # block. In that case let the entry check release the scope instead.
             if job.events and job.task and not job.task.done():
                 job.task.cancel()
-            for apr in GLOBAL_APPROVAL_BROKER.list_pending(project_id):
+            for apr in GLOBAL_APPROVAL_BROKER.list_pending(project_id, session_id):
                 GLOBAL_APPROVAL_BROKER.resolve(apr["approval_id"], decision="reject", feedback="任务已取消")
         return {"ok": True, "job_id": job.job_id, "project_id": project_id}
 

@@ -6,21 +6,26 @@ import asyncio
 import os
 from typing import Any
 
-from bi_harness.core.global_config import load_mcp_servers
+from bi_harness.core.global_config import load_global_settings, load_mcp_servers
 
 # In-memory cache of discovered tools per server name
 _DISCOVERED_TOOLS: dict[str, list[dict[str, Any]]] = {}
 
 
 def get_cached_mcp_tools() -> dict[str, list[dict[str, Any]]]:
+    if not load_global_settings()["mcp_client"]:
+        _DISCOVERED_TOOLS.clear()
     return dict(_DISCOVERED_TOOLS)
 
 
 async def discover_mcp_server_tools(server_name: str, *, timeout_sec: float = 20.0) -> dict[str, Any]:
     """Spawn a configured stdio MCP server briefly, query list_tools(), and cache tool schemas."""
+    if not load_global_settings()["mcp_client"]:
+        _DISCOVERED_TOOLS.clear()
+        return {"ok": False, "error": True, "message": "MCP Client 已关闭"}
     servers = load_mcp_servers(mask_secrets=False)
     cfg = servers.get(server_name)
-    if not cfg:
+    if not cfg or not cfg.get("enabled"):
         return {"ok": False, "server": server_name, "tools": [], "error": f"MCP server '{server_name}' not configured."}
 
     try:
@@ -44,7 +49,9 @@ async def discover_mcp_server_tools(server_name: str, *, timeout_sec: float = 20
                                 "name": t.name,
                                 "full_name": f"mcp__{server_name}__{t.name}",
                                 "description": t.description or "",
-                                "inputSchema": t.inputSchema if isinstance(t.inputSchema, dict) else {"type": "object", "properties": {}},
+                                "inputSchema": t.inputSchema
+                                if isinstance(t.inputSchema, dict)
+                                else {"type": "object", "properties": {}},
                             }
                         )
                     return tools
@@ -64,6 +71,9 @@ async def call_external_mcp_tool(
     timeout_sec: float = 60.0,
 ) -> dict[str, Any]:
     """Execute one approved tool call against a configured stdio MCP server."""
+    if not load_global_settings()["mcp_client"]:
+        _DISCOVERED_TOOLS.clear()
+        return {"ok": False, "error": True, "message": "MCP Client 已关闭"}
     servers = load_mcp_servers(mask_secrets=False)
     cfg = servers.get(server_name)
     if not cfg or not cfg.get("enabled", True):

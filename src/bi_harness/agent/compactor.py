@@ -99,7 +99,7 @@ def _deterministic_summary(older: list[dict[str, Any]], focus_note: str = "") ->
 
     lines = [
         "### 历史对话压缩摘要",
-        f"- 归档消息数：{len(older)} 条（完整原文已保存至 `.bih/chat_archive.jsonl`）",
+        f"- 归档消息数：{len(older)} 条（完整原文已保存至 会话事件日志）",
     ]
     if focus_note:
         lines.append(f"- 本次压缩重点：{focus_note}")
@@ -149,7 +149,6 @@ async def _llm_summarize(
                     url,
                     headers={
                         "x-api-key": llm_cfg.api_key,
-                        "x-codex-mixin-client-key": llm_cfg.api_key,
                         "Authorization": f"Bearer {llm_cfg.api_key}",
                         "anthropic-version": "2023-06-01",
                         "Content-Type": "application/json",
@@ -163,7 +162,9 @@ async def _llm_summarize(
                 )
                 resp.raise_for_status()
                 blocks = resp.json().get("content") or []
-                txt = "".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+                txt = "".join(
+                    str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+                ).strip()
                 return txt or None
             else:
                 url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
@@ -171,7 +172,6 @@ async def _llm_summarize(
                     url,
                     headers={
                         "Authorization": f"Bearer {llm_cfg.api_key}",
-                        "x-codex-mixin-client-key": llm_cfg.api_key,
                         "Content-Type": "application/json",
                     },
                     json={
@@ -198,8 +198,9 @@ async def compact_chat_history(
     keep_recent: int = 4,
     system_prompt: str = "",
     persist: bool = True,
+    session_id: str = "default",
 ) -> dict[str, Any]:
-    """Archive older turns into `.bih/chat_archive.jsonl` and replace them with a structured summary."""
+    """Archive older turns into 会话事件日志 and replace them with a structured summary."""
     model_id = llm_cfg.model if llm_cfg else ""
     before_usage = estimate_context_usage(system_prompt, history, model_id=model_id)
 
@@ -222,19 +223,6 @@ async def compact_chat_history(
     older = history[:-actual_keep]
     recent = history[-actual_keep:]
 
-    # Archive complete raw turns to `.bih/chat_archive.jsonl`
-    archive_path = project.runtime_dir / "chat_archive.jsonl"
-    archive_path.parent.mkdir(parents=True, exist_ok=True)
-    archive_record = {
-        "archived_at": utc_now_iso(),
-        "project_id": project.project_id,
-        "focus_note": focus_note,
-        "message_count": len(older),
-        "messages": older,
-    }
-    with archive_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(archive_record, ensure_ascii=False) + "\n")
-
     summary: str | None = None
     if llm_cfg is not None:
         summary = await _llm_summarize(llm_cfg, older, focus_note=focus_note)
@@ -252,11 +240,9 @@ async def compact_chat_history(
     compacted_history = [summary_msg, *recent]
 
     if persist:
-        project.chat_history_path.parent.mkdir(parents=True, exist_ok=True)
-        project.chat_history_path.write_text(
-            json.dumps(compacted_history, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        from bi_harness.agent.sessions import Journal
+
+        Journal(project, session_id).append("checkpoint", {"summary": summary_msg, "count": len(older)})
 
     after_usage = estimate_context_usage(system_prompt, compacted_history, model_id=model_id)
     before_tok = before_usage["used_tokens"]
@@ -269,7 +255,6 @@ async def compact_chat_history(
         "compacted_history": compacted_history,
         "summary": summary,
         "archived_count": len(older),
-        "archive_path": str(archive_path),
         "before_tokens": before_tok,
         "after_tokens": after_tok,
         "saved_tokens": saved_tok,

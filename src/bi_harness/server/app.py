@@ -13,7 +13,12 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -23,13 +28,15 @@ from bi_harness.agent.job_manager import GLOBAL_JOB_MANAGER
 from bi_harness.agent.llm_config import (
     fetch_remote_models,
     get_public_llm_status,
+    model_ref,
     resolve_effective_llm_config,
     save_llm_settings,
     test_llm_connection,
 )
 from bi_harness.agent.mcp_client import discover_mcp_server_tools, get_cached_mcp_tools
 from bi_harness.agent.prompt_builder import build_system_prompt
-from bi_harness.agent.runner import run_agent_turn, run_agent_turn_stream, run_btw_question
+from bi_harness.agent.runner import run_btw_question
+from bi_harness.agent.sessions import Journal, permission
 from bi_harness.assets.manager import VALID_IMAGE_TAGS, AssetManager
 from bi_harness.context.manager import ContextManager
 from bi_harness.core.errors import HarnessError
@@ -51,18 +58,24 @@ from bi_harness.core.workspace import (
     ensure_project_runtime_initialized,
     utc_now_iso,
 )
-from bi_harness.data.duckdb_conn import get_relation_schema, list_relations, open_project_db
+from bi_harness.data.duckdb_conn import (
+    get_relation_schema,
+    list_relations,
+    open_project_db,
+)
 from bi_harness.data.ingest import ingest_data
 from bi_harness.doc.manager import DataDocManager
 from bi_harness.explore.manager import ExploreManager
 from bi_harness.export.exporter import export_page
 from bi_harness.fs.manager import DirectorySandbox
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
+from bi_harness.page import changes, documents
 from bi_harness.page.catalog import CatalogManager
-from bi_harness.page import changes
-from bi_harness.server.canvas import router as canvas_router
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
+from bi_harness.server.canvas import router as canvas_router
+from bi_harness.server.harness import DocumentScope
+from bi_harness.server.harness import router as harness_router
 from bi_harness.skills.manager import SkillManager
 from bi_harness.sources.manager import SourceManager
 from bi_harness.views.manager import list_views
@@ -263,7 +276,7 @@ class AgentStartRequest(BaseModel):
     target_widget_id: str | None = None
     revision: str | None = None
     active_global_filters: dict[str, Any] = {}
-    source: str = "builtin"
+    session_id: str = "default"
     message: str
     image_ids: list[str] = []
     llm_config: dict[str, Any] | None = None
@@ -294,6 +307,8 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
     app = FastAPI(title="BI Harness Studio", version="0.5.0")
 
     app.include_router(canvas_router(ws))
+    app.include_router(harness_router(ws))
+    app.add_middleware(DocumentScope)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -404,7 +419,7 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
         return {"status": "ok", "project_id": p.project_id}
 
     @app.get("/api/projects/{project_id}/overview")
-    def api_project_overview(project_id: str):
+    async def api_project_overview(project_id: str, session_id: str = "default"):
         p = ws.get_project(project_id)
         sm = StateManager(p)
         pm = PageManager(ws, p)
@@ -419,9 +434,24 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
             if p.lineage_path.exists()
             else {"nodes": [], "edges": []}
         )
-        chat_history = (
-            json.loads(p.chat_history_path.read_text(encoding="utf-8")) if p.chat_history_path.exists() else []
-        )
+        journal = Journal(p, session_id)
+        view = journal.view()
+        job = GLOBAL_JOB_MANAGER.get_job(project_id, session_id)
+        if not job and view["unfinished"]:
+            for tid in view["unfinished"]:
+                journal.append(
+                    "message",
+                    {
+                        "role": "assistant",
+                        "content": "任务因应用退出而中断，未自动重试。",
+                        "status": "interrupted",
+                        "at": utc_now_iso(),
+                    },
+                    tid,
+                )
+            view = journal.view()
+        chat_history = view["messages"]
+        effective, origin = permission(p)
         mt_path = p.root / "metric_tree.json"
         metric_tree = json.loads(mt_path.read_text(encoding="utf-8")) if mt_path.exists() else None
         data_docs = DataDocManager(ws, p).list_docs() if p.docs_dir.exists() else []
@@ -440,7 +470,7 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
         llm_status = get_public_llm_status(ws)
         ctx_usage = estimate_context_usage(
             sys_prompt_prev,
-            chat_history,
+            journal.history(),
             model_id=str(llm_status.get("model") or ""),
         )
         return {
@@ -470,9 +500,16 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
             "memory": memory_data,
             "lineage": lineage,
             "chat_history": chat_history,
+            "session": view["meta"],
+            "sessions": journal.list(),
+            "queued": view["queued"],
+            "document_id": p.document_id,
+            "documents": documents.listing(p),
+            "permission": effective,
+            "permission_source": origin,
             "context_usage": ctx_usage,
-            "active_job": GLOBAL_JOB_MANAGER.get_job_summary(project_id),
-            "pending_approvals": GLOBAL_APPROVAL_BROKER.list_pending(project_id),
+            "active_job": GLOBAL_JOB_MANAGER.get_job_summary(project_id, session_id),
+            "pending_approvals": GLOBAL_APPROVAL_BROKER.list_pending(project_id, session_id),
             "system_prompt_preview": sys_prompt_prev,
             "builtin_llm_configured": resolve_effective_llm_config(ws) is not None,
             "llm_status": llm_status,
@@ -754,36 +791,17 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
 
     # --- Built-in Optional Multimodal Chat Turn (Full persistent history) ---
     @app.post("/api/projects/{project_id}/chat")
-    async def api_chat(project_id: str, body: ChatTurnRequest):
-        p = ws.get_project(project_id)
-        history = json.loads(p.chat_history_path.read_text(encoding="utf-8")) if p.chat_history_path.exists() else []
-        res = await run_agent_turn(
+    async def api_chat(project_id: str, body: ChatTurnRequest, session_id: str = "default"):
+        job = GLOBAL_JOB_MANAGER.start_job(
             ws,
-            p,
-            user_message=body.message,
+            ws.get_project(project_id),
+            message=body.message,
             image_ids=body.image_ids,
-            history=history,
-            llm_override=body.llm_config,
+            llm_config=body.llm_config,
+            session_id=session_id,
         )
-        history.append(
-            {
-                "role": "user",
-                "content": body.message,
-                "image_ids": body.image_ids,
-                "at": utc_now_iso(),
-            }
-        )
-        history.append(
-            {
-                "role": "assistant",
-                "content": res.get("assistant_message", ""),
-                "tool_calls": res.get("tool_calls", []),
-                "status": res.get("status"),
-                "at": utc_now_iso(),
-            }
-        )
-        p.chat_history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
-        return res
+        await job.task
+        return job.events[-1]
 
     # --- Shared Context Governance ---
     @app.get("/api/context/index")
@@ -944,6 +962,7 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
     async def api_save_global_settings(request: Request):
         body = await request.json()
         saved = save_global_settings(body if isinstance(body, dict) else {})
+        get_cached_mcp_tools()
         return {"status": "ok", "settings": saved, "skills": SkillManager(ws).list_skills()}
 
     @app.get("/api/mcp/servers")
@@ -977,7 +996,7 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
         st = sm.load_state()
         if body.inherit_global_calibers is not None:
             st["inherit_global_calibers"] = bool(body.inherit_global_calibers)
-        if body.permission_mode in ("strict", "auto_write", "auto_all"):
+        if body.permission_mode in ("strict", "auto_write", "full", "inherit"):
             st["permission_mode"] = body.permission_mode
             if body.permission_mode == "strict":
                 GLOBAL_APPROVAL_BROKER.clear_session_allows(project_id)
@@ -1096,64 +1115,22 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
         return GLOBAL_APPROVAL_BROKER.resolve(approval_id, decision=body.decision, feedback=body.feedback)
 
     @app.post("/api/projects/{project_id}/chat/stream")
-    async def api_chat_stream(project_id: str, body: StreamChatRequest):
-        """Real-time SSE streaming Agent turn with live token output, HITL approvals & live GUI canvas rendering."""
-        p = ws.get_project(project_id)
-        ensure_project_runtime_initialized(p)
-        history = json.loads(p.chat_history_path.read_text(encoding="utf-8")) if p.chat_history_path.exists() else []
-        sm = StateManager(p)
-        st = sm.load_state()
-        perm = (
-            body.permission_mode
-            or st.get("permission_mode")
-            or load_global_settings().get("default_permission_mode")
-            or "strict"
+    async def api_chat_stream(project_id: str, body: StreamChatRequest, session_id: str = "default"):
+        job = GLOBAL_JOB_MANAGER.start_job(
+            ws,
+            ws.get_project(project_id),
+            message=body.message,
+            image_ids=body.image_ids,
+            llm_config=body.llm_config,
+            session_id=session_id,
+            permission_mode=body.permission_mode,
         )
 
-        history.append(
-            {
-                "role": "user",
-                "content": body.message,
-                "image_ids": body.image_ids or [],
-                "at": utc_now_iso(),
-            }
-        )
-        p.chat_history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        async def _sse_gen():
-            final_msg = ""
-            final_tools: list[dict[str, Any]] = []
-            async for ev in run_agent_turn_stream(
-                ws,
-                p,
-                user_message=body.message,
-                image_ids=body.image_ids,
-                history=history[:-1],
-                llm_override=body.llm_config,
-                permission_mode=perm,
-                mode=body.mode,
-            ):
-                if ev.get("type") == "done":
-                    final_msg = str(ev.get("assistant_message") or "")
-                    final_tools = list(ev.get("tool_calls") or [])
+        async def stream():
+            async for ev in GLOBAL_JOB_MANAGER.subscribe(project_id, session_id=session_id, job_id=job.job_id):
                 yield f"data: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
 
-            history.append(
-                {
-                    "role": "assistant",
-                    "content": final_msg,
-                    "tool_calls": final_tools,
-                    "at": utc_now_iso(),
-                }
-            )
-            p.chat_history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
-            emit_event(ws, "chat_updated", {"project_id": project_id})
-
-        return StreamingResponse(
-            _sse_gen(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return StreamingResponse(stream(), media_type="text/event-stream")
 
     # --- V5 UI State Persistence, Multi-Dir Workspaces, Catalog, Background Jobs & Slash Commands ---
 
@@ -1292,19 +1269,23 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
             target_widget_id=body.target_widget_id,
             revision=body.revision,
             filters=body.active_global_filters,
-            external=body.source == "external",
+            session_id=body.session_id,
             mode=body.mode,
         )
         return {"status": "ok", "job": job.to_summary()}
 
     @app.get("/api/projects/{project_id}/agent/stream")
-    async def api_agent_stream(project_id: str, request: Request, after_seq: int = 0, job_id: str | None = None):
-        job = GLOBAL_JOB_MANAGER.get_job(project_id)
+    async def api_agent_stream(
+        project_id: str, request: Request, after_seq: int = 0, job_id: str | None = None, session_id: str = "default"
+    ):
+        job = GLOBAL_JOB_MANAGER.get_job(project_id, session_id)
         if job_id and (not job or job.job_id != job_id):
             raise HTTPException(status_code=409, detail="任务已切换")
 
         async def _sse():
-            async for ev in GLOBAL_JOB_MANAGER.subscribe(project_id, after_seq=after_seq, job_id=job_id):
+            async for ev in GLOBAL_JOB_MANAGER.subscribe(
+                project_id, session_id=session_id, after_seq=after_seq, job_id=job_id
+            ):
                 if await request.is_disconnected():
                     break
                 yield f"data: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
@@ -1316,36 +1297,39 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
         )
 
     @app.post("/api/projects/{project_id}/agent/answer")
-    async def api_agent_answer(project_id: str, body: AgentAnswerRequest):
+    async def api_agent_answer(project_id: str, body: AgentAnswerRequest, session_id: str = "default"):
         return GLOBAL_JOB_MANAGER.submit_user_answer(
             project_id,
             prompt_id=body.prompt_id,
+            session_id=session_id,
             answer=body.answer,
         )
 
     @app.post("/api/projects/{project_id}/agent/cancel")
-    async def api_agent_cancel(project_id: str):
-        return GLOBAL_JOB_MANAGER.cancel_job(project_id)
+    async def api_agent_cancel(project_id: str, session_id: str = "default", job_id: str | None = None):
+        return GLOBAL_JOB_MANAGER.cancel_job(project_id, session_id, job_id)
 
     @app.post("/api/projects/{project_id}/chat/btw")
-    async def api_chat_btw(project_id: str, body: BtwRequest):
+    async def api_chat_btw(project_id: str, body: BtwRequest, session_id: str = "default"):
         """Isolated `/btw` side question — never mutates chat_history.json or blocks active background jobs."""
         p = ws.get_project(project_id)
-        history = json.loads(p.chat_history_path.read_text(encoding="utf-8")) if p.chat_history_path.exists() else []
+        journal = Journal(p, session_id)
+        history = journal.history()
         return await run_btw_question(
             ws,
             p,
             question=body.question,
             history=history,
-            llm_override=body.llm_config,
+            llm_override=body.llm_config or model_ref(journal.view()["meta"]["planner"]),
         )
 
     @app.post("/api/projects/{project_id}/chat/compact")
-    async def api_chat_compact(project_id: str, body: CompactRequest):
+    async def api_chat_compact(project_id: str, body: CompactRequest, session_id: str = "default"):
         p = ws.get_project(project_id)
         ensure_project_runtime_initialized(p)
-        history = json.loads(p.chat_history_path.read_text(encoding="utf-8")) if p.chat_history_path.exists() else []
-        llm_cfg = resolve_effective_llm_config(ws, body.llm_config)
+        journal = Journal(p, session_id)
+        history = journal.history()
+        llm_cfg = resolve_effective_llm_config(ws, body.llm_config or model_ref(journal.view()["meta"]["planner"]))
         sys_prompt = build_system_prompt(ws, p)
         res = await compact_chat_history(
             ws,
@@ -1356,14 +1340,16 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
             keep_recent=body.keep_recent,
             system_prompt=sys_prompt,
             persist=True,
+            session_id=session_id,
         )
         emit_event(ws, "chat_updated", {"project_id": project_id, "compacted": True})
         return res
 
     @app.get("/api/projects/{project_id}/chat/usage")
-    def api_chat_usage(project_id: str):
+    def api_chat_usage(project_id: str, session_id: str = "default"):
         p = ws.get_project(project_id)
-        history = json.loads(p.chat_history_path.read_text(encoding="utf-8")) if p.chat_history_path.exists() else []
+        journal = Journal(p, session_id)
+        history = journal.history()
         llm_status = get_public_llm_status(ws)
         sys_prompt = build_system_prompt(ws, p)
         return {

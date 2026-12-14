@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from typing import Any
-
 from bi_harness.core.state import StateManager
 from bi_harness.core.workspace import ProjectPaths, Workspace
 from bi_harness.page.catalog import CatalogManager
@@ -68,7 +65,9 @@ def build_system_prompt(
             )
         if st.get("inherit_global_calibers", True):
             try:
-                from bi_harness.core.global_config import get_effective_global_shared_dir
+                from bi_harness.core.global_config import (
+                    get_effective_global_shared_dir,
+                )
 
                 g_idx = get_effective_global_shared_dir() / "INDEX.md"
                 if g_idx.exists():

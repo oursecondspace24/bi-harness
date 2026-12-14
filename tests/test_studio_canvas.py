@@ -111,47 +111,25 @@ async def test_replay_race_and_backpressure():
 
 
 @pytest.mark.asyncio
-async def test_external_turn_mcp_and_group_undo(board):
-    ws, p, pm, c = board
-    other = Workspace(ws.root)
-    srv = create_mcp_server(other)
-    mgr = AgentJobManager()
-    job = mgr.start_job(ws, p, message="update", target_widget_id="a", external=True)
-    tid = job.job_id
-
-    async def call(name, **kw):
-        res = await srv.call_tool(name, {"project_id": "canvas", "ticket_id": tid, **kw})
-        return json.loads((res.content if hasattr(res, "content") else res)[0].text)
-
-    try:
-        async with asyncio.timeout(6):
-            assert (await call("patch_claim"))["stage"] == "running"
-            assert (await call("patch_claim"))["error"]
-            assert (await call("widget_patch", widget_id="b", patch={"title": "bad"}))["error"]
-            assert (await call("patch_progress", message="mapping"))["stage"] == "running"
-            assert (await call("patch_ask_user", question="which?", options=["x", "y"]))["stage"] == "waiting"
-            while not job.pending_prompt:
-                await asyncio.sleep(0.02)
-            mgr.submit_user_answer("canvas", prompt_id=job.pending_prompt.prompt_id, answer={"selected": "x"})
-            while (await call("patch_get_answer"))["stage"] == "waiting":
-                await asyncio.sleep(0.05)
-            assert (await call("patch_get_answer"))["answer"]["selected"] == "x"
-            for name in ["one", "two"]:
-                res = await call("widget_patch", widget_id="a", patch={"title": name})
-                assert res["group_id"] == tid, res
-            assert (await call("patch_finish", summary="finished"))["stage"] == "done"
-            await job.task
-            assert job.status == "done" and not StateManager(p).get_patch_lock()
-            pm.patch_widget(widget_id="b", patch={"title": "other"})
-            changes.replay(pm, group=tid)
-            assert changes.get_widget(pm, "a")["widget"]["title"] == "a"
-            assert changes.get_widget(pm, "b")["widget"]["title"] == "other"
-            changes.replay(pm, redo=True)
-            assert changes.get_widget(pm, "a")["widget"]["title"] == "two"
-    finally:
-        if not job.task.done():
-            job.task.cancel()
-            await asyncio.gather(job.task, return_exceptions=True)
+async def test_mcp_disabled_and_revision_conflict(board):
+    from bi_harness.core.global_config import save_global_settings
+    ws,p,pm,c=board
+    with pytest.raises(HarnessError): create_mcp_server(ws)
+    save_global_settings({'mcp_server':True})
+    srv=create_mcp_server(Workspace(ws.root))
+    rev=changes.get_widget(pm,'a')['revision']
+    async def edit(title):
+        response=await srv.call_tool('widget_patch',{'project_id':'canvas','widget_id':'a','revision':rev,'patch':{'title':title}})
+        return json.loads(response.content[0].text)
+    applied=await edit('one')
+    assert applied['widget']['title']=='one'
+    assert (await edit('stale'))['code']=='REVISION_CONFLICT'
+    pm.patch_widget(widget_id='b',patch={'title':'other'})
+    changes.replay(pm,group=applied['group_id'])
+    assert changes.get_widget(pm,'a')['widget']['title']=='a'
+    assert changes.get_widget(pm,'b')['widget']['title']=='other'
+    changes.replay(pm,redo=True)
+    assert changes.get_widget(pm,'a')['widget']['title']=='one'
 
 
 @pytest.mark.asyncio
@@ -265,39 +243,32 @@ async def test_mcp_stdio_handoff_between_processes(board):
     from mcp.client.stdio import stdio_client
 
     ws, p, pm, _ = board
-    manager = AgentJobManager()
-    job = manager.start_job(ws, p, message="edit", target_widget_id="a", external=True)
-    args = {"ticket_id": job.job_id, "project_id": p.project_id}
+    from bi_harness.core.global_config import save_global_settings
+    save_global_settings({'mcp_server':True})
+    args={'project_id':p.project_id,'widget_id':'a'}
     conf = StdioServerParameters(
         command=sys.executable,
         args=["-m", "bi_harness.cli.main", "mcp"],
         env={
             "BIH_WORKSPACE": str(ws.root),
-            "BIH_HOME": str(ws.root / "home"),
+            "BIH_HOME": str(ws.root.parent / "home"),
             "HOME": str(ws.root),
             "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
         },
     )
-    try:
-        async with asyncio.timeout(15):
-            async with stdio_client(conf) as (rd, wr), ClientSession(rd, wr) as client:
-                await client.initialize()
+    async with asyncio.timeout(15):
+        async with stdio_client(conf) as (rd, wr), ClientSession(rd, wr) as client:
+            await client.initialize()
 
-                async def call(name, **extra):
-                    res = await client.call_tool(name, arguments={**args, **extra})
-                    return json.loads(res.content[0].text)
+            async def call(name, **extra):
+                res = await client.call_tool(name, arguments={**args, **extra})
+                return json.loads(res.content[0].text)
 
-                assert (await call("patch_claim"))["stage"] == "running"
-                assert (await call("widget_patch", widget_id="a", patch={"title": "stdio"}))["group_id"] == job.job_id
-                assert (await call("patch_finish", summary="done"))["stage"] == "done"
-            await job.task
-        assert job.status == "done" and changes.get_widget(pm, "a")["widget"]["title"] == "stdio"
-        changes.replay(pm)
-        assert changes.get_widget(pm, "a")["widget"]["title"] == "a"
-    finally:
-        if not job.task.done():
-            manager.cancel_job(p.project_id)
-            await job.task
+            revision=(await call('widget_get'))['revision']
+            assert (await call('widget_patch',revision=revision,patch={'title':'stdio'}))['group_id']
+    assert changes.get_widget(pm,'a')['widget']['title']=='stdio'
+    changes.replay(pm)
+    assert changes.get_widget(pm,'a')['widget']['title']=='a'
 
 
 def test_page_info_reorder_and_module_history(board):

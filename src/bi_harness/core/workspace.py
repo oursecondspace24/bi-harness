@@ -41,6 +41,11 @@ class ProjectPaths:
     workspace_root: Path
     layout: str = "legacy"  # "legacy" (projects/<id>/) | "folder" (arbitrary opened dir with .bih/ runtime)
     extra_roots: tuple[Path, ...] = ()
+    document_id: str = ""
+
+    @property
+    def document_dir(self):
+        return self.runtime_dir / "documents" / self.document_id if self.document_id else self.runtime_dir
 
     @property
     def runtime_dir(self) -> Path:
@@ -67,7 +72,7 @@ class ProjectPaths:
 
     @property
     def duckdb_path(self) -> Path:
-        return self.runtime_dir / "workspace.duckdb"
+        return self.document_dir / "workspace.duckdb"
 
     @property
     def scratch_duckdb_path(self) -> Path:
@@ -83,7 +88,7 @@ class ProjectPaths:
 
     @property
     def page_path(self) -> Path:
-        return self.root / "page.json"
+        return self.document_dir / "page.json" if self.document_id else self.root / "page.json"
 
     @property
     def lineage_path(self) -> Path:
@@ -230,7 +235,7 @@ def ensure_project_runtime_initialized(
                 "chat_history.json\n"
                 "patch_lock.json\n"
                 ".studio-runtime/\n"
-                "artifacts/\n",
+                "artifacts/\nsessions/\ndocuments/\n",
                 encoding="utf-8",
             )
     else:
@@ -247,14 +252,12 @@ def ensure_project_runtime_initialized(
             "layout": p.layout,
             "folder_path": str(p.root),
             "inherit_global_calibers": True,
-            "permission_mode": "strict",
+            "permission_mode": "inherit",
             "enabled_skills": enabled_skills or [],
             "created_at": now,
             "updated_at": now,
             "gate_request": None,
-            "history": [
-                {"at": now, "event": "project_initialized", "phase": "phase_1_discovery"}
-            ],
+            "history": [{"at": now, "event": "project_initialized", "phase": "phase_1_discovery"}],
         }
         p.state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -286,9 +289,7 @@ class Workspace:
 
     def validate_project_id(self, project_id: str) -> str:
         if not PROJECT_ID_RE.match(project_id):
-            raise HarnessError(
-                f"Invalid project_id '{project_id}'. Must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,63}}$."
-            )
+            raise HarnessError(f"Invalid project_id '{project_id}'. Must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,63}}$.")
         return project_id
 
     def init_project(
@@ -323,9 +324,7 @@ class Workspace:
                 "created_at": now,
                 "updated_at": now,
                 "gate_request": None,
-                "history": [
-                    {"at": now, "event": "project_initialized", "phase": "phase_1_discovery"}
-                ],
+                "history": [{"at": now, "event": "project_initialized", "phase": "phase_1_discovery"}],
             }
             p.state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -359,9 +358,7 @@ class Workspace:
         projects = self.list_projects()
         if len(projects) == 1:
             return projects[0]["project_id"]
-        raise NotFoundError(
-            "No active project selected. Run `bih project init <id>` or pass `--project <id>`."
-        )
+        raise NotFoundError("No active project selected. Run `bih project init <id>` or pass `--project <id>`.")
 
     def create_multi_dir_workspace(
         self,
@@ -442,7 +439,10 @@ class Workspace:
         record_recent: bool = True,
     ) -> ProjectPaths:
         """Open any arbitrary local directory as a BI Harness workspace (auto-detecting legacy vs folder layout)."""
-        from bi_harness.core.global_config import make_folder_id, record_recent_workspace
+        from bi_harness.core.global_config import (
+            make_folder_id,
+            record_recent_workspace,
+        )
 
         target = Path(folder_path).expanduser().resolve()
         if not target.exists() or not target.is_dir():
@@ -492,6 +492,13 @@ class Workspace:
         return p
 
     def get_project(self, project_id: str | None = None) -> ProjectPaths:
+        p = self._get_project(project_id)
+        from bi_harness.page.documents import document, selected
+
+        pid, did = selected.get()
+        return document(p, did) if pid == p.project_id and did else p
+
+    def _get_project(self, project_id: str | None = None) -> ProjectPaths:
         pid = self.resolve_project_id(project_id)
         # 1. Check in-memory opened-folder registry first
         if pid in self._folder_registry:
@@ -540,9 +547,7 @@ class Workspace:
         if not self.projects_dir.exists():
             return []
         active = (
-            self.active_project_file.read_text(encoding="utf-8").strip()
-            if self.active_project_file.exists()
-            else None
+            self.active_project_file.read_text(encoding="utf-8").strip() if self.active_project_file.exists() else None
         )
         items: list[dict[str, Any]] = []
         for d in sorted(self.projects_dir.iterdir()):
@@ -571,19 +576,29 @@ class Workspace:
             source_count = 0
             if (d / "sources" / "sources_manifest.json").exists():
                 try:
-                    source_count = len(json.loads((d / "sources" / "sources_manifest.json").read_text(encoding="utf-8")).get("sources", []))
+                    source_count = len(
+                        json.loads((d / "sources" / "sources_manifest.json").read_text(encoding="utf-8")).get(
+                            "sources", []
+                        )
+                    )
                 except Exception:
                     pass
             image_count = 0
             if (d / "assets" / "assets_manifest.json").exists():
                 try:
-                    image_count = len(json.loads((d / "assets" / "assets_manifest.json").read_text(encoding="utf-8")).get("assets", []))
+                    image_count = len(
+                        json.loads((d / "assets" / "assets_manifest.json").read_text(encoding="utf-8")).get(
+                            "assets", []
+                        )
+                    )
                 except Exception:
                     pass
             explore_card_count = 0
             if (d / "explore" / "cards.json").exists():
                 try:
-                    explore_card_count = len(json.loads((d / "explore" / "cards.json").read_text(encoding="utf-8")).get("cards", []))
+                    explore_card_count = len(
+                        json.loads((d / "explore" / "cards.json").read_text(encoding="utf-8")).get("cards", [])
+                    )
                 except Exception:
                     pass
             has_patch_lock = False

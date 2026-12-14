@@ -172,6 +172,8 @@ def test_multimodal_images_mcp_image_content_and_three_tier_memory(isolated_work
     assert r_notes.status_code == 200
 
     # 2. Verify MCP `asset_read_image` returns native ImageContent + metadata
+    from bi_harness.core.global_config import save_global_settings
+    save_global_settings({'mcp_server':True})
     mcp = create_mcp_server(isolated_workspace)
 
     async def _check_mcp_image():
@@ -217,5 +219,6 @@ def test_multimodal_images_mcp_image_content_and_three_tier_memory(isolated_work
         json={"message": "帮我核对这张截图的 GMV", "image_ids": [aid]},
     )
     assert r_chat.status_code == 200
-    hist = json.loads(proj.chat_history_path.read_text(encoding="utf-8"))
+    from bi_harness.agent.sessions import Journal
+    hist=Journal(proj).history()
     assert hist[0]["image_ids"] == [aid]

@@ -3,18 +3,33 @@
 from __future__ import annotations
 
 import copy
+from functools import lru_cache
+
+
+@lru_cache(maxsize=24)
+def _indexed(path, stamp):
+    page = json.loads(path.read_text(encoding="utf8"))
+    return page, {w["id"]: i for i, w in enumerate(page.get("widgets", []))}
+
+
 import json
 from pathlib import Path
 from typing import Any
 
 from bi_harness.core.errors import HarnessError, NotFoundError
-from bi_harness.core.storage import fingerprint, replace_json
-from bi_harness.page.changes import serialized, validate_candidate, log_page, active_turn, data_key
 from bi_harness.core.events import emit_event
 from bi_harness.core.macros import resolve_project_data_date
 from bi_harness.core.state import StateManager
+from bi_harness.core.storage import fingerprint, replace_json
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 from bi_harness.data.duckdb_conn import get_relation_schema, open_project_db
+from bi_harness.page.changes import (
+    active_turn,
+    data_key,
+    log_page,
+    serialized,
+    validate_candidate,
+)
 from bi_harness.page.schemas import (
     BUILTIN_TEMPLATES,
     BUILTIN_THEMES,
@@ -45,6 +60,16 @@ class PageManager:
         self.project = project
         self.state_mgr = StateManager(project)
         self.validated_result: dict[str, Any] | None = None
+
+    def indexed(self):
+        path = self.project.page_path
+        stat = path.stat()
+        return _indexed(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns))
+
+    def find_widget(self, wid):
+        page, positions = self.indexed()
+        i = positions.get(wid)
+        return copy.deepcopy(page["widgets"][i]) if i is not None else None
 
     def _load_page_or_none(self) -> dict[str, Any] | None:
         if not self.project.page_path.exists():
@@ -507,9 +532,10 @@ class PageManager:
         self, *, widget_id: str, patch: dict[str, Any], active_filters: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         self.state_mgr.enforce_patch_scope_for_widget(widget_id)
-        page = self._load_page()
-        widgets = page.get("widgets", [])
-        idx = next((i for i, w in enumerate(widgets) if w.get("id") == widget_id), None)
+        cached, positions = self.indexed()
+        page = dict(cached)
+        widgets = list(page.get("widgets", []))
+        idx = positions.get(widget_id)
         if idx is None:
             raise NotFoundError(f"Widget '{widget_id}' not found in page.")
 
@@ -589,8 +615,8 @@ class PageManager:
         candidate: dict | None = None,
         snapshot: dict | None = None,
     ) -> dict[str, Any]:
-        page = snapshot if snapshot is not None else self._load_page()
-        widget = candidate or next((w for w in page.get("widgets", []) if w.get("id") == widget_id), None)
+        page = snapshot if snapshot is not None else self.indexed()[0]
+        widget = candidate or self.find_widget(widget_id)
         if not widget:
             raise NotFoundError(f"Widget '{widget_id}' not found.")
 

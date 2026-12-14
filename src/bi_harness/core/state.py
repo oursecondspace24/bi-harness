@@ -31,7 +31,7 @@ class StateManager:
                 "folder_path": str(self.project.root),
                 "initialized": False,
                 "inherit_global_calibers": True,
-                "permission_mode": "strict",
+                "permission_mode": "inherit",
                 "enabled_skills": [],
                 "gate_request": None,
                 "history": [],
@@ -41,7 +41,7 @@ class StateManager:
         data.setdefault("folder_path", str(self.project.root))
         data.setdefault("initialized", True)
         data.setdefault("inherit_global_calibers", True)
-        data.setdefault("permission_mode", "strict")
+        data.setdefault("permission_mode", "inherit")
         return data
 
     def save_state(self, state: dict[str, Any]) -> dict[str, Any]:

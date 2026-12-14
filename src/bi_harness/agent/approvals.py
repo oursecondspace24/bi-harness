@@ -7,9 +7,11 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from bi_harness.agent.sessions import current_session
 from bi_harness.core.workspace import utc_now_iso
 
 READ_TOOLS = {
+    "dataset_schema",
     "fs_tree",
     "fs_read",
     "fs_glob",
@@ -65,6 +67,10 @@ EXEC_TOOLS = {
     "py_run_file",
     "sql_run",
     "skill_run",
+    "terminal_run",
+    "view_upsert",
+    "source_materialize",
+    "data_ingest",
 }
 
 
@@ -73,6 +79,8 @@ def classify_tool_category(tool_name: str) -> str:
         return "mcp"
     if tool_name in READ_TOOLS:
         return "read"
+    if tool_name in EXEC_TOOLS:
+        return "exec"
     if tool_name in WRITE_TOOLS:
         return "write"
     if tool_name in EXEC_TOOLS:
@@ -88,6 +96,7 @@ class PendingApproval:
     category: str
     summary: str
     args: dict[str, Any]
+    session_id: str = "default"
     diff_preview: str = ""
     created_at: str = field(default_factory=utc_now_iso)
     decision: str | None = None  # allow_once | allow_category_session | reject
@@ -97,6 +106,7 @@ class PendingApproval:
     def to_public(self) -> dict[str, Any]:
         return {
             "approval_id": self.approval_id,
+            "session_id": self.session_id,
             "project_id": self.project_id,
             "tool_name": self.tool_name,
             "category": self.category,
@@ -121,16 +131,18 @@ class ApprovalBroker:
         cat = classify_tool_category(tool_name)
         if cat == "read":
             return False
-        if permission_mode == "auto_all":
+        if permission_mode in ("full", "auto_all"):
             return False
-        if cat in self._session_allow.get(project_id, set()):
+        if cat in self._session_allow.get((project_id, current_session.get()), set()):
             return False
         if permission_mode == "auto_write" and cat == "write" and tool_name != "fs_delete":
             return False
         return True
 
     def clear_session_allows(self, project_id: str) -> None:
-        self._session_allow.pop(project_id, None)
+        for k in list(self._session_allow):
+            if k[0] == project_id:
+                self._session_allow.pop(k, None)
 
     def create_request(
         self,
@@ -144,6 +156,7 @@ class ApprovalBroker:
         aid = f"apr_{uuid.uuid4().hex[:10]}"
         item = PendingApproval(
             approval_id=aid,
+            session_id=current_session.get(),
             project_id=project_id,
             tool_name=tool_name,
             category=classify_tool_category(tool_name),
@@ -173,14 +186,16 @@ class ApprovalBroker:
         item.decision = decision
         item.feedback = feedback.strip()
         if decision == "allow_category_session":
-            self._session_allow.setdefault(item.project_id, set()).add(item.category)
+            self._session_allow.setdefault((item.project_id, item.session_id), set()).add(item.category)
         item.event.set()
         return {"ok": True, "approval": item.to_public()}
 
-    def list_pending(self, project_id: str | None = None) -> list[dict[str, Any]]:
+    def list_pending(self, project_id: str | None = None, session_id=None) -> list[dict[str, Any]]:
         out = []
         for item in self._pending.values():
-            if project_id is None or item.project_id == project_id:
+            if (project_id is None or item.project_id == project_id) and (
+                session_id is None or item.session_id == session_id
+            ):
                 out.append(item.to_public())
         return out
 
