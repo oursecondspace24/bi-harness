@@ -294,17 +294,22 @@ def move(pm, wid, target, revision, after=False):
 
 def edit(pm, wid, patch, *, revision=None, create=False, filters=None, replace=False):
     with database(pm.project, write=True):
-        current = index(pm._load_page()).get(wid)
+        current = pm.find_widget(wid)
         if create and current:
             raise RevisionConflict("该组件已存在")
         if not create and not current:
             raise NotFoundError("组件不存在")
         check_revision(current, revision)
+        # A CLI/MCP caller without interactive filters still needs the same query
+        # validation as Studio before replacing a working component.
+        interactive = filters is not None
+        if not interactive:
+            filters = {}
         if create or replace:
             result = pm.upsert_widget(widget_id=wid, spec=patch, active_filters=filters)
         else:
             result = pm.patch_widget(widget_id=wid, patch=patch, active_filters=filters)
-        if not active_turn.get() and pm.validated_result is not None:
+        if interactive and not active_turn.get() and pm.validated_result is not None:
             # Return the already checked result to Studio, not into model context.
             result["result"] = pm.validated_result
         return result

@@ -251,6 +251,14 @@ class CatalogManager:
     def _load_bucket(self, bucket: str) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
+        if self.project and self.project.document_id and bucket in ("themes", "components"):
+            # Imported BIHX definitions are scoped to the document. Never write them
+            # into the user's project/global catalog or shadow other documents.
+            meta = self.project.document_dir / "local.json"
+            if meta.is_file():
+                for item in json.loads(meta.read_text(encoding="utf-8")).get(bucket, []):
+                    seen.add(item["id"])
+                    items.append({**item, "scope": "document"})
         for scope, root in self._roots():
             sub = root / bucket
             if not sub.is_dir():

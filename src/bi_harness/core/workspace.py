@@ -72,6 +72,14 @@ class ProjectPaths:
 
     @property
     def duckdb_path(self) -> Path:
+        # DuckDB reuses open connections by path. Publish each BIHX snapshot under a
+        # fresh name, so readers already using the previous snapshot can finish.
+        if self.document_id:
+            meta = self.document_dir / "local.json"
+            if meta.is_file():
+                sid = json.loads(meta.read_text(encoding="utf8")).get("snapshot_id")
+                if sid and re.fullmatch("[0-9a-f]{32}", sid):
+                    return self.document_dir / f"snapshot-{sid}.duckdb"
         return self.document_dir / "workspace.duckdb"
 
     @property
@@ -274,12 +282,21 @@ class Workspace:
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = find_workspace_root(root)
-        self.shared_dir = self.root / "shared"
+        # Packaged assets are read-only. All user-owned content lives outside the installation.
+        self.data_dir = Path(os.environ.get("BIH_DATA_DIR") or self.root)
+        self.shared_dir = self.data_dir / "shared"
+        if self.data_dir != self.root:
+            import shutil
+
+            self.shared_dir.mkdir(parents=True, exist_ok=True)
+            for file in ["INDEX.md", "macros.sql"]:
+                if not (self.shared_dir / file).exists():
+                    shutil.copyfile(self.root / "shared" / file, self.shared_dir / file)
         self.skills_dir = self.root / "skills"
-        self.projects_dir = self.root / "projects"
+        self.projects_dir = self.data_dir / "projects"
         self.prompts_dir = self.root / "prompts"
-        self.active_project_file = self.root / ".bih_active_project"
-        self.server_meta_file = self.root / ".bih_server.json"
+        self.active_project_file = self.data_dir / ".bih_active_project"
+        self.server_meta_file = self.data_dir / ".bih_server.json"
         self._folder_registry: dict[str, Path] = {}
 
     def ensure_base_dirs(self) -> None:

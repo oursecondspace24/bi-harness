@@ -3,16 +3,8 @@
 from __future__ import annotations
 
 import copy
-from functools import lru_cache
-
-
-@lru_cache(maxsize=24)
-def _indexed(path, stamp):
-    page = json.loads(path.read_text(encoding="utf8"))
-    return page, {w["id"]: i for i, w in enumerate(page.get("widgets", []))}
-
-
 import json
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +31,12 @@ from bi_harness.page.schemas import (
 from bi_harness.query.compiler import execute_widget_query
 
 
+@lru_cache(maxsize=24)
+def _indexed(path, stamp):
+    page = json.loads(path.read_text(encoding="utf8"))
+    return page, {w["id"]: i for i, w in enumerate(page.get("widgets", []))}
+
+
 def deep_merge_patch(target: Any, patch: Any) -> Any:
     """RFC 7396 JSON Merge Patch."""
     if not isinstance(patch, dict):
@@ -63,6 +61,8 @@ class PageManager:
 
     def indexed(self):
         path = self.project.page_path
+        if not path.is_file():
+            raise NotFoundError("看板不存在")
         stat = path.stat()
         return _indexed(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns))
 
