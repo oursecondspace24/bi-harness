@@ -1,0 +1,54 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Node / Frontend
+bi-shell/node_modules/
+bi-shell/dist/
+*.tsbuildinfo
+
+# Runtime workspace data
+.bih_active_project
+.bih_server.json
+.bih_llm.json
+projects/*/workspace.duckdb*
+projects/*/scratch.duckdb*
+projects/*/artifacts/
+projects/*/runs.jsonl
+shared/.proposals/
+
+# Tauri / Rust
+src-tauri/target/
+src-tauri/gen/
+
+# OS
+.DS_Store
+
+.studio-backups/
+.ai-context/
+**/.studio-runtime/
+
+# Local project/private content never belongs in the product repository
+/projects/
+/shared/*
+!/shared/INDEX.md
+!/shared/macros.sql
+/docs/project-hub/
+/docs/CHANGELOG_data_doc.md
+/examples/*/data/
+.bih/
+*.bihx
+*.duckdb*
+*.sqlite*
+*.jsonl
+.env*
+*.key
+*.pem
+.ruff_cache/
+/src-tauri/runtime/
+/src-tauri/binaries/

@@ -1,0 +1,161 @@
+import type { ExportPayload, WidgetQueryResult, WidgetSpec } from '../types';
+import { compileClientSemanticQuery } from './queryCompiler';
+
+function b64ToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const buf = new ArrayBuffer(bin.length);
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export class OfflineWasmEngine {
+  private db: unknown = null;
+  private conn: unknown = null;
+  private tableSchemas: Record<string, string[]> = {};
+  private dataDate: string | null = null;
+  private ready = false;
+
+  async init(payload: ExportPayload): Promise<void> {
+    if (this.ready || payload.mode !== 'wasm' || !payload.wasm_parquets) return;
+    this.dataDate = payload.page?.data_date || null;
+    if (typeof window !== 'undefined' && window.location?.protocol === 'file:') {
+      throw new Error(
+        'file:// 本地协议下浏览器限制 Blob Worker 启动，已自动降级为静态快照；请通过本地 HTTP 或 Studio「新标签页预览」打开以启用离线动态重算',
+      );
+    }
+    const duckdb = await import('@duckdb/duckdb-wasm');
+
+    let worker: Worker;
+    let wasmUrl: string;
+
+    if (payload.wasm_assets?.worker_b64 && (payload.wasm_assets.wasm_gzip_b64 || payload.wasm_assets.wasm_b64)) {
+      const workerBlob = new Blob([b64ToUint8Array(payload.wasm_assets.worker_b64)], {
+        type: 'text/javascript',
+      });
+      let wasmBlob: Blob;
+      if (payload.wasm_assets.wasm_gzip_b64) {
+        const gzBlob = new Blob([b64ToUint8Array(payload.wasm_assets.wasm_gzip_b64)]);
+        const decompressed = await new Response(
+          gzBlob.stream().pipeThrough(new DecompressionStream('gzip')),
+        ).arrayBuffer();
+        wasmBlob = new Blob([decompressed], { type: 'application/wasm' });
+      } else {
+        wasmBlob = new Blob([b64ToUint8Array(payload.wasm_assets.wasm_b64!)], {
+          type: 'application/wasm',
+        });
+      }
+      worker = new Worker(URL.createObjectURL(workerBlob));
+      wasmUrl = URL.createObjectURL(wasmBlob);
+    } else if (payload.wasm_runtime === 'inline') {
+      throw new Error('内联 DuckDB-WASM 运行时资源缺失（已禁用外部 CDN 回退）');
+    } else {
+      const bundles = duckdb.getJsDelivrBundles();
+      const bundle = await duckdb.selectBundle(bundles);
+      const workerResp = await fetch(bundle.mainWorker!);
+      const workerText = await workerResp.text();
+      worker = new Worker(URL.createObjectURL(new Blob([workerText], { type: 'text/javascript' })));
+      wasmUrl = bundle.mainModule;
+    }
+
+    const logger = new duckdb.ConsoleLogger(duckdb.LogLevel.WARNING);
+    const db = new duckdb.AsyncDuckDB(logger, worker);
+    await db.instantiate(wasmUrl);
+    const conn = await db.connect();
+
+    for (const [viewName, info] of Object.entries(payload.wasm_parquets)) {
+      const buf = b64ToUint8Array(info.parquet_b64);
+      const fname = `${viewName}.parquet`;
+      await db.registerFileBuffer(fname, buf);
+      await conn.query(`CREATE OR REPLACE VIEW "${viewName}" AS SELECT * FROM read_parquet('${fname}')`);
+      this.tableSchemas[viewName] = info.columns;
+    }
+
+    this.db = db;
+    this.conn = conn;
+    this.ready = true;
+  }
+
+  isReady(): boolean {
+    return this.ready && Boolean(this.db);
+  }
+
+  getTableSchemas(): Record<string, string[]> {
+    return this.tableSchemas;
+  }
+
+  async queryWidget(
+    widget: WidgetSpec,
+    activeFilters: Record<string, unknown>,
+  ): Promise<WidgetQueryResult> {
+    if (!this.ready || !this.conn || !widget.query) {
+      return { widget_id: widget.id, kind: 'static', rows: (widget.rows as Array<Record<string, unknown>>) || [] };
+    }
+    const cols = this.tableSchemas[widget.query.view];
+    if (!cols) {
+      return { widget_id: widget.id, error: `Pruned table '${widget.query.view}' missing in WASM bundle` };
+    }
+    const compiled = compileClientSemanticQuery(widget.query, cols, activeFilters, this.dataDate);
+    const connTyped = this.conn as { query: (sql: string) => Promise<{ toArray: () => Array<{ toJSON: () => Record<string, unknown> }>; schema: { fields: Array<{ name: string }> } }> };
+    const table = await connTyped.query(compiled.sql);
+    const rows = table.toArray().map((r) => {
+      const obj = r.toJSON();
+      const normalized: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        normalized[k] = typeof v === 'bigint' ? Number(v) : v;
+      }
+      return normalized;
+    });
+
+    const sparklines: Record<string, Array<Record<string, unknown>>> = {};
+    if (widget.type === 'kpi_strip' && Array.isArray(widget.items)) {
+      for (const item of widget.items as Array<Record<string, unknown>>) {
+        const sv = item.sparkline_view as string | undefined;
+        const sx = item.sparkline_x as string | undefined;
+        const sy = item.sparkline_y as string | undefined;
+        if (sv && sx && sy && this.tableSchemas[sv]) {
+          try {
+            const spCompiled = compileClientSemanticQuery(
+              {
+                view: sv,
+                dimensions: [sx],
+                measures: [{ alias: 'val', op: 'sum', column: sy, round: 2 }],
+                filter_bindings: widget.query.filter_bindings || {},
+                ignore_filters: widget.query.ignore_filters || [],
+                sort: [{ field: sx, direction: 'asc' }],
+                limit: 400,
+              },
+              this.tableSchemas[sv],
+              activeFilters,
+              this.dataDate,
+            );
+            const spRes = await connTyped.query(spCompiled.sql);
+            sparklines[String(item.field)] = spRes
+              .toArray()
+              .map((r) => {
+                const obj = r.toJSON();
+                return { [sx]: obj[sx], val: typeof obj.val === 'bigint' ? Number(obj.val) : obj.val };
+              })
+              .slice(-45);
+          } catch {
+            // Optional sparkline errors fail gracefully
+          }
+        }
+      }
+    }
+
+    return {
+      widget_id: widget.id,
+      kind: 'query',
+      view: widget.query.view,
+      columns: table.schema.fields.map((f) => f.name),
+      rows,
+      row_count: rows.length,
+      compiled_sql: compiled.sql,
+      applied_filters: compiled.appliedFilters,
+      sparklines,
+    };
+  }
+}

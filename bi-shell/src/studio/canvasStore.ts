@@ -1,0 +1,391 @@
+import { create } from 'zustand';
+import { apiFetch, apiUrl } from '../platform/bridge';
+import { diffFilterKeys, getWidgetFilterDependencies, resolveFilterDefaults } from '../runtime/queryCompiler';
+import type { GlobalFilterSpec, PageSpec, WidgetQueryResult, WidgetSpec } from '../types';
+
+type Filters = Record<string, unknown>;
+type History = { undo?: string; redo?: string; widget_id?: string };
+type Delta = {
+  kind: string;
+  fields?: Partial<PageSpec>;
+  metadata_revision?: string;
+  widget_id: string;
+  refresh: string;
+  action: string;
+  revision: string;
+  order?: string[];
+  group_id?: string;
+};
+type ResponseWidget = { widget: WidgetSpec; revision: string; result?: WidgetQueryResult; group_id?: string };
+type Snapshot = {
+  project_id: string;
+  metadata_revision: string;
+  page: PageSpec | null;
+  revisions: Record<string, string>;
+  change_cursor: number;
+  history: History;
+};
+export type CanvasState = {
+  pid: string;
+  metadataRevision: string;
+  page: PageSpec | null;
+  filters: Filters;
+  results: Record<string, WidgetQueryResult>;
+  revisions: Record<string, string>;
+  loading: Set<string>;
+  errors: Record<string, string>;
+  history: History;
+  cursor: number;
+  selected: string | null;
+  target: string | null;
+  editing: boolean;
+  focus: boolean;
+  notice: string;
+  busy: number;
+  conflict?: { current: WidgetSpec; draft: unknown };
+};
+function empty(): CanvasState {
+  return {
+    pid: '',
+    metadataRevision: '',
+    page: null,
+    filters: {},
+    results: {},
+    revisions: {},
+    loading: new Set(),
+    errors: {},
+    history: {},
+    cursor: 0,
+    selected: null,
+    target: null,
+    editing: false,
+    focus: false,
+    notice: '',
+    busy: 0,
+  };
+}
+export const useCanvas = create<CanvasState>(() => empty());
+const get = useCanvas.getState;
+export const setCanvas = useCanvas.setState;
+export function path(pid: string) {
+  return `/api/projects/${encodeURIComponent(pid)}`;
+}
+export async function request<T>(url: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+  const r = await apiFetch(url, {
+    method,
+    signal,
+    ...(body !== undefined ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok || !data || data.error || data.status === 'error' || data.ok === false)
+    throw Object.assign(new Error(data?.message || data?.detail || data?.error || `HTTP ${r.status}`), {
+      current: data?.details?.current,
+    });
+  return data as T;
+}
+function controls(page: PageSpec | null) {
+  return [
+    ...(page?.global_filters || []),
+    ...Object.values(page?.section_controls || {}).flat(),
+    ...(page?.widgets || []).flatMap((w) => (w.type === 'control_bar' ? (w.controls as GlobalFilterSpec[]) || [] : [])),
+  ];
+}
+export function defaults(page: PageSpec | null) {
+  const filters: Filters = {};
+  for (const c of controls(page)) if (c.default != null) filters[c.id] = c.default;
+  return resolveFilterDefaults(filters, page?.data_date);
+}
+// Keep active choices through page reloads, but not removed controls or stale defaults.
+function reconcileFilters(previous: CanvasState, page: PageSpec | null) {
+  const before = defaults(previous.page),
+    next = defaults(page);
+  for (const c of controls(page))
+    if (c.id in previous.filters && JSON.stringify(previous.filters[c.id]) !== JSON.stringify(before[c.id]))
+      next[c.id] = previous.filters[c.id];
+  return next;
+}
+function resultKey(w: WidgetSpec) {
+  const sparks = Array.isArray(w.items)
+    ? w.items.filter((t) => t?.sparkline_view).map((t) => [t.field, t.sparkline_view, t.sparkline_x, t.sparkline_y])
+    : [];
+  return JSON.stringify([w.query, w.rows, w.slot, w.markdown, w.source, w.type === 'lineage_graph', sparks]);
+}
+export async function checkDisk(pid: string) {
+  const state = get();
+  const token = epoch;
+  const data = await request<{ order: string[]; revisions: Record<string, string>; metadata_revision: string }>(
+    `${path(pid)}/changes/check`,
+  );
+  if (token !== epoch || pid !== get().pid || state.busy || get().busy) return false;
+  const widgets = get().page?.widgets || [];
+  return (
+    data.metadata_revision !== get().metadataRevision ||
+    data.order.length !== widgets.length ||
+    widgets.some((w, i) => data.order[i] !== w.id || get().revisions[w.id] !== data.revisions[w.id])
+  );
+}
+let epoch = 0;
+let changes: EventSource | undefined;
+let bulk: AbortController | undefined;
+const pending = new Map<string, AbortController>();
+function abort(id: string) {
+  pending.get(id)?.abort();
+  pending.delete(id);
+}
+export function clearCanvas() {
+  epoch++;
+  changes?.close();
+  bulk?.abort();
+  for (const id of pending.keys()) abort(id);
+  setCanvas(empty(), true);
+}
+export function initCanvas(s: Snapshot, reload: () => void) {
+  const previous = get();
+  const same = previous.pid === s.project_id;
+  clearCanvas();
+  const token = epoch;
+  const page = s.page;
+  const filters = same ? reconcileFilters(previous, page) : defaults(page);
+  const live = (id: string | null) => (id && page?.widgets.some((w) => w.id === id) ? id : null);
+  setCanvas({
+    pid: s.project_id,
+    metadataRevision: s.metadata_revision,
+    page,
+    filters,
+    revisions: s.revisions || {},
+    history: s.history || {},
+    cursor: s.change_cursor || 0,
+    ...(same
+      ? {
+          selected: live(previous.selected),
+          target: live(previous.target),
+          editing: previous.editing,
+          results: previous.results,
+          focus: previous.focus,
+        }
+      : {}),
+  });
+  changes = new EventSource(apiUrl(`${path(s.project_id)}/changes/stream?after=${s.change_cursor || 0}`));
+  let chain = Promise.resolve();
+  changes.onmessage = (msg) => {
+    const batch = JSON.parse(msg.data);
+    chain = chain
+      .then(async () => {
+        if (epoch !== token) return;
+        if (batch.reset || batch.events.some((e: Delta) => e.kind === 'page')) {
+          reload();
+          return;
+        }
+        for (const ev of batch.events as Delta[]) {
+          if (epoch !== token) return;
+          if (ev.kind === 'display' && ev.metadata_revision) {
+            const page = get().page;
+            if (page) setCanvas({ page: { ...page, ...ev.fields }, metadataRevision: ev.metadata_revision });
+          }
+          if (ev.kind === 'widget' && ev.action === 'deleted') removeLocal(ev.widget_id);
+          else if (ev.kind === 'widget' && get().revisions[ev.widget_id] !== ev.revision) {
+            const item = await request<ResponseWidget>(
+              `${path(s.project_id)}/widgets/${encodeURIComponent(ev.widget_id)}`,
+            );
+            if (epoch !== token) return;
+            install(item);
+          }
+          if (ev.order) sortLocal(ev.order);
+        }
+        setCanvas({ history: batch.history, cursor: batch.cursor });
+      })
+      .catch(() => {
+        if (epoch === token) reload();
+      });
+  };
+  if (page?.widgets.length) {
+    const initial = get().filters;
+    bulk = new AbortController();
+    for (const w of page.widgets) pending.set(w.id, new AbortController());
+    const markers = new Map(pending);
+    setCanvas({ loading: new Set(markers.keys()) });
+    void request<{ results: Record<string, WidgetQueryResult> }>(
+      `${path(s.project_id)}/query_all`,
+      'POST',
+      { active_global_filters: initial },
+      bulk.signal,
+    )
+      .then(({ results }) => {
+        if (epoch !== token) return;
+        const next = { ...get().results },
+          errors = { ...get().errors };
+        for (const [id, marker] of markers) {
+          if (marker.signal.aborted || pending.get(id) !== marker) continue;
+          pending.delete(id);
+          if (results[id]?.error) errors[id] = results[id].error!;
+          else next[id] = results[id];
+        }
+        setCanvas({ results: next, loading: new Set(pending.keys()), errors });
+      })
+      .catch((e) => {
+        if (epoch === token) {
+          for (const [id, m] of markers) if (pending.get(id) === m) abort(id);
+          setCanvas({ notice: e.message, loading: new Set(pending.keys()) });
+        }
+      });
+  }
+}
+function sortLocal(order: string[]) {
+  const { page } = get();
+  if (!page) return;
+  const rank = new Map(order.map((v, i) => [v, i]));
+  setCanvas({
+    page: {
+      ...page,
+      widgets: [...page.widgets].sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity)),
+    },
+  });
+}
+function removeLocal(id: string) {
+  const prev = get();
+  const { page, results, revisions, target, selected, errors } = prev;
+  if (!page) return;
+  abort(id);
+  const r = { ...results },
+    v = { ...revisions },
+    e = { ...errors };
+  delete r[id];
+  delete v[id];
+  delete e[id];
+  setCanvas({
+    page: { ...page, widgets: page.widgets.filter((w) => w.id !== id) },
+    target: target === id ? null : target,
+    selected: selected === id ? null : selected,
+    results: r,
+    revisions: v,
+    errors: e,
+    loading: new Set(pending.keys()),
+  });
+  if (page.widgets.some((w) => w.id === id && w.type === 'control_bar'))
+    applyFilters(reconcileFilters(prev, get().page));
+}
+function install(item: ResponseWidget, submittedFilters?: Filters) {
+  const prev = get();
+  const { page, revisions } = prev;
+  if (!page) return;
+  const { widget: w, revision } = item;
+  const id = w.id;
+  if (revisions[id] === revision) return;
+  const widgets = [...page.widgets];
+  const i = widgets.findIndex((o) => o.id === id);
+  if (i < 0) widgets.push(w);
+  else widgets[i] = w;
+  setCanvas({ page: { ...page, widgets }, revisions: { ...revisions, [id]: revision } });
+  const previous = page.widgets[i];
+  if (w.type === 'control_bar' || previous?.type === 'control_bar') applyFilters(reconcileFilters(prev, get().page));
+  // GET may return a newer version than the triggering SSE event. Compare the
+  // actual specs (including sparkline bindings), not the first event's hint.
+  if (previous && resultKey(previous) === resultKey(w)) return;
+  if (item.result && submittedFilters === get().filters) {
+    abort(id);
+    const errors = { ...get().errors };
+    delete errors[id];
+    setCanvas({ loading: new Set(pending.keys()), errors, results: { ...get().results, [id]: item.result } });
+  } else void refreshWidget(id);
+}
+export async function refreshWidget(id: string) {
+  const { pid, filters, page } = get();
+  if (!page?.widgets.some((w) => w.id === id)) return;
+  abort(id);
+  const ctrl = new AbortController();
+  pending.set(id, ctrl);
+  setCanvas({ loading: new Set(pending.keys()) });
+  try {
+    const data = await request<WidgetQueryResult>(
+      `${path(pid)}/widgets/${encodeURIComponent(id)}/query`,
+      'POST',
+      { active_global_filters: filters },
+      ctrl.signal,
+    );
+    if (ctrl.signal.aborted) return;
+    const errors = { ...get().errors };
+    delete errors[id];
+    setCanvas({ results: { ...get().results, [id]: data }, errors });
+  } catch (e) {
+    if (!ctrl.signal.aborted) setCanvas({ errors: { ...get().errors, [id]: String(e) } });
+  } finally {
+    if (pending.get(id) === ctrl) {
+      pending.delete(id);
+      setCanvas({ loading: new Set(pending.keys()) });
+    }
+  }
+}
+export function applyFilters(next: Filters) {
+  const { page, filters } = get();
+  const keys = diffFilterKeys(filters, next);
+  setCanvas({ filters: next });
+  for (const w of page?.widgets || []) {
+    const deps = getWidgetFilterDependencies(w, [...keys]);
+    if ([...keys].some((k) => deps.has(k))) void refreshWidget(w.id);
+  }
+}
+export function refreshViews(names?: Set<string>) {
+  for (const w of get().page?.widgets || []) {
+    if (!w.query) continue;
+    const views = [
+      w.query.view,
+      ...(w.query.extra_views || []),
+      ...(Array.isArray(w.items) ? w.items : []).map((t) => t?.sparkline_view),
+    ];
+    if (!names || views.some((v) => v && names.has(v))) void refreshWidget(w.id);
+  }
+}
+export async function mutate<T>(route: string, method: string, body?: unknown): Promise<T | undefined> {
+  const token = epoch;
+  const pid = get().pid;
+  setCanvas((s) => ({ busy: s.busy + 1, notice: '' }));
+  try {
+    const data = await request<T>(path(pid) + route, method, body);
+    if (token === epoch) return data;
+  } catch (e) {
+    if (token === epoch) {
+      const err = e as Error & { current?: WidgetSpec };
+      setCanvas({ notice: err.message, ...(err.current ? { conflict: { current: err.current, draft: body } } : {}) });
+    }
+  } finally {
+    if (token === epoch) setCanvas((s) => ({ busy: Math.max(0, s.busy - 1) }));
+  }
+}
+export async function saveWidget(
+  w: WidgetSpec,
+  patch: Record<string, unknown>,
+  replace = false,
+  revision = get().revisions[w.id],
+) {
+  const filters = get().filters;
+  const item = await mutate<ResponseWidget>(`/widgets/${encodeURIComponent(w.id)}`, 'PATCH', {
+    revision,
+    patch,
+    replace,
+    active_global_filters: filters,
+  });
+  if (!item) return false;
+  // Do not revert a newer SSE update that landed before the HTTP response.
+  if (get().revisions[w.id] === revision) install(item, filters);
+  return true;
+}
+export async function insertWidget(spec: Partial<WidgetSpec>) {
+  const filters = get().filters;
+  const res = await mutate<ResponseWidget>('/widgets', 'POST', { spec, active_global_filters: filters });
+  if (res) {
+    if (!get().revisions[res.widget.id]) install(res, filters);
+    setCanvas({ selected: res.widget.id, editing: true });
+    return res.widget;
+  }
+}
+export async function deleteWidget(id: string, revision = get().revisions[id]) {
+  const res = await mutate(`/widgets/${encodeURIComponent(id)}?revision=${revision}`, 'DELETE');
+  if (res && get().revisions[id] === revision) removeLocal(id);
+}
+export async function moveWidget(id: string, target: string, after: boolean) {
+  if (id !== target)
+    await mutate('/widgets/reorder', 'POST', { widget_id: id, revision: get().revisions[id], target, after });
+}
+export async function restore(redo = false, group?: string) {
+  await mutate(`/changes/${redo ? 'redo' : 'undo'}`, 'POST', { group_id: group });
+}

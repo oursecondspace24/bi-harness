@@ -1,0 +1,1163 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { apiFetch, apiUrl } from '../platform/bridge';
+import type { AgentJobSummary, ContextUsage, PublicLLMStatus } from '../types';
+import { IconArrowUp, IconClose, IconPlus, IconStop } from '../components/Icons';
+
+import { Message, Handoff, useMentions } from './AgentExtras';
+import { request, restore, setCanvas, useCanvas } from './canvasStore';
+interface ToolStepView {
+  tool: string;
+  category: string;
+  status: 'running' | 'waiting_approval' | 'ok' | 'error';
+  argsPreview?: string;
+  resultPreview?: string;
+  images?: Array<{ asset_id: string; filename: string; url: string }>;
+  tables?: Array<{ title: string; columns: string[]; rows: Array<Record<string, unknown>>; row_count: number }>;
+}
+
+interface ApprovalRequestView {
+  approval_id: string;
+  tool_name: string;
+  category: string;
+  summary: string;
+  diff_preview: string;
+}
+
+interface GrillPromptView {
+  prompt_id: string;
+  question: string;
+  options: string[];
+  allow_multi?: boolean;
+  context_note?: string;
+}
+
+interface PlanPromptView {
+  prompt_id: string;
+  title: string;
+  summary?: string;
+  steps: string[];
+  affected_files?: string[];
+  verification_items?: string[];
+}
+
+interface GoalChecklistItem {
+  id: string;
+  title: string;
+  status: 'pending' | 'in_progress' | 'done';
+  note?: string;
+}
+
+interface BtwCardView {
+  id: string;
+  question: string;
+  answer: string;
+  model?: string;
+  loading?: boolean;
+}
+
+interface ChatMsg {
+  target_widget_id?: string;
+  change_group?: string;
+  role: string;
+  kind?: string;
+  content: string;
+  command_mode?: string;
+  image_ids?: string[];
+  tool_calls?: Array<{ tool: string; error?: boolean; result_preview?: string }>;
+  at?: string;
+}
+
+const SLASH_COMMANDS = [
+  { cmd: '/plan', label: '/plan', desc: '只读分析并生成实施计划卡，批准后再修改' },
+  { cmd: '/grill-me', label: '/grill-me', desc: '逐题点选交互式对齐口径与设计决策' },
+  { cmd: '/goal', label: '/goal', desc: '高步数（25 步）自主闭环执行并自我核验' },
+  { cmd: '/btw', label: '/btw', desc: '不污染主上下文、不中断任务的旁路快问' },
+  { cmd: '/compact', label: '/compact', desc: '摘要压缩早期对话并归档原文释放上下文' },
+];
+
+interface StreamingChatPanelProps {
+  projectId: string;
+  chatHistory: ChatMsg[];
+  contextUsage: ContextUsage | null;
+  activeJob: AgentJobSummary | null;
+  permissionMode: 'strict' | 'auto_write' | 'auto_all';
+  llmStatus: PublicLLMStatus | null;
+  availableModels: Array<{ id: string; label: string }>;
+  draftPrompt?: string | null;
+  onConsumeDraftPrompt?: () => void;
+  onChangePermissionMode: (mode: 'strict' | 'auto_write' | 'auto_all') => void;
+  onQuickSwitchModel: (modelId: string) => void;
+  onOpenLlmSettings: () => void;
+  onLiveCanvasRefresh: (targets: string[], toolName?: string) => void;
+  onTurnFinished: () => void;
+}
+
+function ContextRing({
+  usage,
+  busy,
+  onCompactClick,
+}: {
+  usage: ContextUsage | null;
+  busy: boolean;
+  onCompactClick: () => void;
+}) {
+  const pct = Math.max(0, Math.min(100, usage?.usage_pct ?? 4));
+  const r = 7;
+  const c = 2 * Math.PI * r;
+  const dash = c - (pct / 100) * c;
+  const strokeColor = pct >= 75 ? '#c2410c' : pct >= 50 ? '#b45309' : '#52525b';
+  const titleText = usage
+    ? `上下文占用 ${pct.toFixed(1)}%（约 ${usage.used_tokens.toLocaleString()} / ${usage.max_tokens.toLocaleString()} tokens · 满 ${usage.auto_compact_threshold}% 自动压缩）。点击立即 /compact`
+    : '上下文窗口占比（点击手动 /compact 压缩）';
+
+  return (
+    <button
+      type="button"
+      className="cdx-ctx-ring-btn"
+      title={titleText}
+      aria-label={`上下文占比 ${pct.toFixed(0)}%，点击压缩`}
+      disabled={busy}
+      onClick={onCompactClick}
+    >
+      <svg width="18" height="18" viewBox="0 0 18 18">
+        <circle cx="9" cy="9" r={r} fill="none" stroke="#e4e4e7" strokeWidth="2.2" />
+        <circle
+          cx="9"
+          cy="9"
+          r={r}
+          fill="none"
+          stroke={strokeColor}
+          strokeWidth="2.2"
+          strokeDasharray={c}
+          strokeDashoffset={dash}
+          strokeLinecap="round"
+          transform="rotate(-90 9 9)"
+        />
+      </svg>
+    </button>
+  );
+}
+
+export function StreamingChatPanel({
+  projectId,
+  chatHistory,
+  contextUsage,
+  activeJob,
+  permissionMode,
+  llmStatus,
+  availableModels,
+  draftPrompt,
+  onConsumeDraftPrompt,
+  onChangePermissionMode,
+  onQuickSwitchModel,
+  onOpenLlmSettings,
+  onLiveCanvasRefresh,
+  onTurnFinished,
+}: StreamingChatPanelProps) {
+  const [input, setInput] = useState('');
+  const [source, setSource] = useState('builtin');
+  const [handoff, setHandoff] = useState('');
+  const [starting, setStarting] = useState(false);
+  const { widgets, target, editor, moveCursor, key, popup } = useMentions(input, setInput);
+  const alive = useRef(false);
+  const ended = useRef<string | null>(null);
+  const seq = useRef(0);
+  const lastJob = useRef('');
+  const retry = useRef(0);
+  const [attempt, reconnect] = useState(0);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      abortRef.current?.abort();
+      clearTimeout(retry.current);
+    };
+  }, []);
+  const [streaming, setStreaming] = useState(false);
+  const [statusLine, setStatusLine] = useState<string | null>(null);
+  const [liveAssistantText, setLiveAssistantText] = useState('');
+  const [liveTools, setLiveTools] = useState<ToolStepView[]>([]);
+  const [pendingApproval, setPendingApproval] = useState<ApprovalRequestView | null>(null);
+  const [rejectFeedback, setRejectFeedback] = useState('');
+  const [pendingGrill, setPendingGrill] = useState<GrillPromptView | null>(null);
+  const [grillCustomText, setGrillCustomText] = useState('');
+  const [grillMultiSel, setGrillMultiSel] = useState<string[]>([]);
+  const [pendingPlan, setPendingPlan] = useState<PlanPromptView | null>(null);
+  const [planFeedback, setPlanFeedback] = useState('');
+  const [goalItems, setGoalItems] = useState<GoalChecklistItem[]>([]);
+  const [btwCards, setBtwCards] = useState<BtwCardView[]>([]);
+  const [liveUsage, setLiveUsage] = useState<ContextUsage | null>(contextUsage);
+  const [compactNotice, setCompactNotice] = useState<string | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [liveCanvasBadge, setLiveCanvasBadge] = useState<string | null>(null);
+  const [attachedImageIds, setAttachedImageIds] = useState<string[]>([]);
+  const [slashIdx, setSlashIdx] = useState(0);
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const attachedJobIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setLiveUsage(contextUsage);
+  }, [contextUsage]);
+
+  useEffect(() => {
+    if (draftPrompt) {
+      setInput(draftPrompt);
+      onConsumeDraftPrompt?.();
+    }
+  }, [draftPrompt, onConsumeDraftPrompt]);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [chatHistory, liveAssistantText, liveTools, pendingApproval, pendingGrill, pendingPlan, goalItems, btwCards]);
+
+  // Detach cleanly when switching workbenches (NEVER cancels backend job!)
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    attachedJobIdRef.current = null;
+    setStreaming(false);
+    setStatusLine(null);
+    setLiveAssistantText('');
+    setLiveTools([]);
+    setPendingApproval(null);
+    setPendingGrill(null);
+    setPendingPlan(null);
+    setGoalItems([]);
+    setLiveCanvasBadge(null);
+    setCompactNotice(null);
+  }, [projectId]);
+
+  const attachToJobStream = useCallback(
+    async (pid: string, jobId: string) => {
+      if (!alive.current || ended.current === jobId || attachedJobIdRef.current === jobId) return;
+      abortRef.current?.abort();
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+      attachedJobIdRef.current = jobId;
+
+      setStreaming(true);
+      if (lastJob.current !== jobId) {
+        lastJob.current = jobId;
+        seq.current = 0;
+        setHandoff('');
+        setLiveAssistantText('');
+        setLiveTools([]);
+        setPendingApproval(null);
+        setPendingGrill(null);
+        setPendingPlan(null);
+        setStatusLine('正在同步后台任务…');
+      }
+
+      try {
+        const resp = await apiFetch(
+          `/api/projects/${encodeURIComponent(pid)}/agent/stream?after_seq=${seq.current}&job_id=${encodeURIComponent(jobId)}`,
+          {
+            method: 'GET',
+            signal: ctrl.signal,
+          },
+        );
+        if (resp.status === 409) {
+          ended.current = jobId;
+          setStreaming(false);
+          onTurnFinished();
+          return;
+        }
+        if (!resp.ok || !resp.body) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split('\n\n');
+          buf = frames.pop() || '';
+          for (const frame of frames) {
+            const dataLine = frame
+              .split('\n')
+              .filter((l) => l.startsWith('data:'))
+              .map((l) => l.slice(5).trim())
+              .join('');
+            if (!dataLine) continue;
+            let ev: Record<string, unknown>;
+            try {
+              ev = JSON.parse(dataLine);
+            } catch {
+              continue;
+            }
+            if (ctrl.signal.aborted || ev.job_id !== jobId || Number(ev.seq) <= seq.current) continue;
+            if (Number(ev.seq) !== seq.current + 1) throw Error('需要补发事件');
+            seq.current = Number(ev.seq);
+            const et = String(ev.type || '');
+            if (et === 'handoff') {
+              setHandoff(jobId);
+              setStatusLine('等待外部 Agent 领取');
+              continue;
+            }
+            if (et === 'status') {
+              setStatusLine(String(ev.message || ''));
+            } else if (et === 'context_usage' && ev.usage) {
+              setLiveUsage(ev.usage as ContextUsage);
+            } else if (et === 'context_compacted') {
+              setCompactNotice(`已自动压缩上下文：归档 ${ev.archived_count} 条早期消息，节省 ${ev.saved_pct}% token`);
+            } else if (et === 'assistant_delta') {
+              setLiveAssistantText((prev) => prev + String(ev.delta || ''));
+            } else if (et === 'tool_start') {
+              setLiveTools((prev) => [
+                ...prev,
+                {
+                  tool: String(ev.tool || ''),
+                  category: String(ev.category || 'read'),
+                  status: 'running',
+                  argsPreview: String(ev.args_preview || ''),
+                },
+              ]);
+            } else if (et === 'approval_required') {
+              const apr = ev.approval as ApprovalRequestView;
+              setPendingApproval(apr);
+              setStatusLine(`等待审批：${apr.summary}`);
+              setLiveTools((prev) =>
+                prev.map((t, i) => (i === prev.length - 1 ? { ...t, status: 'waiting_approval' } : t)),
+              );
+            } else if (et === 'approval_resolved') {
+              setPendingApproval(null);
+              setStatusLine('审批完成，继续执行...');
+            } else if (et === 'grill_question') {
+              setPendingGrill({
+                prompt_id: String(ev.prompt_id || ''),
+                question: String(ev.question || ''),
+                options: Array.isArray(ev.options) ? ev.options.map(String) : [],
+                allow_multi: Boolean(ev.allow_multi),
+                context_note: String(ev.context_note || ''),
+              });
+              setGrillCustomText('');
+              setGrillMultiSel([]);
+              setStatusLine('等待你的选项确认 (/grill-me)...');
+            } else if (et === 'plan_approval' || et === 'plan_card') {
+              setPendingPlan({
+                prompt_id: String(ev.prompt_id || ''),
+                title: String(ev.title || '实施计划'),
+                summary: String(ev.summary || ''),
+                steps: Array.isArray(ev.steps) ? ev.steps.map(String) : [],
+                affected_files: Array.isArray(ev.affected_files) ? ev.affected_files.map(String) : [],
+                verification_items: Array.isArray(ev.verification_items) ? ev.verification_items.map(String) : [],
+              });
+              setPlanFeedback('');
+              setStatusLine('计划已生成，等待你批准执行 (/plan)...');
+            } else if (et === 'user_prompt_resolved') {
+              setPendingGrill(null);
+              setPendingPlan(null);
+              setStatusLine('收到回复，继续执行...');
+            } else if (et === 'goal_checklist') {
+              setGoalItems((ev.items as GoalChecklistItem[]) || []);
+            } else if (et === 'tool_result') {
+              const ok = Boolean(ev.ok);
+              setLiveTools((prev) =>
+                prev.map((t, i) =>
+                  i === prev.length - 1
+                    ? {
+                        ...t,
+                        status: ok ? 'ok' : 'error',
+                        resultPreview: String(ev.preview || ''),
+                        images: (ev.images as ToolStepView['images']) || [],
+                        tables: (ev.tables as ToolStepView['tables']) || [],
+                      }
+                    : t,
+                ),
+              );
+            } else if (et === 'canvas_refresh') {
+              const targets = (ev.targets as string[]) || [];
+              const toolName = String(ev.tool || '');
+              setLiveCanvasBadge(`已实时同步：${targets.join(' / ')} (${toolName})`);
+              onLiveCanvasRefresh(targets, toolName);
+            } else if (et === 'done' || et === 'cancelled') {
+              setStatusLine(null);
+              ended.current = jobId;
+              setHandoff('');
+              setStreaming(false);
+              setPendingApproval(null);
+              setPendingGrill(null);
+              setPendingPlan(null);
+              setLiveAssistantText('');
+              setLiveTools([]);
+              attachedJobIdRef.current = null;
+              onTurnFinished();
+              return;
+            }
+          }
+        }
+      } catch (e) {
+        if (ctrl.signal.aborted) return;
+      } finally {
+        if (abortRef.current === ctrl) {
+          attachedJobIdRef.current = null;
+          if (!ctrl.signal.aborted && ended.current !== jobId) {
+            setStatusLine('连接中断，正在续传…');
+            retry.current = window.setTimeout(() => {
+              if (alive.current) reconnect((i) => i + 1);
+            }, 1000);
+          }
+        }
+      }
+    },
+    [onLiveCanvasRefresh, onTurnFinished],
+  );
+
+  // Auto re-attach if switching back to a workbench with a running background job!
+  useEffect(() => {
+    if (
+      activeJob &&
+      activeJob.project_id === projectId &&
+      (activeJob.status === 'running' || activeJob.status === 'waiting_approval' || activeJob.status === 'waiting_user')
+    ) {
+      void attachToJobStream(projectId, activeJob.job_id);
+    }
+    if (
+      attempt &&
+      lastJob.current &&
+      lastJob.current !== ended.current &&
+      (!activeJob || lastJob.current === activeJob.job_id)
+    )
+      void attachToJobStream(projectId, lastJob.current);
+  }, [activeJob?.job_id, activeJob?.status, projectId, attempt]);
+
+  const slashSuggestions = useMemo(() => {
+    const t = input.trimStart();
+    if (!t.startsWith('/') || t.includes(' ')) return [];
+    const q = t.toLowerCase();
+    return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
+  }, [input]);
+
+  const handleUploadImageFile = async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file, file.name || `paste_${Date.now()}.png`);
+    fd.append('tag', target ? 'patch_ref' : 'style_ref');
+    try {
+      const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/assets/upload`, {
+        method: 'POST',
+        body: fd,
+      });
+      if (!r.ok) throw Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      if (d.asset?.asset_id) setAttachedImageIds((prev) => [...prev, d.asset.asset_id]);
+    } catch (e) {
+      setCompactNotice(`附件上传失败：${String(e)}`);
+    }
+  };
+
+  const handlePasteImage = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgItem = items.find((i) => i.type.startsWith('image/'));
+    if (!imgItem) return;
+    const file = imgItem.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    await handleUploadImageFile(file);
+  };
+
+  const handleCompact = async (focusNote = '') => {
+    setCompacting(true);
+    setCompactNotice(null);
+    try {
+      const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/chat/compact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ focus_note: focusNote }),
+      });
+      const d = await r.json();
+      if (d.usage) setLiveUsage(d.usage);
+      if (d.status === 'ok') {
+        setCompactNotice(
+          `已压缩 ${d.archived_count} 条历史消息（节省 ${d.saved_pct}% token，归档至 .bih/chat_archive.jsonl）`,
+        );
+        onTurnFinished();
+      } else {
+        setCompactNotice(d.message || '当前历史较短，无需压缩');
+      }
+    } finally {
+      setCompacting(false);
+    }
+  };
+
+  const handleBtwQuestion = async (question: string) => {
+    const cid = `btw_${Date.now()}`;
+    setBtwCards((prev) => [...prev, { id: cid, question, answer: '', loading: true }]);
+    try {
+      const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/chat/btw`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question }),
+      });
+      const d = await r.json();
+      setBtwCards((prev) =>
+        prev.map((c) =>
+          c.id === cid ? { ...c, answer: d.answer || '（无回答）', model: d.model, loading: false } : c,
+        ),
+      );
+    } catch (e) {
+      setBtwCards((prev) =>
+        prev.map((c) =>
+          c.id === cid
+            ? { ...c, answer: `旁路请求失败：${e instanceof Error ? e.message : String(e)}`, loading: false }
+            : c,
+        ),
+      );
+    }
+  };
+
+  const handleSend = async () => {
+    const text = input.trim();
+    if (!text) return;
+
+    // 1. `/btw` works EVEN WHILE main Agent job is running, and never pollutes chat_history!
+    if (/^\/btw(\s+|$)/i.test(text)) {
+      const q = text.replace(/^\/btw\s*/i, '').trim();
+      if (!q) return;
+      setInput('');
+      await handleBtwQuestion(q);
+      return;
+    }
+
+    // 2. `/compact` triggers instant context compaction
+    if (/^\/compact(\s+|$)/i.test(text)) {
+      const focus = text.replace(/^\/compact\s*/i, '').trim();
+      setInput('');
+      await handleCompact(focus);
+      return;
+    }
+
+    if (streaming || starting) return;
+    if (/(^|\s)@[^@\n]*$/u.test(text)) {
+      setCompactNotice('请从 @ 列表选择组件，或删除未完成的引用。');
+      return;
+    }
+    if (source === 'external' && !target) {
+      setCompactNotice('请先输入 @ 选择一个看板组件。');
+      return;
+    }
+    setStarting(true);
+    setCompactNotice(null);
+    setLiveCanvasBadge(null);
+    setGoalItems([]);
+    const imgIds = [...attachedImageIds];
+
+    try {
+      const resp = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/agent/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: text,
+          source,
+          target_widget_id: target?.id,
+          revision: target ? useCanvas.getState().revisions[target.id] : undefined,
+          active_global_filters: useCanvas.getState().filters,
+          image_ids: imgIds,
+          permission_mode: permissionMode,
+          mode: 'full',
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || data.error) {
+        setCompactNotice(data.message || data.detail || `启动失败 (HTTP ${resp.status})`);
+        return;
+      }
+      if (!alive.current) return;
+      setInput((prev) => (prev.trim() === text ? '' : prev));
+      setAttachedImageIds((prev) => prev.filter((id) => !imgIds.includes(id)));
+      setStarting(false);
+      onTurnFinished(); // refresh history to show persisted user turn immediately
+      await attachToJobStream(projectId, data.job.job_id);
+    } catch (e) {
+      setCompactNotice(`启动后台任务异常：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const posting = useRef(false);
+  async function submit(url: string, body: unknown, done: () => void) {
+    if (posting.current) return;
+    posting.current = true;
+    try {
+      await request(url, 'POST', body);
+      done();
+    } catch (e) {
+      setCompactNotice(`提交失败，已保留内容：${String(e)}`);
+    } finally {
+      posting.current = false;
+    }
+  }
+  const root = `/api/projects/${encodeURIComponent(projectId)}/agent`;
+  const handleCancelJob = () => submit(root + '/cancel', {}, () => setStatusLine('正在停止…'));
+  const handleResolveApproval = (decision: string) => {
+    if (!pendingApproval) return;
+    const id = pendingApproval.approval_id;
+    return submit(`/api/approvals/${encodeURIComponent(id)}`, { decision, feedback: rejectFeedback.trim() }, () => {
+      setPendingApproval((p) => (p?.approval_id === id ? null : p));
+      setRejectFeedback('');
+    });
+  };
+  const handleSubmitGrill = (selected: string | string[]) => {
+    if (!pendingGrill) return;
+    const prompt_id = pendingGrill.prompt_id;
+    return submit(
+      root + '/answer',
+      { prompt_id, answer: { selected, custom: grillCustomText.trim() || undefined } },
+      () => setPendingGrill((p) => (p?.prompt_id === prompt_id ? null : p)),
+    );
+  };
+  const handleSubmitPlan = (approved: boolean) => {
+    if (!pendingPlan) return;
+    const prompt_id = pendingPlan.prompt_id;
+    return submit(root + '/answer', { prompt_id, answer: { approved, note: planFeedback.trim() } }, () =>
+      setPendingPlan((p) => (p?.prompt_id === prompt_id ? null : p)),
+    );
+  };
+
+  const shortModelLabel = (id: string) => {
+    const found = availableModels.find((m) => m.id === id);
+    return (found?.label || id || '未选模型').replace(/-local-proxy$/, ' · oneapi');
+  };
+
+  const completedGoals = goalItems.filter((g) => g.status === 'done').length;
+
+  return (
+    <div className="cdx-agent-panel" aria-label="Agent 协作面板">
+      {handoff && streaming && <Handoff projectId={projectId} ticket={handoff} />}
+      {liveCanvasBadge && <div className="cdx-sync-banner">{liveCanvasBadge}</div>}
+      {compactNotice && (
+        <div className="cdx-sync-banner" style={{ justifyContent: 'space-between' }}>
+          <span>{compactNotice}</span>
+          <button type="button" className="cdx-icon-ghost" onClick={() => setCompactNotice(null)}>
+            <IconClose size={12} />
+          </button>
+        </div>
+      )}
+
+      {/* Goal Mode Live Checklist Bar */}
+      {goalItems.length > 0 && (
+        <div className="cdx-goal-card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', fontWeight: 600 }}>
+            <span>/goal 自主任务清单</span>
+            <span className="tabular">
+              {completedGoals}/{goalItems.length} 已完成
+            </span>
+          </div>
+          <div className="cdx-goal-list">
+            {goalItems.map((it) => (
+              <div key={it.id} className={`cdx-goal-row ${it.status}`}>
+                <span>{it.status === 'done' ? '✓' : it.status === 'in_progress' ? '●' : '○'}</span>
+                <span>{it.title}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Floating Isolated /btw Side Answer Cards */}
+      {btwCards.length > 0 && (
+        <div className="cdx-btw-stack">
+          {btwCards.map((c) => (
+            <div key={c.id} className="cdx-btw-card">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                <span className="cdx-btw-tag">/btw 旁路快问 · 不写入主上下文</span>
+                <button
+                  type="button"
+                  className="cdx-icon-ghost"
+                  aria-label="关闭旁路回答"
+                  onClick={() => setBtwCards((prev) => prev.filter((x) => x.id !== c.id))}
+                >
+                  <IconClose size={12} />
+                </button>
+              </div>
+              <div style={{ fontSize: '12px', fontWeight: 600, marginTop: '4px', color: '#18181b' }}>{c.question}</div>
+              <div
+                style={{
+                  fontSize: '12px',
+                  color: '#3f3f46',
+                  marginTop: '4px',
+                  whiteSpace: 'pre-wrap',
+                  lineHeight: 1.5,
+                }}
+              >
+                {c.loading ? '思考中...' : c.answer}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Scrollable Conversation History (ONLY this inner feed scrolls!) */}
+      <div className="cdx-chat-scroll" ref={scrollRef}>
+        {chatHistory.length === 0 && !streaming && (
+          <div className="cdx-chat-welcome">
+            <div style={{ fontSize: '13.5px', fontWeight: 600, color: '#18181b', marginBottom: '6px' }}>
+              从一个问题开始
+            </div>
+            <p style={{ margin: '0 0 10px', fontSize: '12px', color: '#71717a', lineHeight: 1.6 }}>
+              描述你的分析目标，或输入 @ 引用看板组件。
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+              {[
+                '/plan 梳理当前目录数据并规划经营看板架构',
+                '/grill-me 对齐当前业务核心指标口径与筛选维度',
+                '检查现有数据的质量和异常分布',
+              ].map((q) => (
+                <button key={q} type="button" className="cdx-prompt-chip" onClick={() => setInput(q)}>
+                  {q}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {chatHistory.map((m, idx) => {
+          if (m.kind === 'compacted_summary') {
+            return (
+              <details key={idx} className="cdx-compact-divider">
+                <summary>历史上下文已压缩摘要（点击展开）</summary>
+                <div className="cdx-compact-body">{m.content.replace(/<\/?compacted_summary>/g, '').trim()}</div>
+              </details>
+            );
+          }
+          return (
+            <div key={idx} className={`cdx-msg cdx-msg-${m.role}`}>
+              {m.role === 'user' && m.command_mode && m.command_mode !== 'normal' && (
+                <span className="cdx-cmd-pill">/{m.command_mode === 'grill' ? 'grill-me' : m.command_mode}</span>
+              )}
+              {m.target_widget_id && (
+                <div className="mention-tag">
+                  @ {widgets?.find((w) => w.id === m.target_widget_id)?.title || m.target_widget_id}
+                </div>
+              )}
+              {m.role === 'assistant' ? <Message value={m.content} /> : <div className="cdx-msg-body">{m.content}</div>}
+              {m.change_group && (
+                <button className="cdx-link-btn" onClick={() => void restore(false, m.change_group)}>
+                  撤销本轮修改
+                </button>
+              )}
+              {m.tool_calls && m.tool_calls.length > 0 && (
+                <div className="cdx-tool-pills">
+                  {m.tool_calls.map((tc, ti) => (
+                    <span key={ti} className={`cdx-tool-pill ${tc.error ? 'err' : ''}`}>
+                      {tc.error ? '✗' : '✓'} {tc.tool}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {/* Active Live Streaming Turn */}
+        {streaming && (
+          <div className="cdx-msg cdx-msg-assistant cdx-msg-live">
+            {statusLine && <div className="cdx-live-status">{statusLine}</div>}
+
+            {liveTools.length > 0 && (
+              <details open className="tool-feed">
+                <summary>执行过程 · {liveTools.length}</summary>
+                {liveTools.map((t, i) => (
+                  <div key={i} className="cdx-tool-step">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px' }}>
+                      <strong>
+                        {t.status === 'running'
+                          ? '⋯'
+                          : t.status === 'waiting_approval'
+                            ? '!'
+                            : t.status === 'ok'
+                              ? '✓'
+                              : '✗'}{' '}
+                        {t.tool}
+                      </strong>
+                      <span style={{ color: '#71717a' }}>{t.category}</span>
+                    </div>
+                    {t.tables?.map((table, idx) => (
+                      <details key={idx}>
+                        <summary>
+                          {table.title} · {table.row_count} 行
+                        </summary>
+                        <div style={{ overflow: 'auto' }}>
+                          <table>
+                            <thead>
+                              <tr>
+                                {table.columns.map((c) => (
+                                  <th key={c}>{c}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {table.rows.slice(0, 20).map((r, i) => (
+                                <tr key={i}>
+                                  {table.columns.map((c) => (
+                                    <td key={c}>{String(r[c] ?? '—')}</td>
+                                  ))}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </details>
+                    ))}
+                    {t.resultPreview && <div className="cdx-tool-preview">{t.resultPreview}</div>}
+                    {t.images && t.images.length > 0 && (
+                      <div style={{ display: 'flex', gap: '6px', marginTop: '6px', flexWrap: 'wrap' }}>
+                        {t.images.map((im) => (
+                          <img
+                            key={im.asset_id}
+                            src={apiUrl(im.url)}
+                            alt={im.filename}
+                            style={{
+                              maxWidth: '100%',
+                              maxHeight: '150px',
+                              borderRadius: '8px',
+                              border: '1px solid #e4e4e7',
+                            }}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </details>
+            )}
+
+            {/* HITL Tool Approval Card */}
+            {pendingApproval && (
+              <div className="cdx-interactive-card warn">
+                <div style={{ fontWeight: 600, fontSize: '12px', color: '#9a3412' }}>
+                  待审批 · {pendingApproval.summary}
+                </div>
+                {pendingApproval.diff_preview && <pre className="cdx-diff-pre">{pendingApproval.diff_preview}</pre>}
+                <input
+                  type="text"
+                  className="cdx-input"
+                  style={{ fontSize: '11.5px', padding: '5px 8px' }}
+                  placeholder="可选：若拒绝，写明修改意见"
+                  value={rejectFeedback}
+                  onChange={(e) => setRejectFeedback(e.target.value)}
+                />
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="cdx-btn cdx-btn-dark cdx-btn-sm"
+                    onClick={() => void handleResolveApproval('allow_once')}
+                  >
+                    允许一次
+                  </button>
+                  <button
+                    type="button"
+                    className="cdx-btn cdx-btn-sm"
+                    onClick={() => void handleResolveApproval('allow_category_session')}
+                  >
+                    本会话同类放行
+                  </button>
+                  <button
+                    type="button"
+                    className="cdx-btn cdx-btn-sm"
+                    onClick={() => void handleResolveApproval('reject')}
+                  >
+                    拒绝
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Interactive /grill-me Clickable Option Card */}
+            {pendingGrill && (
+              <div className="cdx-interactive-card">
+                <div className="cdx-btw-tag">/grill-me 口径确认</div>
+                <div style={{ fontWeight: 600, fontSize: '12.5px', color: '#18181b' }}>{pendingGrill.question}</div>
+                {pendingGrill.context_note && (
+                  <div style={{ fontSize: '11.5px', color: '#71717a' }}>{pendingGrill.context_note}</div>
+                )}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                  {pendingGrill.options.map((opt) => {
+                    const selected = grillMultiSel.includes(opt);
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        className={`cdx-choice-btn ${selected ? 'selected' : ''}`}
+                        onClick={() => {
+                          if (pendingGrill.allow_multi) {
+                            setGrillMultiSel((prev) =>
+                              prev.includes(opt) ? prev.filter((x) => x !== opt) : [...prev, opt],
+                            );
+                          } else {
+                            void handleSubmitGrill(opt);
+                          }
+                        }}
+                      >
+                        {opt}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <input
+                    type="text"
+                    className="cdx-input"
+                    style={{ flex: 1, fontSize: '11.5px', padding: '5px 8px' }}
+                    placeholder="或输入自定义补充..."
+                    value={grillCustomText}
+                    onChange={(e) => setGrillCustomText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Enter' && (grillCustomText.trim() || grillMultiSel.length > 0)) {
+                        e.preventDefault();
+                        void handleSubmitGrill(pendingGrill.allow_multi ? grillMultiSel : grillCustomText.trim());
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="cdx-btn cdx-btn-dark cdx-btn-sm"
+                    disabled={!grillCustomText.trim() && grillMultiSel.length === 0}
+                    onClick={() =>
+                      void handleSubmitGrill(pendingGrill.allow_multi ? grillMultiSel : grillCustomText.trim())
+                    }
+                  >
+                    提交
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Interactive /plan Approval Gate Card */}
+            {pendingPlan && (
+              <div className="cdx-interactive-card">
+                <div className="cdx-btw-tag">/plan 实施计划 · 待批准</div>
+                <div style={{ fontWeight: 600, fontSize: '13px', color: '#18181b' }}>{pendingPlan.title}</div>
+                {pendingPlan.summary && <div style={{ fontSize: '12px', color: '#52525b' }}>{pendingPlan.summary}</div>}
+                <ol
+                  style={{ margin: '4px 0', paddingLeft: '18px', fontSize: '12px', color: '#27272a', lineHeight: 1.55 }}
+                >
+                  {pendingPlan.steps.map((s, i) => (
+                    <li key={i}>{s}</li>
+                  ))}
+                </ol>
+                {pendingPlan.affected_files && pendingPlan.affected_files.length > 0 && (
+                  <div style={{ fontSize: '11px', color: '#71717a' }}>
+                    涉及文件：{pendingPlan.affected_files.join('、')}
+                  </div>
+                )}
+                <input
+                  type="text"
+                  className="cdx-input"
+                  style={{ fontSize: '11.5px', padding: '5px 8px' }}
+                  placeholder="可选：补充要求或修改意见"
+                  value={planFeedback}
+                  onChange={(e) => setPlanFeedback(e.target.value)}
+                />
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button
+                    type="button"
+                    className="cdx-btn cdx-btn-dark cdx-btn-sm"
+                    onClick={() => void handleSubmitPlan(true)}
+                  >
+                    批准并执行
+                  </button>
+                  <button type="button" className="cdx-btn cdx-btn-sm" onClick={() => void handleSubmitPlan(false)}>
+                    调整计划
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="cdx-msg-body">{liveAssistantText}</div>
+          </div>
+        )}
+      </div>
+
+      {/* Codex-Style Rounded Pill Composer (Matches Reference Screenshot 1!) */}
+      <div className="cdx-composer-wrap">
+        {popup}
+        {!popup && slashSuggestions.length > 0 && (
+          <div className="cdx-slash-menu" role="listbox" aria-label="Harness 快捷指令">
+            {slashSuggestions.map((item, idx) => (
+              <button
+                key={item.cmd}
+                type="button"
+                className={`cdx-slash-item ${idx === slashIdx ? 'active' : ''}`}
+                onClick={() => {
+                  setInput(`${item.cmd} `);
+                  setSlashIdx(0);
+                }}
+              >
+                <code>{item.label}</code>
+                <span>{item.desc}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {attachedImageIds.length > 0 && (
+          <div className="cdx-attach-bar">
+            已附带 {attachedImageIds.length} 张参考图
+            <button type="button" className="cdx-link-btn" onClick={() => setAttachedImageIds([])}>
+              清空
+            </button>
+          </div>
+        )}
+
+        <div className="cdx-composer-box">
+          {target && (
+            <button className="mention-tag" onClick={() => setCanvas({ target: null })} title="解除引用">
+              @ {target.title}　×
+            </button>
+          )}
+          <textarea
+            ref={editor}
+            onSelect={(e) => moveCursor(e.currentTarget.selectionStart)}
+            className="cdx-composer-input"
+            rows={2}
+            placeholder={
+              streaming ? '后台运行中 · 可输入 /btw <问题> 随时旁路快问...' : '输入问题，@ 引用组件，/ 使用指令'
+            }
+            value={input}
+            onChange={(e) => {
+              moveCursor(e.target.selectionStart);
+              setInput(e.target.value);
+              setSlashIdx(0);
+            }}
+            onPaste={(e) => void handlePasteImage(e)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || key(e)) return;
+              if (slashSuggestions.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setSlashIdx((i) => (i + 1) % slashSuggestions.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setSlashIdx((i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length);
+                  return;
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                  e.preventDefault();
+                  setInput(`${slashSuggestions[slashIdx].cmd} `);
+                  return;
+                }
+              }
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void handleSend();
+              }
+            }}
+          />
+
+          <div className="agent-source">
+            <button
+              onClick={() => {
+                setInput((v) => v + '@');
+                moveCursor(input.length + 1);
+                editor.current?.focus();
+              }}
+              title="引用组件"
+            >
+              @
+            </button>
+            <select
+              value={source}
+              aria-label="执行来源"
+              disabled={streaming}
+              onChange={(e) => setSource(e.target.value)}
+            >
+              <option value="builtin">内置 Agent</option>
+              <option value="external">外部 Codex · MCP</option>
+            </select>
+            {!llmStatus?.configured && source === 'builtin' && <button onClick={onOpenLlmSettings}>配置模型</button>}
+          </div>
+          <div className="cdx-composer-bar">
+            <div className="cdx-composer-left">
+              <button
+                type="button"
+                className="cdx-plus-btn"
+                title="附带参考图（也支持直接 Cmd+V 粘贴）"
+                aria-label="添加附件"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <IconPlus size={16} />
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void handleUploadImageFile(f);
+                  e.target.value = '';
+                }}
+              />
+              <select
+                aria-label="权限档位"
+                className="cdx-perm-select"
+                value={permissionMode}
+                onChange={(e) => onChangePermissionMode(e.target.value as 'strict' | 'auto_write' | 'auto_all')}
+              >
+                <option value="auto_all">完全访问</option>
+                <option value="auto_write">仅审运行</option>
+                <option value="strict">谨慎审批</option>
+              </select>
+            </div>
+
+            <div className="cdx-composer-right">
+              <ContextRing usage={liveUsage} busy={compacting} onCompactClick={() => void handleCompact('')} />
+              <select
+                aria-label="切换模型"
+                className="cdx-model-inline-select"
+                value={llmStatus?.model || ''}
+                onChange={(e) => onQuickSwitchModel(e.target.value)}
+                title={shortModelLabel(llmStatus?.model || '')}
+              >
+                {availableModels.length === 0 ? (
+                  <option value="">未配置模型</option>
+                ) : (
+                  availableModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {shortModelLabel(m.id)}
+                    </option>
+                  ))
+                )}
+              </select>
+
+              {streaming && !/^\/(btw|compact)/i.test(input.trim()) ? (
+                <button
+                  type="button"
+                  className="cdx-send-circle stop"
+                  title="中止当前后台任务"
+                  aria-label="停止生成"
+                  onClick={() => void handleCancelJob()}
+                >
+                  <IconStop size={12} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`cdx-send-circle ${input.trim() ? 'ready' : ''}`}
+                  disabled={starting || !input.trim()}
+                  title="发送 (Enter)"
+                  aria-label="发送"
+                  onClick={() => void handleSend()}
+                >
+                  <IconArrowUp size={15} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

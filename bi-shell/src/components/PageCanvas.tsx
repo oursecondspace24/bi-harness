@@ -1,0 +1,502 @@
+import { type ReactNode, Fragment, useEffect, useMemo, useState } from 'react';
+import { buildScopedThemeStyle, getThemePalette } from '../themes/tokens';
+import type {
+  CustomComponentSpec,
+  GlobalFilterSpec,
+  MetricTreeData,
+  PageSpec,
+  WidgetQueryResult,
+  WidgetSpec,
+} from '../types';
+import { BlockRenderer } from '../blocks/BlockRenderer';
+import { downloadRowsAsCsv } from '../runtime/format';
+import { resolveDynamicDatePreset } from '../runtime/queryCompiler';
+import { HeroFilterBar, shouldRenderAsDropdown, MultiFilter } from './HeroFilterBar';
+import { MetricTreeModal } from './MetricTreeModal';
+
+interface PageCanvasProps {
+  page: PageSpec;
+  widgetData: Record<string, WidgetQueryResult>;
+  activeFilters: Record<string, unknown>;
+  onApplyFilters: (next: Record<string, unknown>) => void;
+  studioMode?: boolean;
+  lockedWidgetId?: string | null;
+  onRequestPatch?: (widget: WidgetSpec) => void;
+  exportBanner?: string | null;
+  filtersDisabled?: boolean;
+  filtersDisabledReason?: string;
+  metricTree?: MetricTreeData | null;
+  customComponents?: Record<string, CustomComponentSpec>;
+  loadingWidgetIds?: Set<string>;
+  frame?: (w: WidgetSpec, child: ReactNode) => ReactNode;
+}
+
+export function PageCanvas({
+  page,
+  widgetData,
+  activeFilters,
+  onApplyFilters,
+  studioMode = false,
+  lockedWidgetId = null,
+  onRequestPatch,
+  exportBanner = null,
+  filtersDisabled = false,
+  filtersDisabledReason,
+  metricTree = null,
+  customComponents,
+  loadingWidgetIds,
+  frame = (_w, child) => child,
+}: PageCanvasProps) {
+  const theme = getThemePalette(page.theme);
+  const scopedThemeStyle = buildScopedThemeStyle(theme);
+  const [treeOpen, setTreeOpen] = useState(false);
+  const [localDraft, setLocalDraft] = useState<Record<string, unknown>>(activeFilters);
+  const [selectedPresets, setSelectedPresets] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    setLocalDraft(activeFilters);
+  }, [activeFilters]);
+
+  const groupedSections = useMemo(() => {
+    const map = new Map<string, { code: string; title: string; caliber?: string; widgets: WidgetSpec[] }>();
+    for (const w of page.widgets || []) {
+      const code = String(w.section || '00');
+      if (!map.has(code)) {
+        map.set(code, {
+          code,
+          title: w.section_title || (code === '00' ? '核心概览' : `专题分析 ${code}`),
+          caliber: w.caliber_badge || undefined,
+          widgets: [],
+        });
+      }
+      const entry = map.get(code)!;
+      if (w.section_title && entry.title.startsWith('专题分析')) {
+        entry.title = w.section_title;
+      }
+      entry.widgets.push(w);
+    }
+    return Array.from(map.values()).sort((a, b) => a.code.localeCompare(b.code));
+  }, [page.widgets]);
+
+  const renderControlBarItems = (
+    ctls: GlobalFilterSpec[],
+    opts?: {
+      downloadWidgetId?: string | null;
+      downloadFilename?: string | null;
+      fallbackFilePrefix?: string;
+      inline?: boolean;
+      barTitle?: string | null;
+      widgetForPatch?: WidgetSpec;
+    },
+  ) => {
+    const dlWidget = opts?.downloadWidgetId ? widgetData[opts.downloadWidgetId] : undefined;
+    if (ctls.length === 0 && !dlWidget?.rows) return null;
+
+    return (
+      <div
+        className={`bih-sec-ctl ${opts?.inline ? 'bih-inline-ctl' : ''}`}
+        style={opts?.inline ? { gridColumn: 'span 12', marginBottom: 0 } : undefined}
+      >
+        {opts?.barTitle && <span className="bih-ctl-bar-title">{opts.barTitle}</span>}
+        {ctls.map((ctl) => {
+          if (ctl.type === 'multi_select') {
+            return (
+              <MultiFilter
+                key={ctl.id}
+                spec={ctl}
+                value={localDraft[ctl.id]}
+                disabled={filtersDisabled}
+                update={(value) => {
+                  const next = { ...localDraft, [ctl.id]: value };
+                  setLocalDraft(next);
+                  onApplyFilters(next);
+                }}
+              />
+            );
+          }
+          if (shouldRenderAsDropdown(ctl)) {
+            const cur = String(localDraft[ctl.id] ?? ctl.default ?? 'ALL');
+            return (
+              <label key={ctl.id} className="bih-sec-ctl-grp bih-sec-ctl-dd">
+                <span>{ctl.label}</span>
+                <select
+                  className="bih-filter-select bih-sec-select"
+                  disabled={filtersDisabled}
+                  value={cur}
+                  onChange={(e) => {
+                    const next = { ...localDraft, [ctl.id]: e.target.value };
+                    setLocalDraft(next);
+                    onApplyFilters(next);
+                  }}
+                >
+                  {(ctl.options || []).map((opt) => (
+                    <option key={String(opt.value)} value={String(opt.value)}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            );
+          }
+          if (ctl.type === 'toggle' || ctl.type === 'select') {
+            const cur = String(localDraft[ctl.id] ?? ctl.default ?? 'ALL');
+            return (
+              <div key={ctl.id} className="bih-sec-ctl-grp">
+                <span>{ctl.label}</span>
+                <span className="bih-seg">
+                  {(ctl.options || []).map((opt) => {
+                    const on = cur === String(opt.value);
+                    return (
+                      <button
+                        key={String(opt.value)}
+                        type="button"
+                        disabled={filtersDisabled}
+                        className={on ? 'on' : ''}
+                        onClick={() => {
+                          const next = { ...localDraft, [ctl.id]: opt.value };
+                          setLocalDraft(next);
+                          onApplyFilters(next);
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </span>
+              </div>
+            );
+          }
+          if (ctl.type === 'date_range') {
+            const cur = (resolveDynamicDatePreset(localDraft[ctl.id], page.data_date) ||
+              (localDraft[ctl.id] as { start?: string; end?: string }) ||
+              {}) as { start?: string; end?: string };
+            const resolvedPresets = (ctl.presets || []).map((preset) => ({
+              preset,
+              pv:
+                resolveDynamicDatePreset(preset.value, page.data_date) ||
+                (preset.value as { start?: string; end?: string }),
+            }));
+            const preferred = selectedPresets[ctl.id];
+            const preferredMatch = preferred
+              ? resolvedPresets.find(
+                  (x) => x.preset.label === preferred && x.pv?.start === cur.start && x.pv?.end === cur.end,
+                )
+              : undefined;
+            const activePresetLabel =
+              preferredMatch?.preset.label ??
+              resolvedPresets.find((x) => x.pv?.start === cur.start && x.pv?.end === cur.end)?.preset.label;
+            return (
+              <div key={ctl.id} className="bih-sec-ctl-grp">
+                <span>{ctl.label}</span>
+                {resolvedPresets.length > 0 && (
+                  <span className="bih-seg">
+                    {resolvedPresets.map(({ preset, pv }) => {
+                      const on = preset.label === activePresetLabel;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          disabled={filtersDisabled}
+                          className={on ? 'on' : ''}
+                          onClick={() => {
+                            setSelectedPresets((prev) => ({ ...prev, [ctl.id]: preset.label }));
+                            const next = { ...localDraft, [ctl.id]: pv };
+                            setLocalDraft(next);
+                            onApplyFilters(next);
+                          }}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </span>
+                )}
+                <input
+                  type="date"
+                  className="bih-filter-date tabular"
+                  disabled={filtersDisabled}
+                  value={cur.start || ''}
+                  onChange={(e) => {
+                    setSelectedPresets((prev) => ({ ...prev, [ctl.id]: '' }));
+                    setLocalDraft((prev) => ({ ...prev, [ctl.id]: { ...cur, start: e.target.value } }));
+                  }}
+                />
+                <span>至</span>
+                <input
+                  type="date"
+                  className="bih-filter-date tabular"
+                  disabled={filtersDisabled}
+                  value={cur.end || ''}
+                  onChange={(e) => setLocalDraft((prev) => ({ ...prev, [ctl.id]: { ...cur, end: e.target.value } }))}
+                />
+                <button
+                  type="button"
+                  className="bih-dlb"
+                  disabled={filtersDisabled}
+                  onClick={() => onApplyFilters({ ...localDraft })}
+                >
+                  应用
+                </button>
+              </div>
+            );
+          }
+          return null;
+        })}
+        {opts?.downloadWidgetId && dlWidget?.rows && (
+          <button
+            type="button"
+            className="bih-dlb"
+            onClick={() =>
+              downloadRowsAsCsv(
+                opts.downloadFilename || `${opts.fallbackFilePrefix || page.project_id}.csv`,
+                dlWidget.columns || [],
+                dlWidget.rows || [],
+              )
+            }
+          >
+            下载明细
+          </button>
+        )}
+        {studioMode && opts?.widgetForPatch && onRequestPatch && (
+          <button
+            type="button"
+            className="bih-patch-btn"
+            style={{ marginLeft: 'auto' }}
+            onClick={() => onRequestPatch(opts.widgetForPatch!)}
+          >
+            {lockedWidgetId === opts.widgetForPatch.id ? '● 定点锁定中' : '定点修改'}
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const renderSectionControlBar = (secCode: string) => {
+    const allCtls: GlobalFilterSpec[] = page.section_controls?.[secCode] || [];
+    const topCtls = allCtls.filter((c) => !c.anchor_before_widget_id);
+    const meta = page.section_meta?.[secCode];
+    return renderControlBarItems(topCtls, {
+      downloadWidgetId: meta?.download_widget_id,
+      downloadFilename: meta?.download_filename,
+      fallbackFilePrefix: `${page.project_id}_${secCode}`,
+    });
+  };
+
+  return (
+    <div
+      className="bih-page-container"
+      data-theme={theme.isCustom ? (theme.colorScheme === 'dark' ? 'dark_cockpit' : 'exec_brief') : theme.id}
+      style={scopedThemeStyle}
+    >
+      <HeroFilterBar
+        page={page}
+        activeFilters={activeFilters}
+        onApplyFilters={onApplyFilters}
+        sections={groupedSections.map((s) => ({ code: s.code, title: s.title }))}
+        exportBanner={exportBanner}
+        filtersDisabled={filtersDisabled}
+        filtersDisabledReason={filtersDisabledReason}
+        hasMetricTree={Boolean(metricTree)}
+        onOpenMetricTree={() => setTreeOpen(true)}
+      />
+
+      {groupedSections.length === 0 ? (
+        <div
+          className="bih-section-card"
+          style={{ textAlign: 'center', padding: '40px 24px', color: 'var(--bih-text-muted)' }}
+        >
+          {studioMode ? '点击上方「＋ 组件」添加图表，或在右侧告诉 Agent 你想分析的问题。' : '暂无组件。'}
+        </div>
+      ) : (
+        groupedSections.map((sec) => {
+          const meta = page.section_meta?.[sec.code];
+          const banners = sec.widgets.filter((w) => w.type === 'insight_markdown' && w.variant === 'banner');
+          const rest = sec.widgets.filter((w) => !(w.type === 'insight_markdown' && w.variant === 'banner'));
+          const anchoredControlsMap = new Map<string, GlobalFilterSpec[]>();
+          for (const ctl of page.section_controls?.[sec.code] || []) {
+            if (ctl.anchor_before_widget_id) {
+              const list = anchoredControlsMap.get(ctl.anchor_before_widget_id) || [];
+              list.push(ctl);
+              anchoredControlsMap.set(ctl.anchor_before_widget_id, list);
+            }
+          }
+          return (
+            <section key={sec.code} id={`section-${sec.code}`} className="bih-section-card">
+              <div className="bih-section-header">
+                <div className="bih-section-title-group">
+                  <span className="bih-section-num tabular">{sec.code}</span>
+                  <h2 className="bih-section-heading">{sec.title}</h2>
+                  {meta?.chips && meta.chips.length > 0 ? (
+                    meta.chips.map((c, idx) => (
+                      <span
+                        key={idx}
+                        className={`bih-pill ${c.warn ? 'bih-pill-caliber' : 'bih-pill-neutral'} tabular`}
+                      >
+                        {c.text}
+                      </span>
+                    ))
+                  ) : (
+                    <>
+                      {page.data_date && (
+                        <span className="bih-pill bih-pill-neutral tabular">数据日 {page.data_date}</span>
+                      )}
+                      {sec.caliber && <span className="bih-pill bih-pill-caliber">{sec.caliber}</span>}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {meta?.subtitle && <p className="bih-sec-sub">{meta.subtitle}</p>}
+
+              {banners.map((w) => (
+                <div key={w.id} style={{ marginBottom: '12px' }}>
+                  {frame(
+                    w,
+                    <BlockRenderer
+                      widget={w}
+                      data={widgetData[w.id]}
+                      insights={page.insights || {}}
+                      theme={theme}
+                      customComponents={customComponents}
+                      studioMode={studioMode}
+                      isLockedTarget={lockedWidgetId === w.id}
+                      isLoading={Boolean(loadingWidgetIds?.has(w.id))}
+                      onRequestPatch={onRequestPatch}
+                    />,
+                  )}
+                </div>
+              ))}
+
+              {renderSectionControlBar(sec.code)}
+
+              <div className="bih-grid">
+                {(() => {
+                  const nodes: Array<
+                    | { kind: 'single'; w: WidgetSpec }
+                    | { kind: 'fold'; fg: NonNullable<WidgetSpec['fold_group']>; widgets: WidgetSpec[] }
+                  > = [];
+                  for (const w of rest) {
+                    if (w.fold_group?.id) {
+                      const prev = nodes[nodes.length - 1];
+                      if (prev && prev.kind === 'fold' && prev.fg.id === w.fold_group.id) {
+                        prev.widgets.push(w);
+                      } else {
+                        nodes.push({ kind: 'fold', fg: w.fold_group, widgets: [w] });
+                      }
+                    } else {
+                      nodes.push({ kind: 'single', w });
+                    }
+                  }
+                  const renderSingle = (w: WidgetSpec, skipSubhead = false) => {
+                    const anchoredCtls = anchoredControlsMap.get(w.id);
+                    const subEl =
+                      !skipSubhead && w.subhead ? (
+                        <div className="bih-grp9" style={{ gridColumn: 'span 12' }}>
+                          <b>{w.subhead.no}</b>
+                          <span>{w.subhead.title}</span>
+                          {w.subhead.note && <small>{w.subhead.note}</small>}
+                        </div>
+                      ) : null;
+                    if (w.type === 'control_bar') {
+                      const barCtls = (w.controls as GlobalFilterSpec[] | undefined) || [];
+                      return (
+                        <Fragment key={w.id}>
+                          {subEl}
+                          {anchoredCtls && renderControlBarItems(anchoredCtls, { inline: true })}
+                          {frame(
+                            w,
+                            renderControlBarItems(barCtls, {
+                              inline: true,
+                              barTitle: w.title || null,
+                              downloadWidgetId: w.download_widget_id as string | undefined,
+                              downloadFilename: w.download_filename as string | undefined,
+                              fallbackFilePrefix: `${page.project_id}_${w.id}`,
+                              widgetForPatch: w,
+                            }),
+                          )}
+                        </Fragment>
+                      );
+                    }
+                    return (
+                      <Fragment key={w.id}>
+                        {subEl}
+                        {anchoredCtls && renderControlBarItems(anchoredCtls, { inline: true })}
+                        {frame(
+                          w,
+                          <BlockRenderer
+                            widget={w}
+                            data={widgetData[w.id]}
+                            insights={page.insights || {}}
+                            theme={theme}
+                            customComponents={customComponents}
+                            studioMode={studioMode}
+                            isLockedTarget={lockedWidgetId === w.id}
+                            isLoading={Boolean(loadingWidgetIds?.has(w.id))}
+                            onRequestPatch={onRequestPatch}
+                          />,
+                        )}
+                      </Fragment>
+                    );
+                  };
+                  return nodes.map((node) => {
+                    if (node.kind === 'single') return renderSingle(node.w);
+                    const firstSub = node.widgets[0]?.subhead;
+                    return (
+                      <Fragment key={`fg-${node.fg.id}`}>
+                        {firstSub && (
+                          <div className="bih-grp9" style={{ gridColumn: 'span 12' }}>
+                            <b>{firstSub.no}</b>
+                            <span>{firstSub.title}</span>
+                            {firstSub.note && <small>{firstSub.note}</small>}
+                          </div>
+                        )}
+                        <details
+                          className="bih-cfold"
+                          open={node.fg.default_open !== false}
+                          style={{ gridColumn: 'span 12' }}
+                          onToggle={(e) => {
+                            if ((e.currentTarget as HTMLDetailsElement).open) {
+                              requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+                            }
+                          }}
+                        >
+                          <summary>{node.fg.summary}</summary>
+                          <div className="bih-cfold-body">
+                            <div className="bih-grid">{node.widgets.map((w, idx) => renderSingle(w, idx === 0))}</div>
+                          </div>
+                        </details>
+                      </Fragment>
+                    );
+                  });
+                })()}
+              </div>
+
+              {meta?.jump_cards && meta.jump_cards.length > 0 && (
+                <div className="bih-jump-grid">
+                  {meta.jump_cards.map((jc, jIdx) => (
+                    <div key={jIdx} className="bih-jump-card">
+                      <div className="bih-jump-head">
+                        <b>{jc.title}</b>
+                        <a
+                          className="bih-jump-link"
+                          href={jc.url}
+                          target={jc.target || (jc.url.startsWith('#') ? '_self' : '_blank')}
+                          rel={jc.url.startsWith('#') ? undefined : 'noopener noreferrer'}
+                        >
+                          {jc.link_label}
+                        </a>
+                      </div>
+                      <p className="bih-jump-desc">{jc.desc}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          );
+        })
+      )}
+
+      {metricTree && <MetricTreeModal open={treeOpen} data={metricTree} onClose={() => setTreeOpen(false)} />}
+    </div>
+  );
+}

@@ -1,0 +1,35 @@
+{
+  "name": "saas-revenue-audit",
+  "version": "1.0.0",
+  "title": "B2B SaaS 订阅订单、实付流水与权益履约三账对账",
+  "description": "面向 B2B SaaS 订阅业务的盲探验数、脏键标准化、退单冲红对账、权益生效期重叠稽核与非可加经营指标建模。",
+  "triggers": [
+    "saas",
+    "订阅",
+    "权益",
+    "订单",
+    "实付",
+    "GMV",
+    "ARPU",
+    "续费率",
+    "退款",
+    "MRR"
+  ],
+  "macros_file": "macros.sql",
+  "audits": [
+    {
+      "name": "check_entitlement_overlap",
+      "script": "audits/check_entitlement_overlap.py",
+      "description": "检测同一企业同一产品线是否存在重叠的权益生效时间区间，以及未来起算日期或结束早于开始等异常。"
+    },
+    {
+      "name": "check_refund_reconcile",
+      "script": "audits/check_refund_reconcile.py",
+      "description": "核对原始订单（含重复单/0元试用/负值退单冲红）、分期实付流水与权益金额三账差额及归因。"
+    }
+  ],
+  "recommended_templates": {
+    "phase_1": "reconcile",
+    "phase_2": "monitor"
+  }
+}

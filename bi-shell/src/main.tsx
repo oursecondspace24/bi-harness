@@ -1,0 +1,32 @@
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import './themes/styles.css';
+import './studio/workbench.css';
+import './studio/studio.css';
+import { initPlatformConnection } from './platform/bridge';
+import { StudioApp } from './studio/StudioApp';
+
+async function bootstrap() {
+  const conn = await initPlatformConnection();
+  if (conn.baseUrl || conn.token) {
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      if (typeof input === 'string' && input.startsWith('/api/')) {
+        const headers = new Headers(init?.headers || {});
+        if (conn.token && !headers.has('Authorization')) {
+          headers.set('Authorization', `Bearer ${conn.token}`);
+        }
+        return origFetch(`${conn.baseUrl}${input}`, { ...init, headers });
+      }
+      return origFetch(input, init);
+    };
+  }
+
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <StudioApp />
+    </StrictMode>,
+  );
+}
+
+void bootstrap();

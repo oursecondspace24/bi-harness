@@ -1,0 +1,234 @@
+/**
+ * Unified Web Studio / Tauri v2 Desktop Platform Bridge.
+ * - In Tauri Desktop: connects to the single shared Python Sidecar via random loopback port + Bearer token,
+ *   and unlocks native folder dialog, multi-window, Finder/VS Code reveal, file drop, and Rust `notify` FS watch.
+ * - In Browser Web Studio (`bih serve`): seamlessly falls back to relative HTTP + Web FolderPickerModal + SSE.
+ */
+
+export interface BackendConnection {
+  baseUrl: string;
+  token: string;
+  initialFolder: string | null;
+  isTauri: boolean;
+}
+
+let _conn: BackendConnection = {
+  baseUrl: '',
+  token: '',
+  initialFolder: null,
+  isTauri: false,
+};
+
+let _initPromise: Promise<BackendConnection> | null = null;
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function getConnectionSync(): BackendConnection {
+  return _conn;
+}
+
+export async function initPlatformConnection(): Promise<BackendConnection> {
+  if (_initPromise) return _initPromise;
+  _initPromise = (async () => {
+    const urlParams = new URLSearchParams(window.location.search);
+    const queryFolder = urlParams.get('folder');
+
+    if (isTauriRuntime()) {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const info = await invoke<{
+          base_url: string;
+          token: string;
+          initial_folder?: string | null;
+        }>('get_backend_connection');
+        _conn = {
+          baseUrl: info.base_url.replace(/\/$/, ''),
+          token: info.token || '',
+          initialFolder: queryFolder || info.initial_folder || null,
+          isTauri: true,
+        };
+        return _conn;
+      } catch (err) {
+        console.warn('[BIH bridge] Failed to query Tauri backend connection, falling back to relative URL:', err);
+      }
+    }
+
+    _conn = {
+      baseUrl: '',
+      token: '',
+      initialFolder: queryFolder || null,
+      isTauri: false,
+    };
+    return _conn;
+  })();
+  return _initPromise;
+}
+
+export function apiUrl(path: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  const full = `${_conn.baseUrl}${normalized}`;
+  if (!_conn.token) return full;
+  const sep = full.includes('?') ? '&' : '?';
+  return `${full}${sep}token=${encodeURIComponent(_conn.token)}`;
+}
+
+export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  if (!_initPromise) {
+    await initPlatformConnection();
+  }
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  const url = `${_conn.baseUrl}${normalized}`;
+  const headers = new Headers(init?.headers || {});
+  if (_conn.token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${_conn.token}`);
+  }
+  return fetch(url, { ...init, headers });
+}
+
+/**
+ * Open native OS folder dialog in Tauri; returns `null` if cancelled, or `'__WEB_PICKER__'` in browser mode.
+ */
+export async function openFolderDialogNative(): Promise<string | '__WEB_PICKER__' | null> {
+  if (!isTauriRuntime()) return '__WEB_PICKER__';
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: '打开分析目录（BI Harness 工作区）',
+    });
+    if (typeof selected === 'string' && selected.trim()) return selected;
+    return null;
+  } catch (err) {
+    console.warn('[BIH bridge] Native folder dialog failed, falling back to web picker:', err);
+    return '__WEB_PICKER__';
+  }
+}
+
+export async function openMultiFoldersDialogNative(): Promise<string[] | '__WEB_PICKER__' | null> {
+  if (!isTauriRuntime()) return '__WEB_PICKER__';
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const raw: unknown = await open({
+      directory: true,
+      multiple: true,
+      title: '选择本地分析目录（可多选）',
+    });
+    if (Array.isArray(raw)) {
+      const cleaned = raw.filter((s): s is string => typeof s === 'string' && Boolean(s.trim()));
+      return cleaned.length > 0 ? cleaned : null;
+    }
+    if (typeof raw === 'string' && raw.trim()) return [raw];
+    return null;
+  } catch (err) {
+    console.warn('[BIH bridge] Native multi-folder dialog failed, falling back to web picker:', err);
+    return '__WEB_PICKER__';
+  }
+}
+
+export async function reportDirty(files: string[]) {
+  if (!isTauriRuntime()) return;
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('window_dirty', { files });
+}
+export async function unwatchFolders() {
+  if (!isTauriRuntime()) return;
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('unwatch_folders');
+}
+export async function confirmAppExitNative(quit: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('confirm_app_exit', { quit });
+  } catch (err) {
+    console.warn('[BIH bridge] confirm_app_exit failed:', err);
+  }
+}
+
+export async function openFolderInNewWindow(folderPath: string): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('open_folder_window', { folderPath });
+      return;
+    } catch (err) {
+      console.warn('[BIH bridge] open_folder_window failed:', err);
+    }
+  }
+  window.open(`/?folder=${encodeURIComponent(folderPath)}`, '_blank', 'noopener');
+}
+
+export async function startNativeFolderWatch(folderPath: string, projectId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('watch_folder', { folderPath, projectId });
+  } catch (err) {
+    console.warn('[BIH bridge] watch_folder failed:', err);
+  }
+}
+
+export async function subscribeNativeEvents(handlers: {
+  onFsChanged?: (payload: { project_id?: string; paths?: string[] }) => void;
+  onMenuOpenFolder?: () => void;
+  onNativeDropFiles?: (paths: string[]) => void;
+  onCloseRequested?: (payload: { quit: boolean; files: string[] }) => void;
+}): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const unsubs: Array<() => void> = [];
+  try {
+    const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+    const current = getCurrentWebviewWindow();
+    const listen = current.listen.bind(current);
+    if (handlers.onFsChanged) {
+      unsubs.push(
+        await listen<{ project_id?: string; paths?: string[] }>('bih-fs-changed', (ev) => {
+          handlers.onFsChanged?.(ev.payload || {});
+        }),
+      );
+    }
+    if (handlers.onMenuOpenFolder) {
+      unsubs.push(
+        await listen('bih-menu-open-folder', () => {
+          handlers.onMenuOpenFolder?.();
+        }),
+      );
+    }
+    if (handlers.onCloseRequested) {
+      unsubs.push(
+        await listen<{ quit: boolean; files: string[] }>('bih-close-requested', (ev) => {
+          handlers.onCloseRequested?.(ev.payload);
+        }),
+      );
+    }
+    if (handlers.onNativeDropFiles) {
+      unsubs.push(
+        await listen<{ paths?: string[] }>('tauri://drag-drop', (ev) => {
+          if (ev.payload?.paths?.length) {
+            handlers.onNativeDropFiles?.(ev.payload.paths);
+          }
+        }),
+      );
+    }
+  } catch (err) {
+    console.warn('[BIH bridge] Native event subscription failed:', err);
+  }
+  return () => {
+    for (const u of unsubs) {
+      try {
+        u();
+      } catch {
+        // ignore
+      }
+    }
+  };
+}
+
+export async function confirmAction(message: string): Promise<boolean> {
+  if (!isTauriRuntime()) return window.confirm(message);
+  const { confirm } = await import('@tauri-apps/plugin-dialog');
+  return confirm(message, { title: 'BI Harness Studio', kind: 'warning', okLabel: '确认', cancelLabel: '取消' });
+}

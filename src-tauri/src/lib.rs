@@ -1,0 +1,470 @@
+use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+static WIN_COUNTER: AtomicUsize = AtomicUsize::new(1);
+static EXIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Serialize, Clone)]
+struct BackendConnection {
+    base_url: String,
+    token: String,
+    initial_folder: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SidecarHandshake {
+    ready: bool,
+    host: String,
+    port: u16,
+}
+
+#[derive(Serialize, Clone)]
+struct FsChangedPayload {
+    project_id: String,
+    paths: Vec<String>,
+}
+
+struct SidecarState {
+    base_url: String,
+    token: String,
+    initial_folder: Option<String>,
+    child: Mutex<Option<Child>>,
+    watchers: Mutex<HashMap<String, RecommendedWatcher>>,
+    dirty: Mutex<HashMap<String, Vec<String>>>,
+}
+
+impl SidecarState {
+    fn terminate_sidecar(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Ok(mut wguard) = self.watchers.lock() {
+            wguard.clear();
+        }
+    }
+}
+
+impl Drop for SidecarState {
+    fn drop(&mut self) {
+        self.terminate_sidecar();
+    }
+}
+
+fn generate_session_token() -> String {
+    let mut rng = rand::thread_rng();
+    let bytes: [u8; 32] = rng.gen();
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn resolve_workspace_root() -> PathBuf {
+    if let Ok(env_ws) = std::env::var("BIH_WORKSPACE") {
+        let p = PathBuf::from(env_ws);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    // Compile-time project root fallback (ideal for local dev & self-use .app)
+    let manifest_parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf);
+    if let Some(ref p) = manifest_parent {
+        if p.join("src").join("bi_harness").is_dir() {
+            return p.clone();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn find_python_executable(ws_root: &Path) -> PathBuf {
+    if let Ok(custom) = std::env::var("BIH_PYTHON") {
+        let p = PathBuf::from(custom);
+        if p.exists() {
+            return p;
+        }
+    }
+    let venv_unix = ws_root.join(".venv").join("bin").join("python");
+    if venv_unix.exists() {
+        return venv_unix;
+    }
+    let venv_win = ws_root.join(".venv").join("Scripts").join("python.exe");
+    if venv_win.exists() {
+        return venv_win;
+    }
+    PathBuf::from("python3")
+}
+
+fn spawn_python_sidecar(ws_root: &Path, token: &str) -> Result<(String, Child), String> {
+    let python = find_python_executable(ws_root);
+    let mut cmd = Command::new(&python);
+    cmd.arg("-m")
+        .arg("bi_harness.cli.main")
+        .arg("serve")
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("0")
+        .arg("--token-stdin")
+        .arg("--sidecar")
+        .current_dir(ws_root)
+        .env("BIH_WORKSPACE", ws_root)
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn Python sidecar ({:?}): {}", python, e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "{}", token);
+        let _ = stdin.flush();
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Sidecar stdout pipe unavailable".to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        let mut ready = false;
+        for line in reader.lines().map_while(Result::ok) {
+            if !ready {
+                if let Ok(hs) = serde_json::from_str::<SidecarHandshake>(line.trim()) {
+                    if hs.ready {
+                        let _ = tx.send(format!("http://{}:{}", hs.host, hs.port));
+                        ready = true;
+                    }
+                }
+            }
+        }
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(25)) {
+        Ok(url) => Ok((url, child)),
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("Python sidecar not ready: {}", err))
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct CloseRequest {
+    quit: bool,
+    files: Vec<String>,
+}
+
+fn ask_close(app: &AppHandle, label: &str, quit: bool) {
+    let st = app.state::<SidecarState>();
+    let mut files = Vec::new();
+    if quit {
+        if let Ok(dirty) = st.dirty.lock() {
+            for (key, paths) in dirty.iter() {
+                if key != label {
+                    files.extend(paths.iter().map(|p| format!("{} · {}", key, p)))
+                }
+            }
+        }
+    }
+    let _ = app.emit_to(label, "bih-close-requested", CloseRequest { quit, files });
+}
+
+#[tauri::command]
+fn window_dirty(window: tauri::Window, state: tauri::State<'_, SidecarState>, files: Vec<String>) {
+    if let Ok(mut map) = state.dirty.lock() {
+        map.insert(window.label().into(), files);
+    }
+}
+
+#[tauri::command]
+fn confirm_app_exit(app: AppHandle, window: tauri::Window, quit: bool) {
+    if !quit && app.webview_windows().len() > 1 {
+        let _ = window.destroy();
+        return;
+    }
+    EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
+#[tauri::command]
+fn unwatch_folders(window: tauri::Window, state: tauri::State<'_, SidecarState>) {
+    if let Ok(mut map) = state.watchers.lock() {
+        map.retain(|key, _| !key.starts_with(&format!("{}:", window.label())));
+    }
+}
+
+#[tauri::command]
+fn get_backend_connection(
+    window: tauri::Window,
+    state: tauri::State<'_, SidecarState>,
+) -> BackendConnection {
+    BackendConnection {
+        base_url: state.base_url.clone(),
+        token: state.token.clone(),
+        initial_folder: if window.label() == "main" {
+            state.initial_folder.clone()
+        } else {
+            None
+        },
+    }
+}
+
+#[tauri::command]
+fn open_folder_window(app: AppHandle, folder_path: String) -> Result<String, String> {
+    let idx = WIN_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let label = format!("bih_win_{}", idx);
+    let encoded = url_encode(&folder_path);
+    let rel_url = format!("index.html?folder={}", encoded);
+    let title_suffix = Path::new(&folder_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Workspace");
+
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(PathBuf::from(rel_url)))
+        .title(format!("BI Harness Studio — {}", title_suffix))
+        .inner_size(1420.0, 900.0)
+        .min_inner_size(1024.0, 680.0)
+        .disable_drag_drop_handler()
+        .build()
+        .map_err(|e| format!("Failed to open new window: {}", e))?;
+    Ok(label)
+}
+
+#[tauri::command]
+fn watch_folder(
+    app: AppHandle,
+    window: tauri::Window,
+    state: tauri::State<'_, SidecarState>,
+    folder_path: String,
+    project_id: String,
+) -> Result<(), String> {
+    let target = PathBuf::from(&folder_path);
+    if !target.is_dir() {
+        return Err(format!("Watch target is not a directory: {}", folder_path));
+    }
+    let mut guard = state
+        .watchers
+        .lock()
+        .map_err(|_| "Watcher lock poisoned".to_string())?;
+    let label = window.label().to_owned();
+    let watcher_key = format!("{}:{}:{}", label, project_id, folder_path);
+    if guard.contains_key(&watcher_key) {
+        return Ok(());
+    }
+
+    let app_clone = app.clone();
+    let pid_clone = project_id.clone();
+    let mut watcher = RecommendedWatcher::new(
+        move |res: Result<Event, notify::Error>| {
+            if let Ok(ev) = res {
+                let paths: Vec<String> = ev
+                    .paths
+                    .iter()
+                    .filter(|p| {
+                        let s = p.to_string_lossy();
+                        !s.contains("/.bih/")
+                            && !s.contains("/.studio-runtime/")
+                            && !s.contains("/.bih-tmp-")
+                            && !s.contains("\\.bih\\")
+                            && !s.contains("/.git/")
+                            && !s.ends_with(".duckdb")
+                            && !s.ends_with(".duckdb.wal")
+                    })
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                if !paths.is_empty() {
+                    let _ = app_clone.emit_to(
+                        &label,
+                        "bih-fs-changed",
+                        FsChangedPayload {
+                            project_id: pid_clone.clone(),
+                            paths,
+                        },
+                    );
+                }
+            }
+        },
+        Config::default(),
+    )
+    .map_err(|e| format!("Failed to create FS watcher: {}", e))?;
+
+    watcher
+        .watch(&target, RecursiveMode::Recursive)
+        .map_err(|e| format!("Failed watching folder {}: {}", folder_path, e))?;
+    guard.insert(watcher_key, watcher);
+    Ok(())
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let ws_root = resolve_workspace_root();
+    let token = generate_session_token();
+    let initial_folder = std::env::args().nth(1).filter(|a| Path::new(a).is_dir());
+
+    let (base_url, child) = match spawn_python_sidecar(&ws_root, &token) {
+        Ok(pair) => (pair.0, Some(pair.1)),
+        Err(err) => {
+            eprintln!("[BI Harness Tauri] Sidecar startup warning: {}", err);
+            ("http://127.0.0.1:8765".to_string(), None)
+        }
+    };
+
+    let state = SidecarState {
+        base_url,
+        token,
+        initial_folder,
+        child: Mutex::new(child),
+        watchers: Mutex::new(HashMap::new()),
+        dirty: Mutex::new(HashMap::new()),
+    };
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            get_backend_connection,
+            open_folder_window,
+            watch_folder,
+            unwatch_folders,
+            window_dirty,
+            confirm_app_exit
+        ])
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } if !EXIT_CONFIRMED.load(Ordering::SeqCst) => {
+                api.prevent_close();
+                ask_close(
+                    window.app_handle(),
+                    window.label(),
+                    window.app_handle().webview_windows().len() <= 1,
+                );
+            }
+            WindowEvent::Destroyed => {
+                let state = window.state::<SidecarState>();
+                if let Ok(mut d) = state.dirty.lock() {
+                    d.remove(window.label());
+                }
+                if let Ok(mut w) = state.watchers.lock() {
+                    w.retain(|k, _| !k.starts_with(&format!("{}:", window.label())));
+                };
+            }
+            _ => {}
+        })
+        .setup(|app| {
+            let open_folder_item = MenuItemBuilder::with_id("open_folder", "打开分析目录...")
+                .accelerator("CmdOrCtrl+O")
+                .build(app)?;
+            let new_win_item = MenuItemBuilder::with_id("new_window", "新建窗口")
+                .accelerator("CmdOrCtrl+Shift+N")
+                .build(app)?;
+
+            let file_menu = SubmenuBuilder::new(app, "文件")
+                .item(&open_folder_item)
+                .item(&new_win_item)
+                .separator()
+                .item(&PredefinedMenuItem::close_window(app, Some("关闭窗口"))?)
+                .build()?;
+
+            let edit_menu = SubmenuBuilder::new(app, "编辑")
+                .undo()
+                .redo()
+                .separator()
+                .cut()
+                .copy()
+                .paste()
+                .select_all()
+                .build()?;
+
+            let app_menu = SubmenuBuilder::new(app, "BI Harness Studio")
+                .about(None)
+                .separator()
+                .hide()
+                .hide_others()
+                .show_all()
+                .separator()
+                .quit()
+                .build()?;
+
+            let menu = MenuBuilder::new(app)
+                .items(&[&app_menu, &file_menu, &edit_menu])
+                .build()?;
+            app.set_menu(menu)?;
+
+            app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+                "open_folder" => {
+                    if let Some(win) = app_handle
+                        .webview_windows()
+                        .values()
+                        .find(|w| w.is_focused().unwrap_or(false))
+                    {
+                        let _ = app_handle.emit_to(win.label(), "bih-menu-open-folder", ());
+                    }
+                }
+                "new_window" => {
+                    let idx = WIN_COUNTER.fetch_add(1, Ordering::SeqCst);
+                    let label = format!("bih_win_{}", idx);
+                    let _ = WebviewWindowBuilder::new(
+                        app_handle,
+                        &label,
+                        WebviewUrl::App(PathBuf::from("index.html")),
+                    )
+                    .title("BI Harness Studio")
+                    .inner_size(1420.0, 900.0)
+                    .min_inner_size(1024.0, 680.0)
+                    .disable_drag_drop_handler()
+                    .build();
+                }
+                _ => {}
+            });
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building BI Harness Studio Tauri app");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { ref api, .. } = event {
+            if !EXIT_CONFIRMED.load(Ordering::SeqCst) {
+                let wins = app_handle.webview_windows();
+                if let Some(win) = wins
+                    .values()
+                    .find(|w| w.is_focused().unwrap_or(false))
+                    .or_else(|| wins.values().next())
+                {
+                    api.prevent_exit();
+                    ask_close(app_handle, win.label(), true);
+                }
+            }
+        }
+        if let RunEvent::Exit = event {
+            if let Some(st) = app_handle.try_state::<SidecarState>() {
+                st.terminate_sidecar();
+            }
+        }
+    });
+}
