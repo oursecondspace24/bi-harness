@@ -11,13 +11,16 @@ from bi_harness.agent.job_manager import GLOBAL_JOB_MANAGER as jobs
 from bi_harness.agent.llm_config import benchmark, catalog, save_provider
 from bi_harness.agent.sessions import Journal
 from bi_harness.core.errors import HarnessError
-from bi_harness.page import documents
+from bi_harness.fs.manager import DirectorySandbox
+from bi_harness.page import documents, models
 
 
 class DocumentScope:
     # Route the existing canvas API through a request-local document binding.
     pattern = re.compile(
-        r"^/api/projects/([^/]+)/documents/([a-f0-9]{32})(/(?:overview|changes|widgets|canvas|relations|theme|query_all|export|agent|chat|catalog)(?:/.*)?)$"
+        r"^/api/projects/([^/]+)/documents/([a-f0-9]{32})"
+        r"(/(?:overview|changes|widgets|canvas|relations|theme|query_all|export|agent|chat|catalog|sources|materialize"
+        r"|files/(?:run-sql|run-python|preview-data|ingest-to-db))(?:/.*)?)$"
     )
 
     def __init__(self, app):
@@ -40,7 +43,7 @@ def router(ws):
 
     @api.get("/llm/providers")
     def providers():
-        return {"providers": catalog(ws)}
+        return {"providers": catalog(ws, with_capabilities=True)}
 
     @api.post("/llm/providers")
     def provider(body: dict):
@@ -60,6 +63,8 @@ def router(ws):
 
     @api.patch("/projects/{pid}/sessions/{sid}")
     def update(pid: str, sid: str, body: dict):
+        if sid == "new":
+            raise HarnessError("请先创建会话")
         return Journal(ws.get_project(pid), sid).update(body)
 
     @api.get("/projects/{pid}/sessions/{sid}/events")
@@ -71,7 +76,19 @@ def router(ws):
         p = ws.get_project(pid)
         if body.get("document_id"):
             p = documents.document(p, body["document_id"])
-        return jobs.enqueue(ws, p, sid, body.get("message", ""), body.get("permission_mode"))
+        return jobs.enqueue(
+            ws,
+            p,
+            sid,
+            body.get("message", ""),
+            body.get("permission_mode"),
+            file_refs=body.get("file_refs", []),
+            effort=body.get("effort"),
+            executor_effort=body.get("executor_effort"),
+            worker_effort=body.get("worker_effort"),
+            target_widget_id=body.get("target_widget_id"),
+            revision=body.get("revision"),
+        )
 
     @api.delete("/projects/{pid}/sessions/{sid}/queue/{qid}")
     async def withdraw(pid: str, sid: str, qid: str):
@@ -88,6 +105,14 @@ def router(ws):
     @api.get("/projects/{pid}/documents")
     def listing(pid: str):
         return {"documents": documents.listing(ws.get_project(pid))}
+
+    @api.get("/projects/{pid}/legacy/relations")
+    def legacy_relations(pid: str):
+        """Only used when the user explicitly chooses to import Studio 3.0 data."""
+        p = ws.get_project(pid)
+        if not p.is_initialized or not p.duckdb_path.is_file():
+            return {"relations": []}
+        return {"relations": documents.schema(p)}
 
     @api.post("/projects/{pid}/documents")
     def create_draft(pid: str, body: dict):
@@ -108,10 +133,41 @@ def router(ws):
 
     @api.post("/projects/{pid}/documents/{did}/save")
     def save(pid: str, did: str, body: dict):
-        return documents.save(ws, documents.document(ws.get_project(pid), did), body.get("path"), body.get("revision"))
+        return documents.save(
+            ws,
+            documents.document(ws.get_project(pid), did),
+            body.get("path"),
+            body.get("revision"),
+            body.get("datasets"),
+        )
+
+    @api.get("/projects/{pid}/documents/{did}/model")
+    def model(pid: str, did: str):
+        return models.describe(documents.document(ws.get_project(pid), did))
+
+    @api.post("/projects/{pid}/documents/{did}/ingest")
+    def ingest(pid: str, did: str, body: dict):
+        d = documents.document(ws.get_project(pid), did)
+        source = DirectorySandbox(ws, d).resolve_safe_path(body.get("source", ""))
+        return models.ingest(
+            ws,
+            d,
+            str(source),
+            body.get("table_name", ""),
+            body.get("sheet_name"),
+            body.get("mode", "replace"),
+            body.get("revision"),
+        )
+
+    @api.post("/projects/{pid}/documents/{did}/views")
+    def view(pid: str, did: str, body: dict):
+        d = documents.document(ws.get_project(pid), did)
+        return models.upsert(
+            ws, d, body.get("view_name", ""), body.get("sql_text", ""), body.get("strict", False), body.get("revision")
+        )
 
     @api.post("/projects/{pid}/documents/{did}/refresh")
-    def refresh(pid: str, did: str):
-        return documents.refresh(documents.document(ws.get_project(pid), did))
+    def refresh(pid: str, did: str, body: dict | None = None):
+        return documents.refresh(documents.document(ws.get_project(pid), did), (body or {}).get("revision"))
 
     return api

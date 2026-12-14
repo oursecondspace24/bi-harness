@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +14,12 @@ import httpx
 
 from bi_harness.agent.approvals import GLOBAL_APPROVAL_BROKER, classify_tool_category
 from bi_harness.agent.compactor import compact_chat_history, estimate_context_usage
-from bi_harness.agent.llm_config import ResolvedLLMConfig, resolve_effective_llm_config
+from bi_harness.agent.llm_config import (
+    ResolvedLLMConfig,
+    effort_parameters,
+    output_limit,
+    resolve_effective_llm_config,
+)
 from bi_harness.agent.mcp_client import call_external_mcp_tool, get_cached_mcp_tools
 from bi_harness.agent.prompt_builder import build_system_prompt
 from bi_harness.agent.sessions import Journal, current_permission, current_session
@@ -25,19 +31,20 @@ from bi_harness.core.errors import HarnessError
 from bi_harness.core.events import emit_event
 from bi_harness.core.state import StateManager
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
-from bi_harness.data.ingest import ingest_data
+from bi_harness.data.duckdb_conn import validate_ident
 from bi_harness.explore.manager import ExploreManager
 from bi_harness.export.exporter import export_page
 from bi_harness.fs.manager import DirectorySandbox
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
-from bi_harness.page import changes
+from bi_harness.page import changes, documents, models
 from bi_harness.page.catalog import CatalogManager
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
 from bi_harness.sandbox.runner import run_python_sandbox
+from bi_harness.skills import registry
 from bi_harness.skills.manager import SkillManager
 from bi_harness.sources.manager import SourceManager
-from bi_harness.views.manager import list_views, upsert_view
+from bi_harness.views.manager import list_views
 
 turn_scope = ContextVar("turn_scope", default=None)
 worker_mode = ContextVar("worker_mode", default=False)
@@ -105,6 +112,23 @@ def _to_anthropic_tools() -> list[dict[str, Any]]:
 
 
 OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "skill_install",
+            "description": "Preview an explicitly requested skill installation from a local folder, HTTPS ZIP, raw SKILL.md or Git repository. Requires user confirmation before installation. Do not run setup scripts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["user", "project"]},
+                    "ref": {"type": "string"},
+                    "subdir": {"type": "string"},
+                },
+                "required": ["source"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -739,7 +763,7 @@ WORKER_TOOLS = {
 for name, desc, props in [
     (
         "data_ingest",
-        "导入用户指定的本地文件到项目 DuckDB",
+        "将用户指定的数据文件导入当前看板。无绑定看板时自动创建一张草稿，后续导入沿用同一张看板。",
         {"source": {"type": "string"}, "table_name": {"type": "string"}},
     ),
     ("terminal_run", "执行本地终端命令，返回退出码与输出。无需交互，120 秒超时。", {"command": {"type": "string"}}),
@@ -778,8 +802,6 @@ for name, desc, props in [
 def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Execute a tool call against the unified BI Harness core runtime."""
     try:
-        if project.document_id and name in {"data_ingest", "source_materialize", "view_upsert"}:
-            raise HarnessError("当前是看板快照，请切回项目导入或建模，再选择数据创建或刷新看板。")
         if name == "aggregate":
             from bi_harness.data.duckdb_conn import (
                 get_relation_schema,
@@ -809,13 +831,27 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 val = con.execute(f"SELECT {expr} FROM {quote_ident(name_in)}").fetchone()[0]
                 return {"value": to_json_safe(val)}
         if name == "dataset_schema":
-            from bi_harness.page.documents import schema
-
-            return {"datasets": schema(project)}
+            if not project.document_id and project.layout == "folder":
+                return {"datasets": []}
+            return {"datasets": documents.schema(project)}
         if name == "dashboard_draft":
-            from bi_harness.page.documents import create_draft
-
-            return create_draft(workspace, project, **args)
+            title = args.get("title")
+            if not isinstance(title, str) or not title.strip() or not isinstance(args.get("widgets"), list):
+                raise HarnessError("请提供看板名称和组件列表")
+            if project.document_id:
+                pm = PageManager(workspace, project)
+                with changes.database(project, write=True):
+                    if not pm.inspect_page().get("widgets"):
+                        if not set(args["datasets"]).issubset(documents.info(project)["datasets"]):
+                            raise HarnessError("请先将选中的表导入当前看板")
+                        pm.insert_widgets(
+                            [{**w, "id": w.get("id") or "w_" + uuid.uuid4().hex} for w in args["widgets"]],
+                            title=title,
+                        )
+                        return documents.info(project)
+            elif project.layout == "folder" and args.get("datasets"):
+                raise HarnessError("请先用 data_ingest 将本地数据文件导入一张看板")
+            return documents.create_draft(workspace, project, title, args["datasets"], args["widgets"])
         if name == "context_index":
             return ContextManager(workspace).read_index()
         if name == "context_propose":
@@ -834,8 +870,17 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 project, command=args["command"], args=args.get("args")
             )
         if name == "data_ingest":
-            source = DirectorySandbox(workspace, project).resolve_safe_path(args["source"])
-            return ingest_data(workspace, project, source=str(source), table_name=args["table_name"])
+            source = DirectorySandbox(workspace, project).resolve_safe_path(args.get("source", ""))
+            if not source.is_file():
+                raise HarnessError("请选择存在的数据文件")
+            table = validate_ident(args.get("table_name"), "table name")
+
+            def ingest(doc):
+                return models.ingest(workspace, doc, str(source), table, args.get("sheet_name"))
+
+            if project.document_id:
+                return ingest(project)
+            return documents.create_draft(workspace, project, "未命名看板", [], initialize_model=ingest)
         if name == "audit_discover":
             return discover_relationships(workspace, project, tables=args.get("tables"))
         if name == "audit_reconcile":
@@ -852,14 +897,17 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 ignore_zero_diff=bool(args.get("ignore_zero_diff", False)),
             )
         if name == "view_upsert":
-            return upsert_view(
-                workspace,
-                project,
-                view_name=args["view_name"],
-                sql_text=args.get("sql_text"),
-                sql_file=args.get("sql_file"),
-                strict=bool(args.get("strict", False)),
-            )
+            sql = args.get("sql_text")
+            if not sql and args.get("sql_file"):
+                sql = DirectorySandbox(workspace, project).resolve_safe_path(args["sql_file"]).read_text("utf8")
+            view_name = validate_ident(args.get("view_name"), "view name")
+
+            def upsert(doc):
+                return models.upsert(workspace, doc, view_name, sql or "", strict=bool(args.get("strict")))
+
+            if project.document_id:
+                return upsert(project)
+            return documents.create_draft(workspace, project, "未命名看板", [], initialize_model=upsert)
         if name == "view_list":
             return {"views": list_views(project)}
         if name == "schema_list":
@@ -932,6 +980,8 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 limit=int(args.get("limit", 50)),
             )
         if name == "source_materialize":
+            if project.layout == "folder" and not project.document_id:
+                raise HarnessError("请先选择已上传数据源的看板；本地文件请使用 data_ingest")
             return SourceManager(workspace, project).materialize_sources(args["specs"])
         if name == "explore_render":
             return ExploreManager(workspace, project).render_card(
@@ -999,7 +1049,9 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
             )
         if name == "sql_run":
             return DirectorySandbox(workspace, project).run_sql(
-                args["sql"], limit=int(args.get("limit", 200)), read_only=bool(project.document_id)
+                args["sql"],
+                limit=int(args.get("limit", 200)),
+                read_only=bool(project.document_id) or project.layout == "folder",
             )
         if name == "py_run_file":
             return DirectorySandbox(workspace, project).run_python(args.get("code", ""), rel_path=args.get("path"))
@@ -1160,7 +1212,10 @@ async def _stream_anthropic_step(
             idx = int(ev.get("index", 0))
             if etype == "content_block_start":
                 cb = ev.get("content_block") or {}
-                if cb.get("type") == "text":
+                if cb.get("type") in ("thinking", "redacted_thinking"):
+                    # Signed blocks belong only to this API tool loop; never publish them to Studio or the journal.
+                    blocks_by_idx[idx] = dict(cb)
+                elif cb.get("type") == "text":
                     blk = {"type": "text", "text": str(cb.get("text") or "")}
                     blocks_by_idx[idx] = blk
                     if blk["text"]:
@@ -1176,7 +1231,11 @@ async def _stream_anthropic_step(
             elif etype == "content_block_delta":
                 delta = ev.get("delta") or {}
                 dtype = delta.get("type")
-                if dtype == "text_delta" or (dtype is None and "text" in delta):
+                if dtype in ("thinking_delta", "signature_delta") and idx in blocks_by_idx:
+                    key = dtype.removesuffix("_delta")
+                    blk = blocks_by_idx[idx]
+                    blk[key] = blk.get(key, "") + str(delta.get(key) or "")
+                elif dtype == "text_delta" or (dtype is None and "text" in delta):
                     txt = str(delta.get("text") or "")
                     blk = blocks_by_idx.setdefault(idx, {"type": "text", "text": ""})
                     blk["text"] = blk.get("text", "") + txt
@@ -1197,7 +1256,7 @@ async def _stream_anthropic_step(
     blocks = [
         blocks_by_idx[k]
         for k in sorted(blocks_by_idx.keys())
-        if blocks_by_idx[k].get("type") == "tool_use"
+        if blocks_by_idx[k].get("type") in ("tool_use", "thinking", "redacted_thinking")
         or (blocks_by_idx[k].get("type") == "text" and str(blocks_by_idx[k].get("text") or "").strip())
     ]
     yield {"kind": "step_complete", "blocks": blocks}
@@ -1269,12 +1328,54 @@ async def _stream_openai_step(
     yield {"kind": "step_complete", "content": text_acc, "tool_calls": tool_calls}
 
 
+def _effort_rejected(chunk, params):
+    if chunk.get("kind") != "http_error" or chunk.get("status") not in (400, 422):
+        return False
+    detail = chunk.get("detail", "").casefold()
+    fields = ("reasoning_effort",) if "reasoning_effort" in params else ("output_config", "thinking", "budget_tokens")
+    return any(field in detail for field in fields) and any(
+        phrase in detail
+        for phrase in (
+            "unsupported",
+            "not supported",
+            "does not support",
+            "unknown parameter",
+            "unknown field",
+            "extra inputs are not permitted",
+            "unrecognized request argument",
+            "not allowed",
+            "不支持",
+        )
+    )
+
+
+async def _stream_with_effort(stream, client, url, headers, payload, params, *, can_fallback):
+    received = False
+    async for chunk in stream(client, url, headers, {**payload, **params}):
+        if params and can_fallback and not received and _effort_rejected(chunk, params):
+            # A rejected parameter before the first response is the ONLY retryable case.
+            yield {"kind": "effort_fallback"}
+            async for retry in stream(client, url, headers, payload):
+                yield retry
+            return
+        received = True
+        yield chunk
+
+
+def _with_paths(text, refs):
+    if not refs:
+        return text
+    return text + "\n用户引用的文件或目录（仅路径，按需使用读取工具）：" + json.dumps(refs, ensure_ascii=False)
+
+
 async def run_agent_turn_stream(
     workspace: Workspace,
     project: ProjectPaths,
     *,
     user_message: str,
     image_ids: list[str] | None = None,
+    file_refs: list[str] | None = None,
+    effort: str = "default",
     history: list[dict[str, Any]] | None = None,
     llm_override: dict[str, Any] | None = None,
     permission_mode: str = "strict",
@@ -1287,10 +1388,7 @@ async def run_agent_turn_stream(
     """Streaming multi-step Agent turn with HITL approvals, Harness slash modes, auto-compaction & live GUI refresh."""
     cfg = LLMConfig.from_env_or_override(llm_override, workspace=workspace)
     if cfg is None:
-        msg = (
-            "未检测到可用模型配置（可在左下角「⚙️ 设置 → 模型与本地 API」启用 Claude Code 本地 API 或手动填写 Base URL / API Key）。"
-            "工作区文件、图片与探查记录均已持久落盘。"
-        )
+        msg = "当前模型不可用。请在「设置 → 模型与服务商」配置接口，或在输入框中选择其他模型。"
         yield {"type": "assistant_delta", "delta": msg}
         yield {
             "type": "done",
@@ -1314,6 +1412,15 @@ async def run_agent_turn_stream(
             system_prompt += "\n" + sm.load_skill(skill)["skill_md"]
     if scope:
         system_prompt += "\n定向修改上下文：" + json.dumps(scope, ensure_ascii=False)
+    user_message = _with_paths(user_message, file_refs)
+    params = effort_parameters(cfg, effort)
+    if effort != "default" and not params:
+        yield {
+            "type": "effort_fallback",
+            "model": cfg.model,
+            "effort": effort,
+            "message": f"{cfg.model} 不支持当前思考强度，本轮使用模型默认值。",
+        }
     allowed = {
         "page_inspect",
         "schema_block",
@@ -1325,6 +1432,8 @@ async def run_agent_turn_stream(
         "emit_plan",
         "goal_checklist_update",
     }
+    if file_refs:
+        allowed.update(("fs_tree", "fs_glob", "fs_read", "data_preview_path"))
     working_history = list(history or [])
 
     # Check context window usage and trigger automatic compaction at threshold (default 75%)
@@ -1380,7 +1489,7 @@ async def run_agent_turn_stream(
     messages: list[dict[str, Any]] = [] if is_anthropic else [{"role": "system", "content": system_prompt}]
     for h in working_history[-16:]:
         if h.get("role") in ("user", "assistant") and h.get("content"):
-            messages.append({"role": h["role"], "content": str(h["content"])})
+            messages.append({"role": h["role"], "content": _with_paths(str(h["content"]), h.get("file_refs"))})
 
     if image_ids:
         asset_mgr = AssetManager(workspace, project)
@@ -1440,68 +1549,61 @@ async def run_agent_turn_stream(
                         "system": system_prompt,
                         "messages": messages,
                         "tools": [t for t in _to_anthropic_tools() if not scope or t["name"] in allowed],
-                        "temperature": 0.1,
                     }
-                    async for chunk in _stream_anthropic_step(client, url, headers, payload):
-                        if chunk["kind"] == "http_error":
-                            err_msg = f"模型接口返回 HTTP {chunk['status']}（{cfg.model}）：{chunk['detail']}"
-                            yield {"type": "assistant_delta", "delta": err_msg}
-                            yield {
-                                "type": "done",
-                                "status": "error",
-                                "assistant_message": err_msg,
-                                "tool_calls": tool_trace,
-                                "model": cfg.model,
-                                "protocol": cfg.protocol,
-                                "at": utc_now_iso(),
-                            }
-                            return
-                        if chunk["kind"] == "text_delta":
-                            step_text += chunk["delta"]
-                            yield {"type": "assistant_delta", "delta": chunk["delta"]}
-                        elif chunk["kind"] == "step_complete":
-                            raw_assistant_blocks = chunk["blocks"]
-                            for b in raw_assistant_blocks:
-                                if b.get("type") == "tool_use":
-                                    pending_tool_calls.append(
-                                        {"id": b["id"], "name": b["name"], "args": b.get("input") or {}}
-                                    )
+                    step_fn = _stream_anthropic_step
                 else:
                     payload = {
                         "model": cfg.model,
                         "messages": messages,
                         "tools": [t for t in _all_openai_tools() if not scope or t["function"]["name"] in allowed],
                         "tool_choice": "auto",
-                        "temperature": 0.1,
                     }
-                    async for chunk in _stream_openai_step(client, url, headers, payload):
-                        if chunk["kind"] == "http_error":
-                            err_msg = f"模型接口返回 HTTP {chunk['status']}（{cfg.model}）：{chunk['detail']}"
-                            yield {"type": "assistant_delta", "delta": err_msg}
-                            yield {
-                                "type": "done",
-                                "status": "error",
-                                "assistant_message": err_msg,
-                                "tool_calls": tool_trace,
-                                "model": cfg.model,
-                                "protocol": cfg.protocol,
-                                "at": utc_now_iso(),
-                            }
-                            return
-                        if chunk["kind"] == "text_delta":
-                            step_text += chunk["delta"]
-                            yield {"type": "assistant_delta", "delta": chunk["delta"]}
-                        elif chunk["kind"] == "step_complete":
-                            for tc in chunk["tool_calls"]:
-                                fn_obj = tc.get("function") or {}
-                                try:
-                                    parsed_args = json.loads(fn_obj.get("arguments") or "{}")
-                                except Exception:
-                                    parsed_args = {}
+                    step_fn = _stream_openai_step
+                async for chunk in _stream_with_effort(
+                    step_fn, client, url, headers, payload, params, can_fallback=step_idx == 0
+                ):
+                    if chunk["kind"] == "effort_fallback":
+                        params = {}
+                        yield {
+                            "type": "effort_fallback",
+                            "model": cfg.model,
+                            "effort": effort,
+                            "message": f"{cfg.model} 接口拒绝指定思考强度，已改用模型默认值重试一次。",
+                        }
+                    elif chunk["kind"] == "http_error":
+                        err_msg = f"模型接口返回 HTTP {chunk['status']}（{cfg.model}）：{chunk['detail']}"
+                        yield {"type": "assistant_delta", "delta": err_msg}
+                        yield {
+                            "type": "done",
+                            "status": "error",
+                            "assistant_message": err_msg,
+                            "tool_calls": tool_trace,
+                            "model": cfg.model,
+                            "protocol": cfg.protocol,
+                            "at": utc_now_iso(),
+                        }
+                        return
+                    elif chunk["kind"] == "text_delta":
+                        step_text += chunk["delta"]
+                        yield {"type": "assistant_delta", "delta": chunk["delta"]}
+                    elif chunk["kind"] == "step_complete" and is_anthropic:
+                        raw_assistant_blocks = chunk["blocks"]
+                        for b in raw_assistant_blocks:
+                            if b.get("type") == "tool_use":
                                 pending_tool_calls.append(
-                                    {"id": tc["id"], "name": fn_obj.get("name") or "", "args": parsed_args}
+                                    {"id": b["id"], "name": b["name"], "args": b.get("input") or {}}
                                 )
-                            raw_assistant_blocks = chunk["tool_calls"]
+                    elif chunk["kind"] == "step_complete":
+                        for tc in chunk["tool_calls"]:
+                            fn_obj = tc.get("function") or {}
+                            try:
+                                parsed_args = json.loads(fn_obj.get("arguments") or "{}")
+                            except Exception:
+                                parsed_args = {}
+                            pending_tool_calls.append(
+                                {"id": tc["id"], "name": fn_obj.get("name") or "", "args": parsed_args}
+                            )
+                        raw_assistant_blocks = chunk["tool_calls"]
             except httpx.HTTPError as exc:
                 err_msg = f"模型请求失败（{type(exc).__name__}）：请检查本地 API 服务或模型设置后重试。"
                 yield {"type": "assistant_delta", "delta": err_msg}
@@ -1650,6 +1752,50 @@ async def run_agent_turn_stream(
                         "message": f"当前处于 `/plan` 只读规划模式，在调用 `emit_plan` 并获用户批准前禁止执行 `{fn}`。请先使用只读工具完成探查并提交 `emit_plan`。",
                     }
                     is_err = True
+                elif fn == "skill_install":
+                    # A skill can affect all future sessions: hold the exact preview until explicit
+                    # confirmation, independent of normal automation and session grants.
+                    approved = False
+                    preview = None
+                    try:
+                        source = fn_args.get("source", "")
+                        if not isinstance(source, str) or not source.strip():
+                            raise HarnessError("请提供技能地址")
+                        if "://" not in source:
+                            source = str(DirectorySandbox(workspace, project).resolve_safe_path(source))
+                        preview = await asyncio.to_thread(
+                            registry.preview,
+                            workspace,
+                            project,
+                            source,
+                            fn_args.get("scope", "user"),
+                            fn_args.get("ref", ""),
+                            fn_args.get("subdir", ""),
+                        )
+                        who = "所有项目" if preview["scope"] == "user" else "当前项目"
+                        details = {k: v for k, v in preview.items() if k != "token"}
+                        req = GLOBAL_APPROVAL_BROKER.create_request(
+                            project_id=project.project_id,
+                            tool_name=fn,
+                            summary=f"{'更新' if preview['overwrite'] else '安装'}技能 {preview['name']} · {who} · 不自动运行脚本",
+                            args=details,
+                            diff_preview=json.dumps(details, ensure_ascii=False, indent=2),
+                        )
+                        yield {"type": "approval_required", "approval": req.to_public()}
+                        dec = await GLOBAL_APPROVAL_BROKER.wait_for_decision(req)
+                        yield {"type": "approval_resolved", "approval_id": req.approval_id, **dec}
+                        if dec["decision"] == "allow_once":
+                            approved = True
+                            result = await asyncio.to_thread(registry.install, workspace, preview["token"])
+                            emit_event(workspace, "skills_changed", {})
+                        else:
+                            result = {"error": True, "code": "USER_REJECTED", "message": "用户未允许安装技能。"}
+                    except HarnessError as exc:
+                        result = exc.to_dict()
+                    finally:
+                        if preview:
+                            registry.discard(preview["token"])
+                    is_err = bool(result.get("error"))
                 else:
                     # Check 3-mode HITL approval gate
                     approved = True
@@ -1700,8 +1846,24 @@ async def run_agent_turn_stream(
                             result = await _execute_tool_async(workspace, project, fn, fn_args)
                         finally:
                             current_permission.reset(token)
-                        if result.get("document_id"):
-                            yield {"type": "document_created", "document_id": result["document_id"]}
+                        if fn in ("dashboard_draft", "data_ingest", "view_upsert", "source_materialize") and result.get(
+                            "document_id"
+                        ):
+                            change_doc = project.document_id != result["document_id"]
+                            if change_doc:
+                                project = documents.document(project, result["document_id"])
+                                documents.selected.set((project.project_id, project.document_id))
+                            if change_doc or fn == "dashboard_draft":
+                                widget_versions.set(
+                                    changes.revisions(PageManager(workspace, project)._load_page_or_none())
+                                )
+                                yield {"type": "document_created", "document_id": project.document_id}
+                            # Never forward local source paths, data samples or the entire view SQL registry.
+                            result = {
+                                k: result[k]
+                                for k in ("document_id", "title", "datasets", "revision", "dirty")
+                                if k in result
+                            }
                         is_err = bool(result.get("error")) or result.get("status") == "error"
 
                 consecutive_errors = consecutive_errors + 1 if (is_err and approved) else 0
@@ -1786,6 +1948,7 @@ async def run_btw_question(
     question: str,
     history: list[dict[str, Any]] | None = None,
     llm_override: dict[str, Any] | None = None,
+    effort: str = "default",
 ) -> dict[str, Any]:
     """Isolated `/btw` side question: reads workspace & recent history snapshot, NEVER mutates chat_history or blocks jobs."""
     cfg = LLMConfig.from_env_or_override(llm_override, workspace=workspace)
@@ -1811,47 +1974,29 @@ async def run_btw_question(
     msgs.append({"role": "user", "content": f"[/btw 旁路快问] {question}"})
 
     base = cfg.base_url.rstrip("/")
+    url = (base if base.endswith("/v1") else f"{base}/v1") + ("/messages" if is_anthropic else "/chat/completions")
+    headers = {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"}
+    payload = {"model": cfg.model, **output_limit(cfg, 1024), "messages": msgs}
+    if is_anthropic:
+        headers.update({"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"})
+        payload["system"] = system_prompt
+    params = effort_parameters(cfg, effort)
     try:
         async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(url, headers=headers, json={**payload, **params})
+            if (
+                params
+                and resp.is_error
+                and _effort_rejected({"kind": "http_error", "status": resp.status_code, "detail": resp.text}, params)
+            ):
+                resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
             if is_anthropic:
-                url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
-                resp = await client.post(
-                    url,
-                    headers={
-                        "x-api-key": cfg.api_key,
-                        "Authorization": f"Bearer {cfg.api_key}",
-                        "anthropic-version": "2023-06-01",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": cfg.model,
-                        "max_tokens": 1024,
-                        "system": system_prompt,
-                        "messages": msgs,
-                        "temperature": 0.2,
-                    },
-                )
-                resp.raise_for_status()
                 blocks = resp.json().get("content") or []
                 answer = "".join(
                     str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
                 ).strip()
             else:
-                url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
-                resp = await client.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {cfg.api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": cfg.model,
-                        "max_tokens": 1024,
-                        "messages": msgs,
-                        "temperature": 0.2,
-                    },
-                )
-                resp.raise_for_status()
                 answer = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
         return {
             "status": "ok",

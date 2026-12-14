@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from bi_harness.agent.llm_config import catalog, model_ref
+from bi_harness.agent.llm_config import catalog, check_effort, model_ref
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.global_config import load_global_settings
 
@@ -28,7 +28,7 @@ def coordinated(job, meta):
         if planner not in refs or executor not in refs:
             raise HarnessError("编排模型不可用，请重新选择")
 
-        async def draft(prompt, ref, history):
+        async def draft(prompt, ref, history, effort=None):
             token = worker_mode.set(True)
             try:
                 opts = {
@@ -38,9 +38,12 @@ def coordinated(job, meta):
                     "history": history,
                     "max_steps": 6,
                     "llm_override": model_ref(ref),
+                    "effort": effort or meta["effort"],
                     "image_ids": [],
                 }
                 async for ev in run_agent_turn_stream(ws, project, **opts):
+                    if ev["type"] == "effort_fallback":
+                        job.push_event(ev)
                     if ev["type"] == "done":
                         if ev["status"] != "ok":
                             raise HarnessError(ev.get("assistant_message") or "未完成")
@@ -67,6 +70,7 @@ def coordinated(job, meta):
                     **{
                         **kwargs,
                         "llm_override": model_ref(executor),
+                        "effort": meta["executor_effort"],
                         "user_message": goal + "\n按此计划执行并核验，不重复已完成改动：" + plan,
                     },
                 ):
@@ -107,7 +111,10 @@ def coordinated(job, meta):
                 if job.journal:
                     kwargs["history"] = [m for m in job.journal.history() if m.get("job_id") != job.job_id]
             return
-        prompt = f"""将目标拆分为至多 {limit} 个独立只读子任务。严格按用户的自然语言模型分配指示选择 ref；无法匹配填空，未指定默认 {executor}。仅输出 JSON 数组，每项包含 role, task, model 三个字符串。可用 ref: {json.dumps(refs, ensure_ascii=False)}。目标：{goal}"""
+        worker = meta["worker"] or executor
+        if worker not in refs:
+            raise HarnessError("子任务默认模型不可用，请重新选择")
+        prompt = f"""将目标拆分为至多 {limit} 个独立只读子任务。严格按用户的自然语言模型分配指示选择 ref；无法匹配填空，未指定默认 {worker}。仅输出 JSON 数组，每项包含 role, task, model 三个字符串。可用 ref: {json.dumps(refs, ensure_ascii=False)}。目标：{goal}"""
         yield {"type": "status", "message": "正在拆分并行任务…", "model": planner}
         raw, _ = await draft(prompt, planner, kwargs["history"])
         try:
@@ -133,21 +140,33 @@ def coordinated(job, meta):
         for t in tasks:
             if t.get("model") not in refs:
                 t["model"] = ""
+            t["effort"] = meta["worker_effort"]
         answer = await ask("swarm_plan", {"tasks": tasks, "models": refs, "parallel": parallel})
         if not answer.get("approved"):
             raise HarnessError("已取消分工")
         tasks = answer.get("tasks", tasks)
         if not valid_tasks(tasks) or any(t.get("model") not in refs for t in tasks):
             raise HarnessError("请明确选择每个子任务的模型")
+        for t in tasks:
+            t["effort"] = check_effort(t.get("effort", meta["worker_effort"]))
         sem = asyncio.Semaphore(parallel)
 
         async def work(i, t):
-            info = {"type": "worker", "child_id": str(i), "worker": t.get("role") or str(i), "model": t["model"]}
+            info = {
+                "type": "worker",
+                "child_id": str(i),
+                "worker": t.get("role") or str(i),
+                "model": t["model"],
+                "effort": t["effort"],
+            }
             try:
                 async with sem:
                     job.push_event({**info, "state": "running"})
                     text, usage = await draft(
-                        f"总目标：{goal}\n独立子任务：{t['task']}。只返回证据、建议及可应用草稿。", t["model"], []
+                        f"总目标：{goal}\n独立子任务：{t['task']}。只返回证据、建议及可应用草稿。",
+                        t["model"],
+                        [],
+                        t["effort"],
                     )
                     job.push_event({**info, "state": "done", "usage": usage})
                     return text

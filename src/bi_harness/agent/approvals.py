@@ -76,6 +76,8 @@ EXEC_TOOLS = {
 
 
 def classify_tool_category(tool_name: str) -> str:
+    if tool_name == "skill_install":
+        return "skill_install"
     if tool_name.startswith("mcp__") or tool_name.startswith("mcp:"):
         return "mcp"
     if tool_name in READ_TOOLS:
@@ -128,6 +130,8 @@ class ApprovalBroker:
 
     def needs_approval(self, project_id: str, tool_name: str, permission_mode: str = "strict") -> bool:
         cat = classify_tool_category(tool_name)
+        if cat == "skill_install":
+            return True
         if cat == "read":
             return False
         if permission_mode in ("full", "auto_all"):
@@ -182,6 +186,8 @@ class ApprovalBroker:
             return {"ok": False, "error": f"Approval '{approval_id}' not found or already resolved."}
         if decision not in ("allow_once", "allow_category_session", "reject"):
             return {"ok": False, "error": f"Invalid decision '{decision}'."}
+        if item.tool_name == "skill_install" and decision == "allow_category_session":
+            return {"ok": False, "error": "安装技能仅支持单次确认"}
         item.decision = decision
         item.feedback = feedback.strip()
         if decision == "allow_category_session":

@@ -9,9 +9,11 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from functools import lru_cache
 from typing import Any
 
+from bi_harness.agent.llm_config import check_effort
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.global_config import load_global_settings
 from bi_harness.core.state import StateManager
@@ -20,7 +22,19 @@ from bi_harness.core.workspace import ProjectPaths, utc_now_iso
 
 current_session = ContextVar("current_session", default="default")
 current_permission = ContextVar("current_permission", default="strict")
-DEFAULT = {"title": "新会话", "pinned": False, "archived": False, "orchestrate": False, "planner": "", "executor": ""}
+DEFAULT = {
+    "title": "新会话",
+    "pinned": False,
+    "archived": False,
+    "orchestrate": False,
+    "planner": "",
+    "executor": "",
+    "worker": "",
+    "document_id": "",
+    "effort": "default",
+    "executor_effort": "default",
+    "worker_effort": "default",
+}
 
 
 class QueueConsumed(RevisionConflict):
@@ -48,6 +62,9 @@ class Journal:
         self.project, self.sid = project, sid
         self.root = project.runtime_dir / "sessions"
         self.path = self.root / sid / "events.jsonl"
+        # Full transcripts are request-local. Do not keep every historical revision
+        # in a process-wide LRU, especially for long-running desktop sessions.
+        self._cached = None
 
     @contextmanager
     def _lock(self):
@@ -88,6 +105,7 @@ class Journal:
                     f.write(encoded)
                     f.flush()
                     os.fsync(f.fileno())
+                self._cached = None
                 return event
 
             if seq == 0 and self.sid == "default" and self.project.chat_history_path.is_file():
@@ -109,7 +127,7 @@ class Journal:
     def consume_queued(self, qid: str, message: dict | None = None):
         """A queue item has exactly one durable transition: withdrawn OR started."""
         with self._lock() as write:
-            pending = next((q for q in self.view()["queued"] if q["id"] == qid), None)
+            pending = next((q for q in self._projection()["queued"] if q["id"] == qid), None)
             if pending is None:
                 raise QueueConsumed("消息已执行或已撤回")
             if message is None:
@@ -132,18 +150,36 @@ class Journal:
                 if isinstance(event, dict) and event.get("session_id") == self.sid and event.get("seq", 0) > after:
                     yield event
 
-    def view(self, *, context=False):
+    def _stamp(self):
+        source = self.path
+        if self.sid == "default" and not source.is_file():
+            source = self.project.chat_history_path
+        try:
+            stat = source.stat()
+        except FileNotFoundError:
+            return None
+        return source, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def _projection(self):
+        stamp = self._stamp()
+        cached = self._cached
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
         meta = {**DEFAULT, "session_id": self.sid}
         messages = []
         pending = {}
         active = {}
         if not self.path.exists() and self.sid == "default" and self.project.chat_history_path.exists():
             messages = json.loads(self.project.chat_history_path.read_text(encoding="utf8"))
+        # Until the first checkpoint both views share the same sequence. Thereafter
+        # counts refer to the compacted sequence, not the complete UI transcript.
+        history = messages
         for ev in self.events():
             kind, d, tid = ev["type"], ev["data"], ev["turn_id"]
             meta["updated_at"] = ev["at"]
             if kind == "import":
                 messages = list(d)
+                history = messages
             elif kind == "meta":
                 meta.update(d)
             elif kind == "queued":
@@ -157,6 +193,8 @@ class Journal:
             elif kind == "message":
                 pending.pop(tid, None)
                 messages.append(d)
+                if history is not messages:
+                    history.append(d)
                 if d["role"] == "user":
                     if meta["title"] == "新会话":
                         meta["title"] = d["content"][:40]
@@ -166,38 +204,111 @@ class Journal:
                     if d.get("status") in ("cancelled", "error", "interrupted"):
                         for record in pending.values():
                             record["paused"] = True
-            elif kind == "checkpoint" and context:
-                messages = [d["summary"], *messages[d["count"] :]]
-        return {"meta": meta, "messages": messages, "queued": list(pending.values()), "unfinished": list(active)}
+            elif kind == "checkpoint":
+                history = [d["summary"], *history[d["count"] :]]
+        view = {
+            "meta": meta,
+            "messages": messages,
+            "history": history,
+            "queued": list(pending.values()),
+            "unfinished": list(active),
+        }
+        if stamp == self._stamp():
+            self._cached = (stamp, view)
+        return view
+
+    def snapshot(self):
+        """Return timeline and model history as of one replay of the session journal."""
+        return deepcopy(self._projection())
+
+    def view(self, *, context=False):
+        view = self._projection().copy()
+        history = view.pop("history")
+        if context:
+            view["messages"] = history
+        return deepcopy(view)
 
     def history(self):
-        return self.view(context=True)["messages"]
+        return deepcopy(self._projection()["history"])
+
+    def interrupt_unfinished(self, turn_ids):
+        """Recheck stale overview snapshots under the same lock as the terminal write."""
+        if not turn_ids:
+            return
+        with self._lock() as write:
+            requested = set(turn_ids)
+            for tid in self._projection()["unfinished"]:
+                if tid in requested:
+                    write(
+                        "message",
+                        {
+                            "role": "assistant",
+                            "content": "任务因应用退出而中断，未自动重试。",
+                            "status": "interrupted",
+                            "at": utc_now_iso(),
+                        },
+                        tid,
+                    )
+
+    def adopt_document(self, previous, document_id):
+        """Only move the binding if the user has not selected another board in the meantime."""
+        with self._lock() as write:
+            if self._projection()["meta"]["document_id"] != previous:
+                return False
+            if previous != document_id:
+                write("meta", {"document_id": document_id})
+            return True
 
     def update(self, patch: dict[str, Any]):
         patch = {k: v for k, v in patch.items() if k in DEFAULT and isinstance(v, type(DEFAULT[k]))}
+        for field in ("effort", "executor_effort", "worker_effort"):
+            if field in patch:
+                check_effort(patch[field])
+        if patch.get("document_id"):
+            from bi_harness.page.documents import document
+
+            document(self.project, patch["document_id"])
         if "title" in patch:
             patch["title"] = patch["title"].strip()[:100] or "新会话"
-        self.append("meta", patch)
-        return self.view()["meta"]
+        # The initial empty composer is not a transcript. A failed first send may
+        # be retried using the same id without adding placeholder messages.
+        if patch:
+            self.append("meta", patch)
+        return dict(self._projection()["meta"])
 
-    def list(self):
+    def list(self, *, current=None):
         ids = {"default"}
         if self.root.exists():
             ids.update(p.parent.name for p in self.root.glob("*/events.jsonl"))
+        ids.discard("new")
+
+        def summary(sid):
+            if sid == self.sid and (current is not None or self._cached is not None):
+                meta = _visible_meta(current if current is not None else self._projection())
+                return dict(meta) if meta else None
+            return Journal(self.project, sid)._summary()
+
         return sorted(
-            (Journal(self.project, s)._summary() for s in ids),
+            (meta for s in ids if (meta := summary(s)) is not None),
             key=lambda m: (m["pinned"], m.get("updated_at", ""), m["session_id"]),
             reverse=True,
         )
 
     def _summary(self):
-        if not self.path.is_file():
-            return self.view()["meta"]
-        stat = self.path.stat()
-        return dict(_cached_meta(self.project, self.sid, stat.st_size, stat.st_mtime_ns))
+        meta = _cached_meta(self.project, self.sid, self._stamp())
+        return dict(meta) if meta else None
+
+
+def _visible_meta(view):
+    meta = view["meta"]
+    if view["messages"] or view["queued"]:
+        return meta
+    if meta["session_id"] != "default" and (meta["pinned"] or meta["title"] != DEFAULT["title"]):
+        return meta
+    return None
 
 
 @lru_cache(maxsize=256)
-def _cached_meta(project, sid, size, mtime_ns):
+def _cached_meta(project, sid, stamp):
     # Do not replay every inactive transcript when the sidebar polls the project.
-    return Journal(project, sid).view()["meta"]
+    return _visible_meta(Journal(project, sid)._projection())

@@ -41,7 +41,9 @@ def build_system_prompt(
     if cat.get("modules"):
         runtime_lines.append(f"- **Custom BI Modules**: {', '.join(m['id'] for m in cat['modules'])}")
     if cat.get("components"):
-        runtime_lines.append(f"- **Custom BI Components** (`type='custom_component'`): {', '.join(c['id'] for c in cat['components'])}")
+        runtime_lines.append(
+            f"- **Custom BI Components** (`type='custom_component'`): {', '.join(c['id'] for c in cat['components'])}"
+        )
 
     if skills:
         skill_str = "; ".join(f"{s['name']} [{s.get('scope', 'builtin')}] ({s['title']})" for s in skills)
@@ -55,8 +57,8 @@ def build_system_prompt(
         )
         if project.document_id:
             runtime_lines.append(
-                f"- 当前看板草稿 document_id={project.document_id}。数据集为只读快照，先用 dataset_schema 检查。"
-                "仅改目标组件；如需导入、物化或新建视图，请用户切回项目。修改后由用户显式保存看板文件。"
+                f"- 当前看板草稿 document_id={project.document_id}。数据、视图和组件都属于此看板。先用 dataset_schema 检查。"
+                "用 data_ingest、source_materialize 和 view_upsert 进行文档建模，sql_run 仅用于查询。修改后由用户显式保存看板文件。"
             )
         if project.extra_roots:
             extras = ", ".join(str(r) for r in project.extra_roots)
@@ -78,7 +80,9 @@ def build_system_prompt(
                 if g_idx.exists():
                     g_text = g_idx.read_text(encoding="utf-8").strip()
                     if g_text:
-                        runtime_lines.extend(["", "## Global Shared Calibers (`~/.bi-harness/shared/INDEX.md`)", g_text[:2000]])
+                        runtime_lines.extend(
+                            ["", "## Global Shared Calibers (`~/.bi-harness/shared/INDEX.md`)", g_text[:2000]]
+                        )
             except Exception:
                 pass
         if project.memory_md_path.exists():
@@ -87,7 +91,7 @@ def build_system_prompt(
                 runtime_lines.extend(
                     [
                         "",
-                        "## Active Project Persistent Memory (`memory/MEMORY.md`)",
+                        f"## Active Project Persistent Memory (`{project.memory_md_path.relative_to(project.root).as_posix()}`)",
                         mem_text[:4000],
                     ]
                 )

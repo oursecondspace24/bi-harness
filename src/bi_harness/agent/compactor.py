@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from bi_harness.agent.llm_config import ResolvedLLMConfig
+from bi_harness.agent.llm_config import ResolvedLLMConfig, output_limit
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 
 
@@ -111,7 +111,7 @@ def _deterministic_summary(older: list[dict[str, Any]], focus_note: str = "") ->
     if assistant_points:
         lines.append("\n**阶段结论与进展**：")
         lines.extend(assistant_points[-5:])
-    lines.append("\n> 注：已确认的业务口径请始终以 `memory/MEMORY.md` 和 `memory/calibers.json` 为准。")
+    lines.append("\n> 注：已确认的业务口径请始终以项目记忆和口径账本为准（通过 `memory_read` 读取）。")
     return "\n".join(lines)
 
 
@@ -131,7 +131,7 @@ async def _llm_summarize(
     transcript = "\n".join(transcript_lines)[-16000:]
 
     prompt = (
-        "你是数据分析工作台（BI Harness）的上下文压缩器。请将以下早期对话压缩为精炼的 Markdown 摘要（不超过 450 字），"
+        "你是 BI Harness 的上下文压缩器。请将以下早期对话压缩为精炼的 Markdown 摘要（不超过 450 字），"
         "必须严格保留：\n"
         "1. 已确认的业务指标口径、过滤条件与数据表/视图名称；\n"
         "2. 已创建的脚本、视图、探索卡片或 BI 看板组件 ID；\n"
@@ -155,8 +155,7 @@ async def _llm_summarize(
                     },
                     json={
                         "model": llm_cfg.model,
-                        "max_tokens": 900,
-                        "temperature": 0.1,
+                        **output_limit(llm_cfg, 900),
                         "messages": [{"role": "user", "content": prompt}],
                     },
                 )
@@ -176,8 +175,7 @@ async def _llm_summarize(
                     },
                     json={
                         "model": llm_cfg.model,
-                        "max_tokens": 900,
-                        "temperature": 0.1,
+                        **output_limit(llm_cfg, 900),
                         "messages": [{"role": "user", "content": prompt}],
                     },
                 )

@@ -68,10 +68,11 @@ from bi_harness.explore.manager import ExploreManager
 from bi_harness.export.exporter import export_page
 from bi_harness.fs.manager import DirectorySandbox
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
-from bi_harness.page import changes, documents
+from bi_harness.page import changes, documents, models
 from bi_harness.page.catalog import CatalogManager
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
+from bi_harness.server import composer, studio
 from bi_harness.server.canvas import router as canvas_router
 from bi_harness.server.harness import DocumentScope
 from bi_harness.server.harness import router as harness_router
@@ -199,6 +200,7 @@ class RunSqlRequest(BaseModel):
     sql: str
     limit: int = 500
     read_only: bool = False
+    file_preview: bool = False
 
 
 class RunPythonRequest(BaseModel):
@@ -263,6 +265,10 @@ class CatalogApplyModuleRequest(BaseModel):
 
 
 class AgentStartRequest(BaseModel):
+    file_refs: list[str] = []
+    effort: str | None = None
+    executor_effort: str | None = None
+    worker_effort: str | None = None
     target_widget_id: str | None = None
     revision: str | None = None
     active_global_filters: dict[str, Any] = {}
@@ -283,6 +289,8 @@ class AgentAnswerRequest(BaseModel):
 class BtwRequest(BaseModel):
     question: str
     llm_config: dict[str, Any] | None = None
+    planner: str | None = None
+    effort: str | None = None
 
 
 class CompactRequest(BaseModel):
@@ -291,11 +299,15 @@ class CompactRequest(BaseModel):
     keep_recent: int = 4
 
 
-def create_app(workspace: Workspace | None = None, *, auth_token: str | None = None) -> FastAPI:
+def create_app(
+    workspace: Workspace | None = None, *, auth_token: str | None = None, initial_folder: str | None = None
+) -> FastAPI:
     ws = workspace or Workspace()
     effective_token = auth_token if auth_token is not None else os.environ.get("BIH_AUTH_TOKEN", "").strip()
-    app = FastAPI(title="BI Harness Studio", version="3.0.0")
+    app = FastAPI(title="BI Harness Studio", version="3.1.0")
 
+    app.include_router(studio.router(ws, initial_folder))
+    app.include_router(composer.router(ws))
     app.include_router(canvas_router(ws))
     app.include_router(harness_router(ws))
     app.add_middleware(DocumentScope)
@@ -386,7 +398,7 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
         if result.get("ok") and isinstance(body, dict) and body.get("provider_id"):
             from bi_harness.agent.llm_config import cache_models
 
-            cache_models(body["provider_id"], [item["id"] for item in result["models"]])
+            cache_models(body["provider_id"], result["models"])
         return result
 
     @app.post("/api/llm/test")
@@ -422,32 +434,35 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
     @app.get("/api/projects/{project_id}/overview")
     async def api_project_overview(project_id: str, session_id: str = "default"):
         p = ws.get_project(project_id)
-        # Reconcile interrupted turns on the job manager's event loop before releasing it.
         journal = Journal(p, session_id)
-        if not GLOBAL_JOB_MANAGER.get_job(project_id, session_id):
-            for tid in journal.view()["unfinished"]:
-                journal.append(
-                    "message",
-                    {
-                        "role": "assistant",
-                        "content": "任务因应用退出而中断，未自动重试。",
-                        "status": "interrupted",
-                        "at": utc_now_iso(),
-                    },
-                    tid,
-                )
-        # Catalog, DuckDB and filesystem reads must not interrupt another session's SSE stream.
-        data = await asyncio.to_thread(_project_snapshot, p, journal)
-        data["active_job"] = GLOBAL_JOB_MANAGER.get_job_summary(project_id, session_id)
+        # Journal replay, catalog and DuckDB reads must not block another session's SSE stream.
+        # Retry once if a turn started, completed or created a document during those reads.
+        job = GLOBAL_JOB_MANAGER.get_job_summary(project_id, session_id)
+        for _ in range(2):
+            view = await asyncio.to_thread(journal.snapshot)
+            if view["unfinished"] and not GLOBAL_JOB_MANAGER.get_job(project_id, session_id):
+                await asyncio.to_thread(journal.interrupt_unfinished, view["unfinished"])
+                view = await asyncio.to_thread(journal.snapshot)
+            data = await asyncio.to_thread(_project_snapshot, p, journal, view)
+            previous, job = job, GLOBAL_JOB_MANAGER.get_job_summary(project_id, session_id)
+            if all((previous or {}).get(k) == (job or {}).get(k) for k in ("job_id", "status", "document_id")):
+                break
+        data["active_job"] = job
         data["pending_approvals"] = GLOBAL_APPROVAL_BROKER.list_pending(project_id, session_id)
         return data
 
-    def _project_snapshot(p, journal):
+    def _project_snapshot(p, journal, view):
+        # A session binding survives hiding the preview and a full restart. Explicit document
+        # routes (including a switch in progress) must win over the journal's previous selection.
+        if not p.document_id and journal.sid != "new":
+            bound = view["meta"].get("document_id")
+            if bound and (p.runtime_dir / "documents" / bound / "local.json").is_file():
+                p = documents.document(p, bound)
         sm = StateManager(p)
         pm = PageManager(ws, p)
         relations: list[dict[str, Any]] = []
         views: list[dict[str, Any]] = []
-        if p.duckdb_path.exists():
+        if (p.document_id or p.layout == "legacy") and p.duckdb_path.exists():
             with open_project_db(p, read_only=True) as con:
                 relations = list_relations(con)
             views = list_views(p)
@@ -456,12 +471,11 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
             if p.lineage_path.exists()
             else {"nodes": [], "edges": []}
         )
-        view = journal.view()
         chat_history = view["messages"]
         effective, origin = permission(p)
-        mt_path = p.root / "metric_tree.json"
+        mt_path = p.metric_tree_path
         metric_tree = json.loads(mt_path.read_text(encoding="utf-8")) if mt_path.exists() else None
-        data_docs = DataDocManager(ws, p).list_docs() if p.docs_dir.exists() else []
+        data_docs = DataDocManager(ws, p).list_docs() if p.is_initialized and p.docs_dir.exists() else []
         initialized = p.is_initialized
         sources = SourceManager(ws, p).list_sources() if (initialized or p.sources_manifest_path.exists()) else []
         assets = AssetManager(ws, p).list_assets() if (initialized or p.assets_manifest_path.exists()) else []
@@ -477,16 +491,23 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
         llm_status = get_public_llm_status(ws)
         ctx_usage = estimate_context_usage(
             sys_prompt_prev,
-            journal.history(),
+            view["history"],
             model_id=model_ref(view["meta"]["planner"])["model"] or llm_status.get("model", ""),
         )
+        state = sm.load_state()
+        boards = documents.listing(p)
+        standalone = studio.standalone(p.root)
+        if standalone and boards:
+            state["title"] = Path(boards[0]["path"]).name or boards[0]["title"]
         return {
             "project_id": p.project_id,
+            "standalone": standalone,
             "folder_path": str(p.root),
             "extra_dirs": [str(d) for d in p.extra_roots],
             "layout": p.layout,
             "initialized": initialized,
-            "state": sm.load_state(),
+            "legacy_page_available": initialized and (p.root / "page.json").is_file(),
+            "state": state,
             "decisions": sm.get_decisions(),
             "patch_lock": sm.get_patch_lock(),
             "page": page,
@@ -508,10 +529,10 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
             "lineage": lineage,
             "chat_history": chat_history,
             "session": view["meta"],
-            "sessions": journal.list(),
+            "sessions": journal.list(current=view),
             "queued": view["queued"],
             "document_id": p.document_id,
-            "documents": documents.listing(p),
+            "documents": boards,
             "permission": effective,
             "permission_source": origin,
             "context_usage": ctx_usage,
@@ -555,9 +576,14 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
     @app.post("/api/projects/{project_id}/materialize")
     def api_materialize_and_promote(project_id: str, body: MaterializeAndPromoteRequest):
         p = ws.get_project(project_id)
-        mat_res = SourceManager(ws, p).materialize_sources(body.specs) if body.specs else {"materialized": []}
+        if p.document_id and body.specs:
+            mat_res = models.materialize(ws, p, body.specs)
+        elif body.specs and p.layout == "folder":
+            raise HarnessError("请先选择看板，再导入数据。")
+        else:
+            mat_res = SourceManager(ws, p).materialize_sources(body.specs) if body.specs else {"materialized": []}
         gate_res = None
-        if body.unlock_phase_2:
+        if body.unlock_phase_2 and not p.document_id:
             gate_res = StateManager(p).approve_gate(
                 decisions=body.decisions,
                 approved_by="analyst",
@@ -900,11 +926,7 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
                 if child.name.startswith("."):
                     continue
                 if child.is_dir():
-                    is_bih = (
-                        (child / ".bih").is_dir()
-                        or (child / "state.json").exists()
-                        or (child / "workspace.duckdb").exists()
-                    )
+                    is_bih = (child / ".bih").is_dir() or (child / "state.json").exists()
                     dirs.append({"name": child.name, "path": str(child), "is_bih": is_bih})
                 elif child.suffix.lower() in (".csv", ".xlsx", ".xls", ".parquet"):
                     data_files += 1
@@ -1027,7 +1049,12 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
     @app.post("/api/projects/{project_id}/files/run-sql")
     def api_files_run_sql(project_id: str, body: RunSqlRequest):
         p = ws.get_project(project_id)
-        return DirectorySandbox(ws, p).run_sql(body.sql, limit=body.limit, read_only=body.read_only)
+        return DirectorySandbox(ws, p).run_sql(
+            body.sql,
+            limit=body.limit,
+            read_only=body.read_only or bool(p.document_id) or p.layout == "folder",
+            file_preview=body.file_preview,
+        )
 
     @app.post("/api/projects/{project_id}/files/run-python")
     def api_files_run_python(project_id: str, body: RunPythonRequest):
@@ -1037,10 +1064,14 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
     @app.post("/api/projects/{project_id}/files/ingest-to-db")
     def api_files_ingest_to_db(project_id: str, body: IngestFolderFileRequest):
         p = ws.get_project(project_id)
-        ensure_project_runtime_initialized(p)
         sb = DirectorySandbox(ws, p)
         abs_target = sb.resolve_safe_path(body.path)
-        res = ingest_data(ws, p, source=str(abs_target), table_name=body.table_name, sheet=body.sheet, mode=body.mode)
+        if p.document_id:
+            return models.ingest(ws, p, str(abs_target), body.table_name, body.sheet, body.mode)
+        if p.layout == "folder":
+            raise HarnessError("请先创建或选择看板")
+        ensure_project_runtime_initialized(p)
+        res = ingest_data(ws, p, source=str(abs_target), table_name=body.table_name, sheet_name=body.sheet)
         emit_event(ws, "relations_changed", {"project_id": project_id, "table": body.table_name})
         return res
 
@@ -1059,6 +1090,8 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
                     subprocess.Popen(["open", str(target)])
             elif sys.platform.startswith("linux"):
                 subprocess.Popen(["xdg-open", str(target if target.is_dir() else target.parent)])
+            elif sys.platform == "win32":
+                os.startfile(str(target if target.is_dir() else target.parent))
             return {"status": "ok", "path": str(target)}
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
@@ -1140,6 +1173,11 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
     @app.post("/api/projects/{project_id}/dirs")
     def api_update_project_extra_dirs(project_id: str, body: UpdateExtraDirsRequest):
         p = ws.get_project(project_id)
+        if any(
+            not Path(x).expanduser().is_dir() or not os.access(Path(x).expanduser(), os.W_OK | os.R_OK)
+            for x in body.extra_dirs
+        ):
+            raise HarnessError("请选择存在且可读写的附加目录")
         updated = ws.update_extra_dirs(p, body.extra_dirs)
         emit_event(
             ws,
@@ -1154,9 +1192,9 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
         }
 
     @app.get("/api/projects/{project_id}/files/inspect-db")
-    def api_files_inspect_db(project_id: str, path: str):
+    def api_files_inspect_db(project_id: str, path: str, table: str | None = None):
         p = ws.get_project(project_id)
-        return DirectorySandbox(ws, p).inspect_duckdb_file(path)
+        return DirectorySandbox(ws, p).inspect_duckdb_file(path, table)
 
     @app.get("/api/projects/{project_id}/files/raw")
     def api_files_raw(project_id: str, path: str):
@@ -1232,6 +1270,10 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
             llm_config=body.llm_config,
             permission_mode=body.permission_mode,
             command_mode=body.command_mode,
+            file_refs=body.file_refs,
+            effort=body.effort,
+            executor_effort=body.executor_effort,
+            worker_effort=body.worker_effort,
             target_widget_id=body.target_widget_id,
             revision=body.revision,
             filters=body.active_global_filters,
@@ -1279,14 +1321,15 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
     async def api_chat_btw(project_id: str, body: BtwRequest, session_id: str = "default"):
         """Isolated `/btw` side question — never mutates chat_history.json or blocks active background jobs."""
         p = ws.get_project(project_id)
-        journal = Journal(p, session_id)
-        history = journal.history()
+        snapshot = await asyncio.to_thread(Journal(p, session_id).snapshot)
+        meta = snapshot["meta"]
         return await run_btw_question(
             ws,
             p,
             question=body.question,
-            history=history,
-            llm_override=body.llm_config or model_ref(journal.view()["meta"]["planner"]),
+            history=snapshot["history"],
+            llm_override=body.llm_config or model_ref(body.planner or meta["planner"]),
+            effort=body.effort or meta["effort"],
         )
 
     @app.post("/api/projects/{project_id}/chat/compact")

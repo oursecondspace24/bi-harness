@@ -19,12 +19,28 @@ from typing import Any
 
 import httpx
 
+from bi_harness.core.errors import HarnessError
 from bi_harness.core.storage import replace_json
 from bi_harness.core.workspace import Workspace
 
 CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 LOCAL_LLM_CONFIG_FILE = ".bih_llm.json"
 _registry_lock = threading.RLock()
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _advertised_efforts(item):
+    """Prefer explicit levels, never infer them from presence of a model id or a bare true flag."""
+    if not isinstance(item, dict):
+        return {}
+    caps = item.get("capabilities")
+    for source in (item, caps if isinstance(caps, dict) else {}):
+        for key in ("supported_reasoning_efforts", "reasoning_efforts", "effort_levels"):
+            if isinstance(levels := source.get(key), list):
+                return {"efforts": [level for level in EFFORTS if level in levels]}
+        if source.get("supports_reasoning_effort") is False or source.get("reasoning") is False:
+            return {"efforts": []}
+    return {}
 
 
 @dataclass
@@ -107,9 +123,20 @@ def load_saved_llm_settings(workspace: Workspace | None) -> dict[str, Any]:
     if not fp or not fp.exists():
         return {}
     try:
-        return json.loads(fp.read_text(encoding="utf-8"))
+        settings = json.loads(fp.read_text(encoding="utf-8"))
+        return settings if isinstance(settings, dict) else {}
     except Exception:
         return {}
+
+
+def _selection(saved: dict[str, Any], mode: str) -> tuple[str, str]:
+    """Read a per-source preference, falling back to 3.0's active selection only for its owner."""
+    active = saved.get("mode", "manual") == mode
+    model = saved.get(f"{mode}_model", saved.get("model") if active else "")
+    protocol = saved.get(f"{mode}_protocol", saved.get("protocol") if active else "")
+    if protocol not in ("openai", "anthropic"):
+        protocol = "anthropic" if mode == "claude_code" else "openai"
+    return str(model or ""), protocol
 
 
 def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str, Any]:
@@ -119,15 +146,12 @@ def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str
     if mode not in ("claude_code", "manual"):
         mode = "claude_code"
 
-    protocol = str(
-        payload.get("protocol") or existing.get("protocol") or ("anthropic" if mode == "claude_code" else "openai")
-    ).strip()
+    previous_model, previous_protocol = _selection(existing, mode)
+    protocol = str(payload.get("protocol") or previous_protocol).strip()
     if protocol not in ("anthropic", "openai"):
         protocol = "anthropic" if mode == "claude_code" else "openai"
 
-    model = _clean_model_slug(
-        str(payload.get("model") if payload.get("model") is not None else existing.get("model") or "")
-    )
+    model = _clean_model_slug(str(payload.get("model") if payload.get("model") is not None else previous_model))
     manual_base_url = (
         str(payload.get("base_url") if payload.get("base_url") is not None else existing.get("base_url") or "")
         .strip()
@@ -143,7 +167,7 @@ def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str
         manual_api_key = str(existing.get("api_key") or "")
 
     custom_models = payload.get("custom_models")
-    if not isinstance(custom_models, list):
+    if mode != "manual" or not isinstance(custom_models, list):
         custom_models = existing.get("custom_models") or []
     clean_custom = [str(m).strip() for m in custom_models if str(m).strip()]
 
@@ -155,6 +179,9 @@ def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str
         "model": model,
         "custom_models": clean_custom[:100],
     }
+    for source in ("manual", "claude_code"):
+        selected = (model, protocol) if mode == source else _selection(existing, source)
+        saved[f"{source}_model"], saved[f"{source}_protocol"] = selected
     fp = _saved_config_path(workspace)
     assert fp is not None
     replace_json(fp, saved)
@@ -171,17 +198,16 @@ def resolve_effective_llm_config(
 ) -> ResolvedLLMConfig | None:
     """Resolve effective LLM configuration: runtime override -> saved .bih_llm.json -> Claude Code preset -> env."""
     ov = override or {}
+    saved = load_saved_llm_settings(workspace)
+    manual_model, manual_protocol = _selection(saved, "manual")
+    claude_model, claude_protocol = _selection(saved, "claude_code")
     if pid := ov.get("provider_id"):
         if pid == "claude":
-            local = read_claude_code_preset()
-            if not local["available"]:
-                return None
-            ov = {"mode": "claude_code", "protocol": "anthropic", "model": ov.get("model") or local["default_model"]}
+            ov = {"mode": "claude_code", "model": ov.get("model") or claude_model}
         elif pid == "manual":
-            saved = load_saved_llm_settings(workspace)
             if not saved.get("api_key"):
                 return None
-            ov = {"mode": "manual", "model": ov.get("model") or saved.get("model")}
+            ov = {"mode": "manual", "model": ov.get("model") or manual_model}
         elif pid != "default":
             provider = providers().get(pid)
             if not provider:
@@ -193,10 +219,11 @@ def resolve_effective_llm_config(
                 provider["protocol"],
                 pid,
             )
-    saved = load_saved_llm_settings(workspace)
     claude = read_claude_code_preset()
 
     mode = str(ov.get("mode") or saved.get("mode") or ("claude_code" if claude["available"] else "manual")).strip()
+    if pid == "default":
+        mode = "env"
 
     # 1. Explicit full override (e.g. from test button or per-request manual config)
     if ov.get("api_key") and ov.get("base_url"):
@@ -206,15 +233,15 @@ def resolve_effective_llm_config(
         return ResolvedLLMConfig(
             api_key=str(ov["api_key"]).strip(),
             base_url=str(ov["base_url"]).strip().rstrip("/"),
-            model=str(ov.get("model") or saved.get("model") or claude["default_model"] or "gpt-4o-mini").strip(),
+            model=str(ov.get("model") or manual_model or "gpt-4o-mini").strip(),
             protocol=proto,
             source="override",
         )
 
     # 2. Claude Code local proxy mode
     if mode == "claude_code" and claude["available"]:
-        model = _clean_model_slug(str(ov.get("model") or saved.get("model") or claude["default_model"]))
-        proto = str(ov.get("protocol") or saved.get("protocol") or "anthropic").strip()
+        model = _clean_model_slug(str(ov.get("model") or claude_model or claude["default_model"]))
+        proto = str(ov.get("protocol") or claude_protocol).strip()
         if proto not in ("anthropic", "openai"):
             proto = "anthropic"
         return ResolvedLLMConfig(
@@ -225,22 +252,27 @@ def resolve_effective_llm_config(
             source="claude_code",
         )
 
+    if ov.get("mode") == "claude_code":
+        # An explicit selection/test must not silently reach a different provider.
+        return None
     # 3. Persisted manual configuration in .bih_llm.json
     manual_key = str(ov.get("api_key") or saved.get("api_key") or "").strip()
     manual_url = str(ov.get("base_url") or saved.get("base_url") or "").strip().rstrip("/")
-    if manual_key:
-        proto = str(ov.get("protocol") or saved.get("protocol") or "openai").strip()
+    if manual_key and mode != "env":
+        proto = str(ov.get("protocol") or manual_protocol).strip()
         if proto not in ("anthropic", "openai"):
             proto = "openai"
         return ResolvedLLMConfig(
             api_key=manual_key,
             base_url=manual_url
             or ("https://api.anthropic.com/v1" if proto == "anthropic" else "https://api.openai.com/v1"),
-            model=str(ov.get("model") or saved.get("model") or "gpt-4o-mini").strip(),
+            model=str(ov.get("model") or manual_model or "gpt-4o-mini").strip(),
             protocol=proto,
             source="manual",
         )
 
+    if ov.get("mode") == "manual":
+        return None
     # 4. Environment variable fallback
     env_key = (
         os.environ.get("BIH_LLM_API_KEY")
@@ -284,16 +316,20 @@ def get_public_llm_status(workspace: Workspace | None = None) -> dict[str, Any]:
     claude = read_claude_code_preset()
     eff = resolve_effective_llm_config(workspace)
     mode = str(saved.get("mode") or ("claude_code" if claude["available"] else "manual"))
+    manual_model, manual_protocol = _selection(saved, "manual")
+    claude_model, claude_protocol = _selection(saved, "claude_code")
     return {
-        "configured": eff is not None,
+        "configured": bool(eff and eff.model),
         "active_source": eff.source if eff else None,
         "mode": mode,
         "protocol": eff.protocol if eff else str(saved.get("protocol") or "anthropic"),
-        "model": eff.model if eff else str(saved.get("model") or claude["default_model"] or "gpt-4o-mini"),
+        "model": eff.model if eff else str(saved.get("model") or claude["default_model"]),
         "claude_code": {
             "available": claude["available"],
             "base_url": claude["base_url"],
             "default_model": claude["default_model"],
+            "selected_model": claude_model or claude["default_model"],
+            "selected_protocol": claude_protocol,
             "key_hint": _mask_secret(claude["api_key"]),
             "models": claude["models"],
         },
@@ -301,8 +337,8 @@ def get_public_llm_status(workspace: Workspace | None = None) -> dict[str, Any]:
             "base_url": str(saved.get("base_url") or ""),
             "has_api_key": bool(saved.get("api_key")),
             "key_hint": _mask_secret(str(saved.get("api_key") or "")),
-            "protocol": str(saved.get("protocol") or "openai"),
-            "model": str(saved.get("model") or ""),
+            "protocol": manual_protocol,
+            "model": manual_model,
             "custom_models": saved.get("custom_models") or [],
         },
     }
@@ -333,7 +369,7 @@ async def fetch_remote_models(
             resp.raise_for_status()
             body = resp.json()
         raw_list = body.get("data") if isinstance(body, dict) else (body if isinstance(body, list) else [])
-        models: list[dict[str, str]] = []
+        models: list[dict[str, Any]] = []
         seen: set[str] = set()
         for item in raw_list or []:
             mid = (
@@ -350,11 +386,19 @@ async def fetch_remote_models(
                         "description": str(item.get("owned_by") or "remote /v1/models")
                         if isinstance(item, dict)
                         else "",
+                        **_advertised_efforts(item),
                     }
                 )
         return {"ok": True, "url": url, "count": len(models), "models": models}
     except Exception as exc:
         return {"ok": False, "url": url, "models": [], "error": str(exc)}
+
+
+def output_limit(cfg, tokens: int) -> dict[str, int]:
+    """Newer Chat Completions models count reasoning and response tokens together."""
+    if cfg.protocol == "openai" and re.match(r"^(?:o[134]|gpt-5)(?:[.-]|$)", cfg.model.lower()):
+        return {"max_completion_tokens": tokens}
+    return {"max_tokens": tokens}
 
 
 async def test_llm_connection(
@@ -382,7 +426,7 @@ async def test_llm_connection(
                     },
                     json={
                         "model": cfg.model,
-                        "max_tokens": 32,
+                        **output_limit(cfg, 32),
                         "messages": [{"role": "user", "content": "Reply with OK"}],
                     },
                 )
@@ -403,7 +447,7 @@ async def test_llm_connection(
                     },
                     json={
                         "model": cfg.model,
-                        "max_tokens": 32,
+                        **output_limit(cfg, 32),
                         "messages": [{"role": "user", "content": "Reply with OK"}],
                     },
                 )
@@ -450,6 +494,88 @@ def model_ref(ref):
     return {"provider_id": pid, "model": model} if sep else {"model": ref}
 
 
+def check_effort(value):
+    if value not in ("default", *EFFORTS):
+        raise HarnessError("不支持的思考强度")
+    return value
+
+
+def _overrides():
+    path = _provider_file().with_name("efforts.json")
+    return json.loads(path.read_text("utf8")) if path.is_file() else {}
+
+
+def _thinking_mode(model):
+    if re.search(r"claude-(?:opus|sonnet)-4[.-][6-9](?:-|$)", model.lower()):
+        return "adaptive"
+    if re.search(r"claude-(?:3[.-]7|(?:sonnet|opus|haiku)-4)(?:-|$)", model.lower()):
+        return "budget"
+    return None
+
+
+def allowed_efforts(protocol, model, provider_id, overrides=None, advertised=None):
+    """A /models listing alone does not imply any reasoning API support."""
+    if overrides is None:
+        overrides = _overrides()
+    key = f"{protocol}:{provider_id}::{model}"
+    if key in overrides:
+        return overrides[key]
+    if advertised is None:
+        path = _provider_file().with_name("model_efforts.json")
+        advertised = json.loads(path.read_text("utf8")) if path.is_file() else {}
+    if model in advertised.get(provider_id, {}):
+        return advertised[provider_id][model]
+    mid = model.lower()
+    if protocol == "openai":
+        if re.match(r"^gpt-5\.[2-9](?:-|$)", mid) and not re.search(r"-(chat|pro)(-|$)", mid):
+            return list(EFFORTS[:4])
+        if re.match(r"^(?:o[134]|gpt-5(?:\.1)?)(?:-|$)", mid) and not re.search(r"-(chat|pro|preview)(-|$)", mid):
+            return list(EFFORTS[:3])
+    elif protocol == "anthropic" and (mode := _thinking_mode(mid)):
+        if mode == "budget":
+            return list(EFFORTS[:4])
+        if "opus" in mid:
+            return list(EFFORTS) if re.search(r"4[.-][7-9]", mid) else [*EFFORTS[:3], "max"]
+        return list(EFFORTS[:3])
+    return []
+
+
+def save_efforts(ws, ref: str, levels: list[str] | None):
+    with _registry_lock:
+        parsed = model_ref(ref)
+        pid, model = parsed.get("provider_id"), parsed["model"]
+        provider = next(
+            (p for p in catalog(ws, with_capabilities=True) if p["id"] == pid and model in p["models"]), None
+        )
+        if not provider:
+            raise HarnessError("请选择已配置的服务商和模型")
+        if levels is not None and any(level not in EFFORTS for level in levels):
+            raise HarnessError("无效的强度档位")
+        protocol = provider["protocol"]
+        key = f"{protocol}:{ref}"
+        overrides = _overrides()
+        if levels is None:
+            overrides.pop(key, None)
+        else:
+            overrides[key] = [level for level in EFFORTS if level in levels]
+        replace_json(_provider_file().with_name("efforts.json"), overrides)
+        return {"ref": ref, "levels": allowed_efforts(protocol, model, pid, overrides)}
+
+
+def effort_parameters(cfg, level: str):
+    """Build a protocol-specific request without assuming all compatible APIs support it."""
+    pid = {"env": "default", "claude_code": "claude"}.get(cfg.source, cfg.source)
+    supported = allowed_efforts(cfg.protocol, cfg.model, pid)
+    if check_effort(level) == "default" or level not in supported:
+        return {}
+    if cfg.protocol == "openai":
+        return {"reasoning_effort": level}
+    if _thinking_mode(cfg.model) == "budget":
+        budget = {"low": 1024, "medium": 4096, "high": 8192, "xhigh": 16384, "max": 24576}[level]
+        return {"thinking": {"type": "enabled", "budget_tokens": budget}, "max_tokens": 4096 + budget}
+    return {"thinking": {"type": "adaptive"}, "output_config": {"effort": level}}
+
+
 def save_provider(payload):
     with _registry_lock:
         return _save_provider(payload)
@@ -485,6 +611,14 @@ def _save_provider(payload):
 
 def cache_models(pid, models):
     with _registry_lock:
+        names = {m["id"]: m["label"] for m in models if isinstance(m, dict) and m.get("label")}
+        levels = {m["id"]: m["efforts"] for m in models if isinstance(m, dict) and "efforts" in m}
+        models = [m["id"] if isinstance(m, dict) else m for m in models]
+        for filename, data in (("model_names.json", names), ("model_efforts.json", levels)):
+            path = _provider_file().with_name(filename)
+            cached = json.loads(path.read_text("utf8")) if path.is_file() else {}
+            cached[pid] = data
+            replace_json(path, cached)
         if pid in providers():
             _save_provider({"id": pid, "models": models})
             return
@@ -494,14 +628,20 @@ def cache_models(pid, models):
         replace_json(path, cached)
 
 
-def catalog(ws):
+def catalog(ws, *, with_capabilities=False):
     status = get_public_llm_status(ws)
     items = []
     if status["active_source"] == "env":
         items.append({"id": "default", "name": "默认接口", "models": [status["model"]]})
     c = status["claude_code"]
     if c["available"]:
-        items.append({"id": "claude", "name": "Claude Code · API", "models": [m["id"] for m in c["models"]]})
+        items.append(
+            {
+                "id": "claude",
+                "name": "Claude Code · API",
+                "models": [c["selected_model"], *[m["id"] for m in c["models"]]],
+            }
+        )
     m = status["manual"]
     if m["has_api_key"]:
         items.append(
@@ -509,15 +649,36 @@ def catalog(ws):
         )
     path = _provider_file().with_name("models.json")
     cached = json.loads(path.read_text("utf8")) if path.is_file() else {}
-    active = "claude" if status["active_source"] == "claude_code" else status["active_source"]
+    active = {"claude_code": "claude", "env": "default"}.get(status["active_source"], status["active_source"])
     for item in items:
         selected = [status["model"]] if item["id"] == active else []
         item["models"] = list(dict.fromkeys(filter(None, [*selected, *item["models"], *cached.get(item["id"], [])])))
     items.sort(key=lambda item: item["id"] != active)
-    return items + [
+    items += [
         {"id": k, "name": v["name"], "models": v["models"], "protocol": v["protocol"], "base_url": v["base_url"]}
         for k, v in providers().items()
     ]
+    if with_capabilities:
+        labels_path = _provider_file().with_name("model_names.json")
+        names = json.loads(labels_path.read_text("utf8")) if labels_path.is_file() else {}
+        levels_path = _provider_file().with_name("model_efforts.json")
+        advertised = json.loads(levels_path.read_text("utf8")) if levels_path.is_file() else {}
+        overrides = _overrides()
+        protocols = {"claude": c["selected_protocol"], "manual": m["protocol"], "default": status["protocol"]}
+        for item in items:
+            pid = item["id"]
+            labels = {m["id"]: m["label"] for m in c["models"]} if pid == "claude" else {}
+            item["display_names"] = {**labels, **names.get(pid, {})}
+            protocol = item["protocol"] = item.get("protocol") or protocols[pid]
+            item["efforts"] = {
+                mid: allowed_efforts(protocol, mid, pid, overrides, advertised) for mid in item["models"]
+            }
+            item["effort_overrides"] = {
+                mid: overrides[f"{protocol}:{pid}::{mid}"]
+                for mid in item["models"]
+                if f"{protocol}:{pid}::{mid}" in overrides
+            }
+    return items
 
 
 async def benchmark(ws, ref):
@@ -534,7 +695,7 @@ async def benchmark(ws, ref):
         headers.update({"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"})
     body = {
         "model": cfg.model,
-        "max_tokens": 64,
+        **output_limit(cfg, 64),
         "stream": True,
         "messages": [{"role": "user", "content": "Count from 1 to 20, separated by spaces. No explanation."}],
     }

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
 
 from bi_harness.agent.approvals import GLOBAL_APPROVAL_BROKER
+from bi_harness.agent.llm_config import catalog, check_effort, model_ref
 from bi_harness.agent.sessions import (
     Journal,
     QueueConsumed,
@@ -25,10 +26,20 @@ from bi_harness.core.workspace import (
     ensure_project_runtime_initialized,
     utc_now_iso,
 )
+from bi_harness.fs.manager import DirectorySandbox
 from bi_harness.page import changes, documents
 from bi_harness.page.manager import PageManager
 
 TERMINAL_STATUSES = {"done", "error", "cancelled"}
+
+
+def _turn_options(ws, meta, effort, executor_effort, worker_effort, *, resolve_model=True):
+    opts = {key: meta[key] for key in ("planner", "executor", "worker", "orchestrate")}
+    for key, level in (("effort", effort), ("executor_effort", executor_effort), ("worker_effort", worker_effort)):
+        opts[key] = check_effort(level if level is not None else meta[key])
+    if resolve_model and not opts["planner"]:
+        opts["planner"] = next((p["id"] + "::" + m for p in catalog(ws) for m in p["models"] if m), "")
+    return opts
 
 
 def parse_slash_command(raw_message: str) -> tuple[str, str]:
@@ -82,6 +93,7 @@ class AgentJob:
     step_index: int = 0
     max_steps: int = 12
     model: str = ""
+    effort: str = "default"
     goal_checklist: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -119,6 +131,7 @@ class AgentJob:
                 "usage",
                 "message",
                 "child_id",
+                "effort",
             )
             self.journal.append("activity", {k: ev[k] for k in fields if k in ev}, self.job_id)
         self.events.append(stamped)
@@ -146,6 +159,7 @@ class AgentJob:
             "step_index": self.step_index,
             "max_steps": self.max_steps,
             "model": self.model,
+            "effort": self.effort,
             "event_count": len(self.events),
             "pending_prompt": self.pending_prompt.to_public() if self.pending_prompt else None,
             "goal_checklist": self.goal_checklist,
@@ -163,15 +177,46 @@ class AgentJobManager:
     def key(project_id, session_id):
         return project_id if session_id == "default" else f"{project_id}:{session_id}"
 
-    def enqueue(self, ws, project, sid, message, override=None):
+    def enqueue(
+        self,
+        ws,
+        project,
+        sid,
+        message,
+        override=None,
+        *,
+        file_refs=None,
+        effort=None,
+        executor_effort=None,
+        worker_effort=None,
+        target_widget_id=None,
+        revision=None,
+    ):
         key = self.key(project.project_id, sid)
         if not isinstance(message, str) or not message.strip():
             raise HarnessError("请输入消息")
         job = self._jobs.get(key)
         if not job or job.status in TERMINAL_STATUSES or job.cancel_requested:
             raise RevisionConflict("当前会话已空闲，请直接发送")
+        meta = Journal(project, sid).view()["meta"]
+        if not project.document_id and meta["document_id"]:
+            project = documents.document(project, meta["document_id"])
+        opts = _turn_options(ws, meta, effort, executor_effort, worker_effort)
+        if target_widget_id:
+            item = changes.get_widget(PageManager(ws, project), target_widget_id)
+            changes.check_revision(item["widget"], revision)
+            revision = item["revision"]
         qid = uuid.uuid4().hex
-        record = {"id": qid, "message": message, "permission": override, "document_id": project.document_id}
+        record = {
+            "id": qid,
+            "message": message,
+            "permission": permission(project, override)[0],
+            "document_id": project.document_id,
+            "target_widget_id": target_widget_id,
+            "revision": revision,
+            "file_refs": DirectorySandbox(ws, project).file_references(file_refs),
+            "options": opts,
+        }
         Journal(project, sid).append("queued", record, qid)
         self.queue.setdefault(key, []).append((ws, project, sid, record))
         return record
@@ -196,6 +241,10 @@ class AgentJobManager:
                     message=item["message"],
                     queued_id=item["id"],
                     permission_mode=item["permission"],
+                    file_refs=item["file_refs"],
+                    target_widget_id=item["target_widget_id"],
+                    revision=item["revision"],
+                    frozen_options=item["options"],
                 )
             except QueueConsumed:
                 self.queue[key].pop(0)
@@ -232,6 +281,10 @@ class AgentJobManager:
         *,
         message: str,
         image_ids: list[str] | None = None,
+        file_refs: list[str] | None = None,
+        effort: str | None = None,
+        executor_effort: str | None = None,
+        worker_effort: str | None = None,
         llm_config: dict[str, Any] | None = None,
         permission_mode: str | None = None,
         command_mode: str | None = None,
@@ -241,10 +294,13 @@ class AgentJobManager:
         revision: str | None = None,
         session_id: str = "default",
         queued_id=None,
+        frozen_options=None,
         runner_fn: Callable[..., AsyncIterator[dict[str, Any]]] | None = None,
     ) -> AgentJob:
         if not isinstance(message, str) or not message.strip():
             raise HarnessError("请输入消息")
+        if session_id == "new":
+            raise HarnessError("请先创建会话再发送消息")
         key = self.key(project.project_id, session_id)
         existing = self._jobs.get(key)
         if existing and existing.status not in TERMINAL_STATUSES:
@@ -267,16 +323,16 @@ class AgentJobManager:
         journal = Journal(project, session_id)
         view = journal.view(context=True)
         meta = view["meta"]
+        if not queued_id and not project.document_id and meta["document_id"]:
+            project = documents.document(project, meta["document_id"])
+            journal = Journal(project, session_id)
+        file_refs = DirectorySandbox(workspace, project).file_references(file_refs)
+        options = frozen_options or _turn_options(
+            workspace, meta, effort, executor_effort, worker_effort, resolve_model=not llm_config and not runner_fn
+        )
+        meta = {**meta, **options}
         if not llm_config and meta["planner"]:
-            from bi_harness.agent.llm_config import model_ref
-
             llm_config = model_ref(meta["planner"])
-        if not llm_config and not runner_fn:
-            from bi_harness.agent.llm_config import catalog, model_ref
-
-            options = catalog(workspace)
-            if options and options[0]["models"]:
-                llm_config = model_ref(options[0]["id"] + "::" + options[0]["models"][0])
         project_title = str(st.get("title") or project.root.name or project.project_id)
 
         history = view["messages"]
@@ -293,6 +349,8 @@ class AgentJobManager:
             "content": message,
             "command_mode": eff_cmd,
             "image_ids": image_ids or [],
+            "file_refs": file_refs,
+            "options": options,
             "at": utc_now_iso(),
         }
         if queued_id:
@@ -307,6 +365,7 @@ class AgentJobManager:
             session_id=session_id,
             project_id=project.project_id,
             project_title=project_title,
+            effort=meta["effort"],
             user_message=message,
             command_mode=eff_cmd,
             status="running",
@@ -323,6 +382,7 @@ class AgentJobManager:
                 meta=meta,
                 user_message=eff_message,
                 image_ids=image_ids or [],
+                file_refs=file_refs,
                 prior_history=history,
                 target_revision=item["revision"] if target_widget_id else None,
                 llm_config=llm_config,
@@ -343,6 +403,7 @@ class AgentJobManager:
         meta: dict,
         user_message: str,
         image_ids: list[str],
+        file_refs: list[str],
         prior_history: list[dict[str, Any]],
         target_revision: str | None,
         llm_config: dict[str, Any] | None,
@@ -418,6 +479,8 @@ class AgentJobManager:
                 project,
                 user_message=user_message,
                 image_ids=image_ids,
+                file_refs=file_refs,
+                effort=job.effort,
                 history=prior_history,
                 llm_override=llm_config,
                 permission_mode=permission_mode,
@@ -429,6 +492,13 @@ class AgentJobManager:
                 if job.cancel_requested:
                     raise asyncio.CancelledError()
                 etype = ev.get("type")
+                if etype == "document_created" and ev.get("document_id"):
+                    expected_binding = project.document_id
+                    project = documents.document(project, ev["document_id"])
+                    documents.selected.set((project.project_id, project.document_id))
+                    job.journal = Journal(project, job.session_id)
+                    ev = {**ev, "adopted": job.journal.adopt_document(expected_binding, project.document_id)}
+                    self._broadcast_status(workspace, job)
                 if etype == "status" and ev.get("step"):
                     job.step_index = int(ev["step"])
                 if ev.get("model"):

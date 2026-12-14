@@ -1,6 +1,6 @@
 """Unit & API tests for BI Harness v5:
 - Multi-directory workspaces (auto-ID, primary + extra roots, traversal guard, DuckDB inspect)
-- Persisted UI layout state (left/right sidecars, default right=agent)
+- Persisted UI layout state (project navigation, hidden resource panel)
 - 4-layer declarative BI Catalog (Theme / Template / Module / Custom Component DSL + offline export)
 - Concurrent background AgentJobManager (multi-workbench, event replay, /grill-me, /plan, cancel)
 - /btw isolated side question + /compact archiving & token estimation
@@ -11,12 +11,11 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from bi_harness.agent.compactor import compact_chat_history, estimate_context_usage
+from bi_harness.agent.compactor import estimate_context_usage
 from bi_harness.agent.job_manager import AgentJobManager, parse_slash_command
 from bi_harness.core.errors import HarnessError, StaticContractError
 from bi_harness.core.global_config import load_ui_state, save_ui_state
@@ -29,14 +28,14 @@ from bi_harness.page.manager import PageManager
 from bi_harness.server.app import create_app
 
 
-def test_ui_state_persistence_defaults_to_right_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ui_state_defaults_to_chat_with_files_collapsed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BIH_HOME", str(tmp_path / "bih_home"))
     st = load_ui_state()
     assert st["left_panel"] == "files"
-    assert st["right_panel"] == "agent"
-    assert st["right_open"] is True
+    assert st["right_panel"] == "files"
+    assert not st["right_open"] and not st["preview_open"]
     assert st["left_width"] >= 200
-    assert st["right_width"] >= 320
+    assert st["right_width"] >= 300
 
     saved = save_ui_state({"left_panel": "workspaces", "left_width": 310, "right_panel": "catalog", "right_width": 440})
     assert saved["left_panel"] == "workspaces"
@@ -342,6 +341,6 @@ def test_compactor_and_btw_api_isolation(
     assert json.loads(proj.chat_history_path.read_text())==seed_history
 
     # Check v5 endpoints: /api/ui-state, /api/catalog, /api/agent/jobs
-    assert client.get("/api/ui-state").json()["ui_state"]["right_panel"] == "agent"
+    assert client.get("/api/ui-state").json()["ui_state"]["right_panel"] == "files"
     assert "builtin_themes" in client.get("/api/catalog").json()
     assert "running" in client.get("/api/agent/jobs").json()
