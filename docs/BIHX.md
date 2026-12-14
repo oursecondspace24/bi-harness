@@ -7,8 +7,8 @@
 | `manifest.json` | `format: BIHX`、`version: 1`、`runtime: 1`、文档 ID、保存时间、数据表和字段清单、文件 SHA-256 摘要 |
 | `dashboard.json` | 页面、筛选、组件数组及各自的 ID、布局、查询和样式；不写入本机项目 ID |
 | `datasets/<name>.parquet` | 所选表或视图物化后的全量快照，不做列裁剪 |
-| `snapshot.json` | 默认筛选值和组件查询结果 |
-| `index.html`、`runtime/` | 预览入口、JS、CSS、DuckDB WASM 和 Worker |
+| `snapshot.json` | 默认筛选值和组件查询结果，以及所引用的自定义主题和组件定义 |
+| `index.html`、`runtime/` | 预览入口、JS、CSS、DuckDB WASM、Worker 和本地 Parquet 解码器 |
 
 包中没有会话日志、模型配置或本地刷新绑定。内容摘要用于发现文件损坏，不是发行人签名；只打开可信来源的文件。`index.html` 使用相对路径加载资源，不是独立的单文件报告；不要直接双击解压后的 HTML 代替 Studio。
 

@@ -75,7 +75,8 @@ def _load_wasm_inline_assets(workspace: Workspace) -> dict[str, str]:
     dist_dir = workspace.root / "bi-shell" / "node_modules" / "@duckdb" / "duckdb-wasm" / "dist"
     mvp_wasm = dist_dir / "duckdb-mvp.wasm"
     mvp_worker = dist_dir / "duckdb-browser-mvp.worker.js"
-    if not mvp_wasm.exists() or not mvp_worker.exists():
+    decoder = workspace.root / "bi-shell/node_modules/parquet-wasm/esm/parquet_wasm_bg.wasm"
+    if not mvp_wasm.exists() or not mvp_worker.exists() or not decoder.is_file():
         raise HarnessError(
             "Inline DuckDB-WASM assets not found under bi-shell/node_modules/@duckdb/duckdb-wasm/dist/. "
             "Run `cd bi-shell && npm install && npm run build`, or export with `--wasm-runtime cdn`."
@@ -83,6 +84,7 @@ def _load_wasm_inline_assets(workspace: Workspace) -> dict[str, str]:
     return {
         "wasm_gzip_b64": base64.b64encode(gzip.compress(mvp_wasm.read_bytes(), compresslevel=6)).decode("ascii"),
         "worker_b64": base64.b64encode(mvp_worker.read_bytes()).decode("ascii"),
+        "parquet_b64": base64.b64encode(decoder.read_bytes()).decode("ascii"),
     }
 
 

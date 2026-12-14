@@ -75,6 +75,7 @@ def test_document_roundtrip_and_index(isolated_workspace, tmp_path, monkeypatch)
             "manifest.json",
             "datasets/sales.parquet",
             "runtime/duckdb.wasm",
+            "runtime/parquet.wasm",
             "runtime/dashboard.css",
             "runtime/dashboard.js",
         } <= set(z.namelist())

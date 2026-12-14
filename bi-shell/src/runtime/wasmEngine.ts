@@ -1,5 +1,6 @@
 import type { ExportPayload, WidgetQueryResult, WidgetSpec } from '../types';
 import { compileClientSemanticQuery } from './queryCompiler';
+import { initSync as initParquet, readParquet } from 'parquet-wasm/esm';
 
 function b64ToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
   const bin = atob(b64);
@@ -65,11 +66,22 @@ export class OfflineWasmEngine {
     await db.instantiate(wasmUrl);
     const conn = await db.connect();
 
+    // DuckDB's MVP build dynamically downloads its parquet extension on first
+    // read_parquet. Inline reports must also work on an uncached, offline host.
+    const decoder = payload.wasm_assets?.parquet_b64;
+    if (decoder) {
+      initParquet({ module: await WebAssembly.compile(b64ToUint8Array(decoder)) });
+    }
     for (const [viewName, info] of Object.entries(payload.wasm_parquets)) {
       const buf = b64ToUint8Array(info.parquet_b64);
-      const fname = `${viewName}.parquet`;
-      await db.registerFileBuffer(fname, buf);
-      await conn.query(`CREATE OR REPLACE VIEW "${viewName}" AS SELECT * FROM read_parquet('${fname}')`);
+      if (decoder) {
+        const stream = readParquet(buf).intoIPCStream();
+        await conn.insertArrowFromIPCStream(stream, { name: viewName, create: true });
+      } else {
+        const fname = `${viewName}.parquet`;
+        await db.registerFileBuffer(fname, buf);
+        await conn.query(`CREATE OR REPLACE VIEW "${viewName}" AS SELECT * FROM read_parquet('${fname}')`);
+      }
       this.tableSchemas[viewName] = info.columns;
     }
 

@@ -159,7 +159,7 @@ def create_draft(ws, p, title, datasets, widgets=None, legacy=False):
             with changes.database(d, write=True):
                 pm._save_page(page)
         else:
-            pm.init_page(template="explore", theme="exec_brief", title=title or "未命名看板")
+            pm.init_page(template="explore", theme="exec_brief", title=title or "未命名看板", subtitle="")
             if widgets:
                 pm.insert_widgets([{**w, "id": w.get("id") or "w_" + uuid.uuid4().hex} for w in widgets])
         replace_json(
@@ -204,10 +204,12 @@ def _runtime(ws, folder):
     base = ws.root / "bi-shell"
     html = base / "dist/export/shell.html"
     wasm = base / "node_modules/@duckdb/duckdb-wasm/dist"
-    if not html.is_file() or not (wasm / "duckdb-mvp.wasm").is_file():
+    decoder = base / "node_modules/parquet-wasm/esm/parquet_wasm_bg.wasm"
+    if not html.is_file() or not (wasm / "duckdb-mvp.wasm").is_file() or not decoder.is_file():
         raise HarnessError("缺少看板运行时，请先构建导出资源")
     runtime = folder / "runtime"
     runtime.mkdir()
+    shutil.copyfile(decoder, runtime / "parquet.wasm")
     shutil.copyfile(wasm / "duckdb-mvp.wasm", runtime / "duckdb.wasm")
     shutil.copyfile(wasm / "duckdb-browser-mvp.worker.js", runtime / "duckdb.worker.js")
     text = html.read_text("utf8")
@@ -218,13 +220,14 @@ def _runtime(ws, folder):
     (runtime / "dashboard.js").write_text(js[1], encoding="utf8")
     (runtime / "dashboard.css").write_text(css[1], encoding="utf8")
     (folder / "index.html").write_text(
-        """<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="runtime/dashboard.css"><div id="root"></div>
+        """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="runtime/dashboard.css"><div id="root"></div>
 <script type="module">
 const read=async p=>(await fetch(p)).json(), manifest=await read('manifest.json'),page=await read('dashboard.json');
 const b64=async p=>{const bytes=new Uint8Array(await(await fetch(p)).arrayBuffer());let s='';for(let i=0;i<bytes.length;i+=32768)s+=String.fromCharCode(...bytes.subarray(i,i+32768));return btoa(s)};
 const tables={};for(const t of manifest.datasets)tables[t.name]={columns:t.columns,parquet_b64:await b64(`datasets/${t.name}.parquet`)};
-window.__BI_HARNESS_EXPORT__={page,mode:'wasm',wasm_runtime:'inline',wasm_parquets:tables,wasm_assets:{wasm_b64:await b64('runtime/duckdb.wasm'),worker_b64:await b64('runtime/duckdb.worker.js')},...await read('snapshot.json')};
-await import('./runtime/dashboard.js');</script>""",
+window.__BI_HARNESS_EXPORT__={page,mode:'wasm',wasm_runtime:'inline',wasm_parquets:tables,wasm_assets:{wasm_b64:await b64('runtime/duckdb.wasm'),worker_b64:await b64('runtime/duckdb.worker.js'),parquet_b64:await b64('runtime/parquet.wasm')},...await read('snapshot.json')};
+await import('./runtime/dashboard.js');</script></html>""",
         encoding="utf8",
     )
 
@@ -373,7 +376,9 @@ def open_file(ws, path, p=None):
             ):
                 raise HarnessError("不支持的看板版本或 ID")
 
-            for name in _RUNTIME_FILES:
+            # v1 files created before the inline decoder was added remain readable.
+            required = _RUNTIME_FILES | ({"runtime/parquet.wasm"} if "runtime/parquet.wasm" in m["sha256"] else set())
+            for name in required:
                 with z.open(name) as stream:
                     if hashlib.file_digest(stream, "sha256").hexdigest() != m["sha256"][name]:
                         raise HarnessError("看板运行时校验失败")

@@ -131,7 +131,7 @@ class PageManager:
             "template": template,
             "theme": theme,
             "title": title or st.get("title") or self.project.project_id,
-            "subtitle": subtitle or st.get("description") or tpl_meta.get("description", ""),
+            "subtitle": subtitle if subtitle is not None else st.get("description") or tpl_meta.get("description", ""),
             "org_badge": org_badge,
             "data_date": data_date,
             "data_range": data_range,
