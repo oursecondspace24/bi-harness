@@ -230,7 +230,7 @@ async def _cdp_smoke_session(
             if mode == "wasm":
                 for step_idx in range(2):
                     acted = await eval_js(
-                        f"""(() => {{
+                        f"""(async () => {{
                             const step = {step_idx};
                             if (step === 0) {{
                                 const segBtn = document.querySelector('.bih-sec-ctl .bih-seg button:not(.on):not([disabled])')
@@ -241,6 +241,26 @@ async def _cdp_smoke_session(
                                     return {{ kind: 'segment_button', label }};
                                 }}
                             }}
+                            // Studio 3.1 renders a button + portalled listbox. Wait for React
+                            // to commit between opening the popup and choosing a new option.
+                            const buttons = document.querySelectorAll('button.bih-filter-select:not(:disabled)');
+                            for (const button of buttons) {{
+                                button.click();
+                                await new Promise(requestAnimationFrame);
+                                const list = document.getElementById(button.getAttribute('aria-controls'));
+                                if (!list) throw Error('Dropdown did not expose its listbox');
+                                const option = list.querySelector('[role="option"][aria-selected="false"]:not(:disabled)');
+                                if (option) {{
+                                    const label = option.textContent;
+                                    const value = option.dataset.value;
+                                    option.click();
+                                    await new Promise(requestAnimationFrame);
+                                    if (button.getAttribute('aria-expanded') === 'true') throw Error('Dropdown stayed open');
+                                    return {{ kind: 'select_dropdown', label, value }};
+                                }}
+                                button.click();
+                            }}
+                            // Older, already exported reports still use native select elements.
                             const selects = Array.from(document.querySelectorAll('select.bih-filter-select:not([disabled])'));
                             for (const sel of selects) {{
                                 if (sel.options.length > 1) {{
@@ -283,6 +303,7 @@ async def _cdp_smoke_session(
                     and len(page_exceptions) == 0
                     and len(initial_audit.get("badTokens") or []) == 0
                     and len(final_audit.get("badTokens") or []) == 0
+                    and not any(event["bad_tokens_after"] for event in interactions)
                 ),
                 "mode": mode,
                 "wasm_ready": wasm_ready,

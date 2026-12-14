@@ -1,3 +1,4 @@
+import { Select, DatePicker } from './ui';
 import { type ReactNode, Fragment, useEffect, useMemo, useState } from 'react';
 import { buildScopedThemeStyle, getThemePalette } from '../themes/tokens';
 import type {
@@ -119,12 +120,14 @@ export function PageCanvas({
             return (
               <label key={ctl.id} className="bih-sec-ctl-grp bih-sec-ctl-dd">
                 <span>{ctl.label}</span>
-                <select
+                <Select
                   className="bih-filter-select bih-sec-select"
+                  aria-label={ctl.label}
                   disabled={filtersDisabled}
                   value={cur}
                   onChange={(e) => {
-                    const next = { ...localDraft, [ctl.id]: e.target.value };
+                    const match = ctl.options?.find((opt) => String(opt.value) === e.target.value);
+                    const next = { ...localDraft, [ctl.id]: match ? match.value : e.target.value };
                     setLocalDraft(next);
                     onApplyFilters(next);
                   }}
@@ -134,7 +137,7 @@ export function PageCanvas({
                       {opt.label}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
             );
           }
@@ -211,8 +214,8 @@ export function PageCanvas({
                     })}
                   </span>
                 )}
-                <input
-                  type="date"
+                <DatePicker
+                  aria-label={`${ctl.label} 开始日期`}
                   className="bih-filter-date tabular"
                   disabled={filtersDisabled}
                   value={cur.start || ''}
@@ -222,12 +225,15 @@ export function PageCanvas({
                   }}
                 />
                 <span>至</span>
-                <input
-                  type="date"
+                <DatePicker
+                  aria-label={`${ctl.label} 结束日期`}
                   className="bih-filter-date tabular"
                   disabled={filtersDisabled}
                   value={cur.end || ''}
-                  onChange={(e) => setLocalDraft((prev) => ({ ...prev, [ctl.id]: { ...cur, end: e.target.value } }))}
+                  onChange={(e) => {
+                    setSelectedPresets((prev) => ({ ...prev, [ctl.id]: '' }));
+                    setLocalDraft((prev) => ({ ...prev, [ctl.id]: { ...cur, end: e.target.value } }));
+                  }}
                 />
                 <button
                   type="button"

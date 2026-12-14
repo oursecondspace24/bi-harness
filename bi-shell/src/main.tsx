@@ -3,10 +3,12 @@ import { createRoot } from 'react-dom/client';
 import './themes/styles.css';
 import './studio/workbench.css';
 import './studio/studio.css';
+import { initializeAppearance } from './components/appearance';
 import { initPlatformConnection } from './platform/bridge';
 import { StudioApp } from './studio/StudioApp';
 
 async function bootstrap() {
+  initializeAppearance();
   const conn = await initPlatformConnection();
   if (conn.baseUrl || conn.token) {
     const origFetch = window.fetch.bind(window);

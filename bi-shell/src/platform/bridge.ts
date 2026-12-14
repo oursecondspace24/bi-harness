@@ -97,7 +97,7 @@ export async function openFolderDialogNative(): Promise<string | '__WEB_PICKER__
     const selected = await open({
       directory: true,
       multiple: false,
-      title: '打开分析目录（BI Harness 工作区）',
+      title: '打开项目目录',
     });
     if (typeof selected === 'string' && selected.trim()) return selected;
     return null;
@@ -228,7 +228,6 @@ export async function subscribeNativeEvents(handlers: {
 }
 
 export async function confirmAction(message: string): Promise<boolean> {
-  if (!isTauriRuntime()) return window.confirm(message);
-  const { confirm } = await import('@tauri-apps/plugin-dialog');
-  return confirm(message, { title: 'BI Harness Studio', kind: 'warning', okLabel: '确认', cancelLabel: '取消' });
+  const { confirmInApp } = await import('../components/confirm');
+  return confirmInApp(message);
 }

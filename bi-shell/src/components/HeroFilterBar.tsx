@@ -1,3 +1,4 @@
+import { Select, DatePicker } from './ui';
 import { useEffect, useState } from 'react';
 import type { GlobalFilterSpec, PageSpec } from '../types';
 import { resolveDynamicDatePreset } from '../runtime/queryCompiler';
@@ -177,8 +178,7 @@ export function HeroFilterBar({
             </span>
           )}
           <span className="bih-gdates">
-            <input
-              type="date"
+            <DatePicker
               aria-label={`${f.label} 开始日期`}
               disabled={filtersDisabled}
               className="bih-filter-date tabular"
@@ -189,8 +189,7 @@ export function HeroFilterBar({
               }}
             />
             <span style={{ opacity: 0.6 }}>~</span>
-            <input
-              type="date"
+            <DatePicker
               aria-label={`${f.label} 结束日期`}
               disabled={filtersDisabled}
               className="bih-filter-date tabular"
@@ -220,18 +219,22 @@ export function HeroFilterBar({
       return (
         <label key={f.id} className="bih-filter-dd">
           <span>{f.label}</span>
-          <select
+          <Select
             className="bih-filter-select"
+            aria-label={f.label}
             disabled={filtersDisabled}
             value={curVal}
-            onChange={(e) => updateFilter(f.id, e.target.value, true)}
+            onChange={(e) => {
+              const match = f.options?.find((opt) => String(opt.value) === e.target.value);
+              updateFilter(f.id, match ? match.value : e.target.value, true);
+            }}
           >
             {(f.options || []).map((opt) => (
               <option key={String(opt.value)} value={String(opt.value)}>
                 {opt.label}
               </option>
             ))}
-          </select>
+          </Select>
         </label>
       );
     }

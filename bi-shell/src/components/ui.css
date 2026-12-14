@@ -1,0 +1,334 @@
+/* The BI runtime is standalone. Dashboard controls inherit the page palette,
+   not the desktop application's color mode. */
+:root,
+.bih-page-container {
+  --ui-bg: var(--bih-surface, #fff);
+  --ui-fg: var(--bih-text, #20242a);
+  --ui-muted: var(--bih-text-muted, #677181);
+  --ui-primary: var(--bih-accent, #2761d9);
+  --ui-border: var(--bih-border-strong, #d4d9e1);
+  --ui-tint: color-mix(in srgb, var(--ui-primary) 10%, var(--ui-bg));
+}
+html[data-ui-theme],
+.cdx-app-root {
+  --ui-bg: #fff;
+  --ui-fg: #212328;
+  --ui-muted: #666c76;
+  --ui-border: #dcdfe4;
+  --ui-primary: var(--ui-accent, #2563eb);
+  --ui-tint: color-mix(in srgb, var(--ui-primary) 10%, var(--ui-bg));
+}
+html[data-ui-theme='dark'],
+html[data-ui-theme='dark'] .cdx-app-root {
+  --ui-bg: #212327;
+  --ui-fg: #eeeff2;
+  --ui-muted: #abaeb9;
+  --ui-border: #41444a;
+  --ui-tint: color-mix(in srgb, var(--ui-primary) 18%, var(--ui-bg));
+}
+button.ui-select {
+  appearance: none;
+  min-width: 0;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+  border-radius: 8px;
+  border: 1px solid var(--ui-border);
+  padding: 6px 10px;
+  font-size: inherit;
+  text-align: left;
+  cursor: pointer;
+  vertical-align: middle;
+  line-height: 1.4;
+}
+.ui-select > span,
+.ui-choice-list button > span:first-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ui-select > svg {
+  flex: none;
+  opacity: 0.7;
+}
+button.ui-select:hover:not(:disabled),
+button.ui-select[aria-expanded='true'] {
+  border-color: color-mix(in srgb, var(--ui-primary) 65%, var(--ui-border));
+}
+button.ui-select:disabled,
+.ui-floating button:disabled,
+input.ui-mark:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.ui-floating {
+  position: fixed;
+  z-index: 2147483000;
+  box-sizing: border-box;
+  min-width: 140px;
+  max-width: min(470px, calc(100vw - 16px));
+  padding: 5px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+  font: normal var(--ui-font-size, 13px) / 1.45 var(--bih-font-sans, sans-serif);
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  box-shadow:
+    0 10px 34px rgba(12, 20, 35, 0.15),
+    0 2px 5px rgba(12, 20, 35, 0.05);
+}
+.ui-floating button,
+.ui-dismiss {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: inherit;
+  background: transparent;
+  border: none;
+  font: inherit;
+  padding: 7px 10px;
+  text-align: left;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.ui-dropdown button,
+.ui-choice-list button {
+  width: 100%;
+  justify-content: space-between;
+}
+.ui-choice-list button[aria-selected='true'] {
+  color: var(--ui-primary);
+  font-weight: 600;
+}
+.ui-floating button:is(:hover, :focus-visible, [data-highlight='true']):not(:disabled),
+.ui-dismiss:hover {
+  background: var(--ui-tint);
+}
+.ui-floating :focus-visible,
+.ui-dialog :focus-visible,
+.ui-select:focus-visible,
+input.ui-mark:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 1px;
+}
+.ui-choice-list .ui-query {
+  position: sticky;
+  top: -5px;
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+  width: 100%;
+  padding: 7px 8px;
+  border: none;
+  border-bottom: 1px solid var(--ui-border);
+  margin-bottom: 4px;
+  font: inherit;
+}
+.ui-choice-list small {
+  display: block;
+  padding: 9px;
+  color: var(--ui-muted);
+}
+.ui-calendar {
+  width: 262px;
+  padding: 10px;
+}
+.ui-calendar header,
+.ui-calendar footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.ui-calendar header button {
+  font-size: 20px;
+  line-height: 1;
+}
+.ui-calendar footer {
+  color: var(--ui-primary);
+  border-top: 1px solid var(--ui-border);
+  margin-top: 4px;
+}
+.ui-days {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+.ui-days small {
+  color: var(--ui-muted);
+  text-align: center;
+  padding: 4px;
+}
+.ui-days button {
+  aspect-ratio: 1;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+  padding: 0;
+}
+.ui-days button[aria-current] {
+  box-shadow: inset 0 0 0 1px var(--ui-primary);
+}
+.ui-calendar .ui-days button[aria-pressed='true'] {
+  background: var(--ui-primary);
+  color: var(--ui-bg);
+}
+.ui-tip-anchor {
+  display: inline-flex;
+  align-items: center;
+}
+.ui-floating.ui-tip {
+  font-size: 12px;
+  pointer-events: none;
+  padding: 6px 10px;
+  min-width: 0;
+  max-width: min(320px, 90vw);
+  border-radius: 7px;
+  background: var(--ui-fg);
+  color: var(--ui-bg);
+}
+.ui-toast {
+  position: fixed;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(84vw, 680px);
+  z-index: 1100;
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  padding: 9px 14px;
+  box-shadow: 0 4px 24px #0002;
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+  overflow-wrap: anywhere;
+}
+.ui-dismiss {
+  font: normal 20px/1 sans-serif;
+  width: 26px;
+  height: 26px;
+  justify-content: center;
+  padding: 0;
+  color: var(--ui-muted);
+}
+dialog.ui-dialog {
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+  border-color: var(--ui-border);
+}
+dialog.ui-dialog .bih-dialog-head,
+dialog.ui-dialog .bih-dialog-foot {
+  border-color: var(--ui-border);
+}
+.ui-dialog .ui-confirm-body {
+  white-space: pre-wrap;
+  line-height: 1.65;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.ui-dialog .ui-confirm-btn {
+  font: inherit;
+  border: 1px solid var(--ui-border);
+  background: none;
+  color: inherit;
+  border-radius: 8px;
+  padding: 7px 15px;
+  cursor: pointer;
+}
+.ui-dialog .ui-confirm-btn[data-primary='true'] {
+  background: var(--ui-fg);
+  color: var(--ui-bg);
+}
+/* Keep keyboard, labels and form semantics; draw the controls rather than the system theme. */
+input.ui-mark.ui-mark {
+  appearance: none;
+  cursor: pointer;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  vertical-align: -3px;
+  margin: 0 4px 0 0;
+  border-radius: 5px;
+  border: 1.35px solid color-mix(in srgb, var(--ui-muted) 65%, var(--ui-border));
+  background: var(--ui-bg);
+}
+input.ui-mark.ui-mark:checked {
+  background: var(--ui-primary);
+  border-color: var(--ui-primary);
+}
+input.ui-mark::before {
+  content: '';
+  display: block;
+}
+input.ui-checkbox:checked::before {
+  width: 5px;
+  height: 9px;
+  transform: translateY(-1px) rotate(45deg);
+  border: solid var(--ui-bg);
+  border-width: 0 2px 2px 0;
+}
+input.ui-mark.ui-radio {
+  border-radius: 50%;
+}
+input.ui-radio:checked::before {
+  height: 6px;
+  width: 6px;
+  border-radius: 50%;
+  background: var(--ui-bg);
+}
+input.ui-mark.ui-switch {
+  width: 34px;
+  height: 20px;
+  border: none;
+  background: color-mix(in srgb, var(--ui-muted) 50%, var(--ui-border));
+  border-radius: 99px;
+}
+input.ui-switch::before {
+  width: 16px;
+  height: 16px;
+  transform: translateX(-7px);
+  border-radius: 50%;
+  background: var(--ui-bg);
+  box-shadow: 0 1px 3px #0002;
+}
+input.ui-switch:checked::before {
+  transform: translateX(7px);
+}
+input.ui-slider {
+  cursor: pointer;
+  appearance: none;
+  min-width: 40px;
+  height: 5px;
+  margin: 10px 0;
+  padding: 0;
+  border-radius: 99px;
+  border: none;
+  background: var(--ui-border);
+}
+input.ui-slider::-webkit-slider-thumb {
+  appearance: none;
+  border-radius: 50%;
+  background: var(--ui-primary);
+  border: 2px solid var(--ui-bg);
+  width: 17px;
+  height: 17px;
+  box-shadow: 0 1px 4px #0003;
+}
+input.ui-slider::-moz-range-thumb {
+  border-radius: 50%;
+  background: var(--ui-primary);
+  border: 2px solid var(--ui-bg);
+  width: 13px;
+  height: 13px;
+  box-shadow: 0 1px 4px #0003;
+}
