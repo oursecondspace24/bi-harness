@@ -9,16 +9,22 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 from typing import Any
 
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.global_config import load_global_settings
 from bi_harness.core.state import StateManager
+from bi_harness.core.storage import RevisionConflict
 from bi_harness.core.workspace import ProjectPaths, utc_now_iso
 
 current_session = ContextVar("current_session", default="default")
 current_permission = ContextVar("current_permission", default="strict")
 DEFAULT = {"title": "新会话", "pinned": False, "archived": False, "orchestrate": False, "planner": "", "executor": ""}
+
+
+class QueueConsumed(RevisionConflict):
+    """A concurrent withdrawal or dispatch has already consumed the pending message."""
 
 
 def permission(project, override=None):
@@ -100,6 +106,20 @@ class Journal:
         with self._lock() as write:
             return write(kind, data, turn_id)
 
+    def consume_queued(self, qid: str, message: dict | None = None):
+        """A queue item has exactly one durable transition: withdrawn OR started."""
+        with self._lock() as write:
+            pending = next((q for q in self.view()["queued"] if q["id"] == qid), None)
+            if pending is None:
+                raise QueueConsumed("消息已执行或已撤回")
+            if message is None:
+                write("withdrawn", {}, qid)
+            else:
+                if pending.get("paused"):
+                    raise RevisionConflict("队列已暂停，请撤回后重新发送")
+                write("message", message, qid)
+            return pending
+
     def events(self, after=0):
         if not self.path.exists():
             return
@@ -130,6 +150,10 @@ class Journal:
                 pending[tid] = d
             elif kind == "withdrawn":
                 pending.pop(tid, None)
+            elif kind == "queue_paused":
+                for qid in d["ids"]:
+                    if qid in pending:
+                        pending[qid]["paused"] = True
             elif kind == "message":
                 pending.pop(tid, None)
                 messages.append(d)
@@ -139,6 +163,9 @@ class Journal:
                     active[tid] = d
                 else:
                     active.pop(tid, None)
+                    if d.get("status") in ("cancelled", "error", "interrupted"):
+                        for record in pending.values():
+                            record["paused"] = True
             elif kind == "checkpoint" and context:
                 messages = [d["summary"], *messages[d["count"] :]]
         return {"meta": meta, "messages": messages, "queued": list(pending.values()), "unfinished": list(active)}
@@ -158,7 +185,19 @@ class Journal:
         if self.root.exists():
             ids.update(p.parent.name for p in self.root.glob("*/events.jsonl"))
         return sorted(
-            (Journal(self.project, s).view()["meta"] for s in ids),
-            key=lambda m: (m["pinned"], m.get("updated_at", "")),
+            (Journal(self.project, s)._summary() for s in ids),
+            key=lambda m: (m["pinned"], m.get("updated_at", ""), m["session_id"]),
             reverse=True,
         )
+
+    def _summary(self):
+        if not self.path.is_file():
+            return self.view()["meta"]
+        stat = self.path.stat()
+        return dict(_cached_meta(self.project, self.sid, stat.st_size, stat.st_mtime_ns))
+
+
+@lru_cache(maxsize=256)
+def _cached_meta(project, sid, size, mtime_ns):
+    # Do not replay every inactive transcript when the sidebar polls the project.
+    return Journal(project, sid).view()["meta"]

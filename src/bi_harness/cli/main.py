@@ -26,6 +26,7 @@ from bi_harness.export.exporter import export_page
 from bi_harness.export.verifier import verify_exported_html_in_browser
 from bi_harness.mcp_server.server import create_mcp_server
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
+from bi_harness.page import changes, documents
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
 from bi_harness.sandbox.runner import run_python_sandbox
@@ -48,7 +49,7 @@ widget_app = typer.Typer(help="Upsert or incrementally patch widgets with schema
 insight_app = typer.Typer(help="Update narrative insight markdown slots")
 context_app = typer.Typer(help="Read shared/INDEX.md and govern shared knowledge proposals")
 gate_app = typer.Typer(help="Manage Phase 1 -> Phase 2 human confirmation gate")
-patch_app = typer.Typer(help="Inspect and consume GUI-locked Scoped Patch tickets")
+patch_app = typer.Typer(help="Inspect or release a legacy Studio 2 patch lock", hidden=True)
 source_app = typer.Typer(help="Explore-stage zero-table Excel/CSV sources & BI-stage table materialization")
 explore_app = typer.Typer(help="Render zero-table inline charts, tables, and caliber diffs on Explore Feed")
 asset_app = typer.Typer(help="Manage persistent multimodal project images (screenshots, caliber docs, style refs)")
@@ -69,6 +70,35 @@ app.add_typer(skill_app, name="skill")
 app.add_typer(schema_app, name="schema")
 app.add_typer(page_app, name="page")
 app.add_typer(widget_app, name="widget")
+board_app = typer.Typer(help="BIHX documents and shared drafts")
+app.add_typer(board_app, name="board")
+
+
+@board_app.command("list")
+def cmd_board_list(project: str = typer.Option(..., "--project", "-p")):
+    _run_guarded(lambda: documents.listing(Workspace().get_project(project)))
+
+
+@board_app.command("open")
+def cmd_board_open(file: Path, project: str = typer.Option(..., "--project", "-p")):
+    ws = Workspace()
+    _run_guarded(lambda: documents.open_file(ws, file, ws.get_project(project)))
+
+
+@board_app.command("save")
+def cmd_board_save(
+    document_id: str, revision: str, project: str = typer.Option(..., "--project", "-p"), path: Optional[str] = None
+):
+    ws = Workspace()
+    _run_guarded(lambda: documents.save(ws, documents.document(ws.get_project(project), document_id), path, revision))
+
+
+@board_app.command("refresh")
+def cmd_board_refresh(document_id: str, project: str = typer.Option(..., "--project", "-p")):
+    """Refresh a linked draft from project tables without overwriting the BIHX file."""
+    _run_guarded(lambda: documents.refresh(documents.document(Workspace().get_project(project), document_id)))
+
+
 app.add_typer(insight_app, name="insight")
 app.add_typer(metric_tree_app, name="metric-tree")
 app.add_typer(doc_app, name="doc")
@@ -158,7 +188,9 @@ def cmd_data_ingest(
 @view_app.command("upsert")
 def cmd_view_upsert(
     view_name: str = typer.Argument(..., help="View name (e.g. stg_*, int_*, mart_*)"),
-    sql_file: Path = typer.Option(..., "--sql-file", help="Path to SQL file with optional @grain/@parent/@conserve headers"),
+    sql_file: Path = typer.Option(
+        ..., "--sql-file", help="Path to SQL file with optional @grain/@parent/@conserve headers"
+    ),
     strict: bool = typer.Option(False, "--strict", help="Rollback and fail on contract violations"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
 ):
@@ -199,12 +231,20 @@ def cmd_audit_discover(
 def cmd_audit_reconcile(
     left: str = typer.Option(..., "--left", help="Left table or view"),
     right: str = typer.Option(..., "--right", help="Right table or view"),
-    key: str = typer.Option(..., "--key", help="Join key column(s) in left relation (comma-separated for composite keys)"),
+    key: str = typer.Option(
+        ..., "--key", help="Join key column(s) in left relation (comma-separated for composite keys)"
+    ),
     metric: str = typer.Option(..., "--metric", help="Metric column in left relation"),
-    right_key: Optional[str] = typer.Option(None, "--right-key", help="Join key column(s) in right relation (comma-separated if composite)"),
-    right_metric: Optional[str] = typer.Option(None, "--right-metric", help="Metric column in right relation if named differently"),
+    right_key: Optional[str] = typer.Option(
+        None, "--right-key", help="Join key column(s) in right relation (comma-separated if composite)"
+    ),
+    right_metric: Optional[str] = typer.Option(
+        None, "--right-metric", help="Metric column in right relation if named differently"
+    ),
     dims: Optional[str] = typer.Option(None, "--dims", help="Comma-separated dimensions for Top diff slices"),
-    key_norm: str = typer.Option("normalize_strip_prefix", "--key-norm", help="exact|trim_upper|normalize_strip_prefix"),
+    key_norm: str = typer.Option(
+        "normalize_strip_prefix", "--key-norm", help="exact|trim_upper|normalize_strip_prefix"
+    ),
     ignore_zero_diff: bool = typer.Option(
         False,
         "--ignore-zero-diff",
@@ -324,7 +364,9 @@ def cmd_page_set_meta(
     title: Optional[str] = typer.Option(None, "--title"),
     subtitle: Optional[str] = typer.Option(None, "--subtitle"),
     org_badge: Optional[str] = typer.Option(None, "--org-badge"),
-    data_date: Optional[str] = typer.Option(None, "--data-date", help="Project data date (YYYY-MM-DD), synced to page.json & state.json"),
+    data_date: Optional[str] = typer.Option(
+        None, "--data-date", help="Project data date (YYYY-MM-DD), synced to page.json & state.json"
+    ),
     data_range: Optional[str] = typer.Option(None, "--data-range"),
     caliber_note: Optional[str] = typer.Option(None, "--caliber-note"),
     section_meta_file: Optional[Path] = typer.Option(None, "--section-meta-file", help="JSON object of section_meta"),
@@ -350,7 +392,9 @@ def cmd_page_set_meta(
 
 @page_app.command("set-filters")
 def cmd_page_set_filters(
-    filters_file: Optional[Path] = typer.Option(None, "--filters-file", "--file", help="JSON array of global filter specs"),
+    filters_file: Optional[Path] = typer.Option(
+        None, "--filters-file", "--file", help="JSON array of global filter specs"
+    ),
     filters: Optional[str] = typer.Option(None, "--filters", help="Inline JSON array of global filter specs"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
 ):
@@ -370,8 +414,12 @@ def cmd_page_set_filters(
 
 @page_app.command("set-controls")
 def cmd_page_set_controls(
-    section: Optional[str] = typer.Option(None, "--section", help="Target section code (omit to replace entire section_controls map)"),
-    file: Optional[Path] = typer.Option(None, "--file", help="JSON file containing controls list (with --section) or full map"),
+    section: Optional[str] = typer.Option(
+        None, "--section", help="Target section code (omit to replace entire section_controls map)"
+    ),
+    file: Optional[Path] = typer.Option(
+        None, "--file", help="JSON file containing controls list (with --section) or full map"
+    ),
     controls: Optional[str] = typer.Option(None, "--controls", help="Inline JSON controls list or map"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
 ):
@@ -428,6 +476,22 @@ def cmd_page_export(
 
 
 # --- widget ---
+@widget_app.command("get")
+def cmd_widget_get(
+    widget_id: str = typer.Option(..., "--id"),
+    document_id: Optional[str] = None,
+    project: Optional[str] = typer.Option(None, "--project", "-p"),
+):
+    """Read a widget and its current revision before patching."""
+    ws = Workspace()
+
+    def read():
+        p = ws.get_project(project)
+        return changes.get_widget(PageManager(ws, documents.document(p, document_id) if document_id else p), widget_id)
+
+    _run_guarded(read)
+
+
 @widget_app.command("upsert")
 def cmd_widget_upsert(
     widget_id: str = typer.Option(..., "--id", help="Widget ID"),
@@ -444,11 +508,22 @@ def cmd_widget_upsert(
 def cmd_widget_patch(
     widget_id: str = typer.Option(..., "--id", help="Widget ID"),
     patch: str = typer.Option(..., "--patch", help="JSON merge patch object"),
+    document_id: Optional[str] = None,
+    revision: Optional[str] = None,
     project: Optional[str] = typer.Option(None, "--project", "-p"),
 ):
     ws = Workspace()
-    patch_obj = json.loads(patch)
-    _run_guarded(lambda: PageManager(ws, ws.get_project(project)).patch_widget(widget_id=widget_id, patch=patch_obj))
+
+    def apply():
+        patch_obj = json.loads(patch)
+        p = ws.get_project(project)
+        if document_id:
+            if not revision:
+                raise HarnessError("请提供组件 --revision")
+            p = documents.document(p, document_id)
+        return changes.edit(PageManager(ws, p), widget_id, patch_obj, revision=revision)
+
+    _run_guarded(apply)
 
 
 @widget_app.command("delete")
@@ -578,9 +653,7 @@ def cmd_context_propose(
     except Exception:
         pass
     _run_guarded(
-        lambda: ContextManager(ws).propose(
-            proposal_type=prop_type, title=title, draft_file=str(file), project_id=pid
-        )
+        lambda: ContextManager(ws).propose(proposal_type=prop_type, title=title, draft_file=str(file), project_id=pid)
     )
 
 
@@ -624,7 +697,9 @@ def cmd_gate_status(project: Optional[str] = typer.Option(None, "--project", "-p
 @gate_app.command("request")
 def cmd_gate_request(
     summary_file: Path = typer.Option(..., "--summary-file", help="Markdown file with Phase 1 findings & checklist"),
-    decisions_file: Optional[Path] = typer.Option(None, "--decisions-file", help="JSON list of proposed decision options"),
+    decisions_file: Optional[Path] = typer.Option(
+        None, "--decisions-file", help="JSON list of proposed decision options"
+    ),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
 ):
     ws = Workspace()
@@ -714,9 +789,7 @@ def cmd_source_preview(
 ):
     ws = Workspace()
     _run_guarded(
-        lambda: SourceManager(ws, ws.get_project(project)).preview_source(
-            source_id=source_id, sheet=sheet, limit=limit
-        )
+        lambda: SourceManager(ws, ws.get_project(project)).preview_source(source_id=source_id, sheet=sheet, limit=limit)
     )
 
 
@@ -887,6 +960,7 @@ def cmd_serve(
         opened_id = p.project_id
 
     from bi_harness.core.events import GLOBAL_EVENT_BUS
+
     GLOBAL_EVENT_BUS.local_server = True
     fastapi_app = create_app(ws, auth_token=auth_token or None)
 

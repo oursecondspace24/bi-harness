@@ -18,9 +18,8 @@ import duckdb
 
 from bi_harness.assets.manager import AssetManager
 from bi_harness.core.errors import HarnessError, NotFoundError
-from bi_harness.core.storage import fingerprint, replace_text, RevisionConflict
-from bi_harness.page.changes import database
 from bi_harness.core.events import emit_event
+from bi_harness.core.storage import RevisionConflict, fingerprint, replace_text
 from bi_harness.core.workspace import (
     ProjectPaths,
     Workspace,
@@ -28,6 +27,7 @@ from bi_harness.core.workspace import (
     utc_now_iso,
 )
 from bi_harness.data.duckdb_conn import load_all_macros, open_project_db, quote_ident
+from bi_harness.page.changes import database
 
 IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".DS_Store"}
 DATA_EXTS = {".csv", ".tsv", ".parquet", ".xlsx", ".xls", ".jsonl", ".ndjson"}
@@ -333,11 +333,13 @@ class DirectorySandbox:
             "diff": diff,
         }
 
-    def edit_file(self, rel_path: str, old_text: str, new_text: str) -> dict[str, Any]:
+    def edit_file(self, rel_path: str, old_text: str, new_text: str, *, revision: str | None = None) -> dict[str, Any]:
         target = self.resolve_safe_path(rel_path)
         if not target.exists() or not target.is_file():
             raise NotFoundError(f"File not found: {rel_path}")
         raw = target.read_bytes()
+        if revision and fingerprint(raw) != revision:
+            raise RevisionConflict("文件已被修改，请重新读取内容")
         cur = raw.decode("utf-8")
         if old_text not in cur:
             raise HarnessError(f"Target snippet not found in '{rel_path}'.")
@@ -672,7 +674,7 @@ except Exception:
 
         try:
             proc = subprocess.run(
-                [sys.executable, str(runner_script)],
+                [sys.executable, *(["--script"] if getattr(sys, "frozen", False) else []), str(runner_script)],
                 cwd=str(self.root),
                 capture_output=True,
                 text=True,

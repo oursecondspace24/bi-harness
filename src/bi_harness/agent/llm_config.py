@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,11 +19,12 @@ from typing import Any
 
 import httpx
 
+from bi_harness.core.storage import replace_json
 from bi_harness.core.workspace import Workspace
 
 CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
-CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
 LOCAL_LLM_CONFIG_FILE = ".bih_llm.json"
+_registry_lock = threading.RLock()
 
 
 @dataclass
@@ -57,16 +59,19 @@ def read_claude_code_preset(settings_path: Path | None = None) -> dict[str, Any]
     except Exception:
         return {"available": False, "base_url": "", "api_key": "", "default_model": "", "models": []}
 
-    env = raw.get("env") or {}
-    managed = raw.get("codex_mixin_managed") or {}
+    if not isinstance(raw, dict):
+        return {"available": False, "base_url": "", "api_key": "", "default_model": "", "models": []}
+    env = raw["env"] if isinstance(raw.get("env"), dict) else {}
+    managed = raw["codex_mixin_managed"] if isinstance(raw.get("codex_mixin_managed"), dict) else {}
     base_url = str(env.get("ANTHROPIC_BASE_URL") or managed.get("base_url") or "").strip().rstrip("/")
     auth_token = str(env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY") or "").strip()
-    default_model = _clean_model_slug(str(raw.get("model") or managed.get("model") or ""))
+    default_model = _clean_model_slug(str(raw.get("model") or env.get("ANTHROPIC_MODEL") or managed.get("model") or ""))
 
-    picker_opts = (raw.get("modelPicker") or {}).get("options") or []
+    picker = raw.get("modelPicker")
+    picker_opts = picker.get("options") if isinstance(picker, dict) else None
     models: list[dict[str, str]] = []
     seen: set[str] = set()
-    for opt in picker_opts:
+    for opt in picker_opts if isinstance(picker_opts, list) else []:
         if isinstance(opt, dict) and opt.get("model"):
             mid = _clean_model_slug(str(opt["model"]))
             if mid and mid not in seen:
@@ -94,7 +99,7 @@ def read_claude_code_preset(settings_path: Path | None = None) -> dict[str, Any]
 def _saved_config_path(workspace: Workspace | None) -> Path | None:
     if workspace is None:
         return None
-    return workspace.root / LOCAL_LLM_CONFIG_FILE
+    return workspace.data_dir / LOCAL_LLM_CONFIG_FILE
 
 
 def load_saved_llm_settings(workspace: Workspace | None) -> dict[str, Any]:
@@ -152,7 +157,7 @@ def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str
     }
     fp = _saved_config_path(workspace)
     assert fp is not None
-    fp.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+    replace_json(fp, saved)
     try:
         os.chmod(fp, 0o600)
     except OSError:
@@ -229,7 +234,8 @@ def resolve_effective_llm_config(
             proto = "openai"
         return ResolvedLLMConfig(
             api_key=manual_key,
-            base_url=manual_url or "https://api.openai.com/v1",
+            base_url=manual_url
+            or ("https://api.anthropic.com/v1" if proto == "anthropic" else "https://api.openai.com/v1"),
             model=str(ov.get("model") or saved.get("model") or "gpt-4o-mini").strip(),
             protocol=proto,
             source="manual",
@@ -246,13 +252,18 @@ def resolve_effective_llm_config(
         env_proto = os.environ.get("BIH_LLM_PROTOCOL") or (
             "anthropic" if os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("OPENAI_API_KEY") else "openai"
         )
+        anth = env_proto == "anthropic"
         env_url = (
             os.environ.get("BIH_LLM_BASE_URL")
-            or os.environ.get("OPENAI_BASE_URL")
-            or os.environ.get("ANTHROPIC_BASE_URL")
-            or "https://api.openai.com/v1"
+            or os.environ.get("ANTHROPIC_BASE_URL" if anth else "OPENAI_BASE_URL")
+            or ("https://api.anthropic.com/v1" if anth else "https://api.openai.com/v1")
         ).rstrip("/")
-        env_model = str(ov.get("model") or os.environ.get("BIH_LLM_MODEL") or "gpt-4o-mini").strip()
+        env_model = str(
+            ov.get("model")
+            or os.environ.get("BIH_LLM_MODEL")
+            or os.environ.get("ANTHROPIC_MODEL" if anth else "OPENAI_MODEL")
+            or ("claude-sonnet-4-6" if anth else "gpt-4o-mini")
+        ).strip()
         return ResolvedLLMConfig(
             api_key=env_key,
             base_url=env_url,
@@ -261,6 +272,9 @@ def resolve_effective_llm_config(
             source="env",
         )
 
+    # Named profiles also back /btw, compaction and status, not just normal chat.
+    if not ov.get("mode") and not ov.get("provider_id") and (items := providers()):
+        return resolve_effective_llm_config(workspace, {**ov, "provider_id": next(iter(items))})
     return None
 
 
@@ -310,11 +324,9 @@ async def fetch_remote_models(
     if cfg is None:
         return {"ok": False, "models": [], "error": "尚未配置可用的 API 凭证。"}
     url = _normalize_models_url(cfg.base_url)
-    headers = {
-        "Authorization": f"Bearer {cfg.api_key}",
-        "x-api-key": cfg.api_key,
-        "anthropic-version": "2023-06-01",
-    }
+    headers = {"Authorization": f"Bearer {cfg.api_key}"}
+    if cfg.protocol == "anthropic":
+        headers.update({"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"})
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(url, headers=headers)
@@ -439,10 +451,14 @@ def model_ref(ref):
 
 
 def save_provider(payload):
+    with _registry_lock:
+        return _save_provider(payload)
+
+
+def _save_provider(payload):
     from uuid import uuid4
 
     from bi_harness.core.errors import HarnessError
-    from bi_harness.core.storage import replace_json
 
     items = providers()
     pid = payload.get("id") or uuid4().hex
@@ -467,10 +483,21 @@ def save_provider(payload):
     return {"id": pid}
 
 
+def cache_models(pid, models):
+    with _registry_lock:
+        if pid in providers():
+            _save_provider({"id": pid, "models": models})
+            return
+        path = _provider_file().with_name("models.json")
+        cached = json.loads(path.read_text("utf8")) if path.is_file() else {}
+        cached[pid] = models
+        replace_json(path, cached)
+
+
 def catalog(ws):
     status = get_public_llm_status(ws)
     items = []
-    if status["configured"]:
+    if status["active_source"] == "env":
         items.append({"id": "default", "name": "默认接口", "models": [status["model"]]})
     c = status["claude_code"]
     if c["available"]:
@@ -480,6 +507,13 @@ def catalog(ws):
         items.append(
             {"id": "manual", "name": "手动接口", "models": list(dict.fromkeys([m["model"], *m["custom_models"]]))}
         )
+    path = _provider_file().with_name("models.json")
+    cached = json.loads(path.read_text("utf8")) if path.is_file() else {}
+    active = "claude" if status["active_source"] == "claude_code" else status["active_source"]
+    for item in items:
+        selected = [status["model"]] if item["id"] == active else []
+        item["models"] = list(dict.fromkeys(filter(None, [*selected, *item["models"], *cached.get(item["id"], [])])))
+    items.sort(key=lambda item: item["id"] != active)
     return items + [
         {"id": k, "name": v["name"], "models": v["models"], "protocol": v["protocol"], "base_url": v["base_url"]}
         for k, v in providers().items()

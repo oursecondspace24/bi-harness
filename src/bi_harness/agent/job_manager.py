@@ -10,6 +10,7 @@ from typing import Any, AsyncIterator, Callable
 from bi_harness.agent.approvals import GLOBAL_APPROVAL_BROKER
 from bi_harness.agent.sessions import (
     Journal,
+    QueueConsumed,
     current_permission,
     current_session,
     permission,
@@ -24,7 +25,7 @@ from bi_harness.core.workspace import (
     ensure_project_runtime_initialized,
     utc_now_iso,
 )
-from bi_harness.page import changes
+from bi_harness.page import changes, documents
 from bi_harness.page.manager import PageManager
 
 TERMINAL_STATUSES = {"done", "error", "cancelled"}
@@ -132,6 +133,7 @@ class AgentJob:
             "job_id": self.job_id,
             "project_id": self.project_id,
             "project_title": self.project_title,
+            "document_id": self.journal.project.document_id if self.journal else "",
             "target_widget_id": self.target_widget_id,
             "session_id": self.session_id,
             "workers": list(self.workers),
@@ -151,7 +153,7 @@ class AgentJob:
 
 
 class AgentJobManager:
-    """In-process registry managing background Agent turns across multiple workbenches concurrently."""
+    """Run sessions concurrently, but dispatch at most one turn per project/session."""
 
     def __init__(self) -> None:
         self._jobs: dict[str, AgentJob] = {}
@@ -161,38 +163,51 @@ class AgentJobManager:
     def key(project_id, session_id):
         return project_id if session_id == "default" else f"{project_id}:{session_id}"
 
-    def enqueue(self, ws, project, sid, message):
+    def enqueue(self, ws, project, sid, message, override=None):
         key = self.key(project.project_id, sid)
-        if not message.strip():
+        if not isinstance(message, str) or not message.strip():
             raise HarnessError("请输入消息")
         job = self._jobs.get(key)
-        if not job or job.status in TERMINAL_STATUSES:
+        if not job or job.status in TERMINAL_STATUSES or job.cancel_requested:
             raise RevisionConflict("当前会话已空闲，请直接发送")
         qid = uuid.uuid4().hex
-        record = {"id": qid, "message": message}
+        record = {"id": qid, "message": message, "permission": override, "document_id": project.document_id}
         Journal(project, sid).append("queued", record, qid)
         self.queue.setdefault(key, []).append((ws, project, sid, record))
         return record
 
     def withdraw(self, project, sid, qid):
         key = self.key(project.project_id, sid)
-        j = Journal(project, sid)
-        record = next((r for r in j.view()["queued"] if r["id"] == qid), None)
-        if not record:
-            raise RevisionConflict("消息已执行或已撤回")
-        j.append("withdrawn", {}, qid)
-        self.queue[key] = [item for item in self.queue.get(key, []) if item[3]["id"] != qid]
+        record = Journal(project, sid).consume_queued(qid)
+        if key in self.queue:
+            self.queue[key] = [item for item in self.queue[key] if item[3]["id"] != qid]
         return record
 
     def _advance(self, key):
-        if not self.queue.get(key):
+        while self.queue.get(key):
+            ws, p, sid, item = self.queue[key][0]
+            try:
+                if p.document_id:
+                    p = documents.document(p, p.document_id)
+                self.start_job(
+                    ws,
+                    p,
+                    session_id=sid,
+                    message=item["message"],
+                    queued_id=item["id"],
+                    permission_mode=item["permission"],
+                )
+            except QueueConsumed:
+                self.queue[key].pop(0)
+                continue
+            except Exception:
+                # Do not let a later, unrelated turn silently retry a failed dispatch.
+                ids = [entry[3]["id"] for entry in self.queue.pop(key)]
+                Journal(p, sid).append("queue_paused", {"ids": ids}, item["id"])
+                return
+            self.queue[key].pop(0)
             return
-        ws, p, sid, item = self.queue[key][0]
-        try:
-            self.start_job(ws, p, session_id=sid, message=item["message"], queued_id=item["id"])
-        except HarnessError:
-            return
-        self.queue[key].pop(0)
+        self.queue.pop(key, None)
 
     def get_job(self, project_id: str, session_id="default") -> AgentJob | None:
         return self._jobs.get(self.key(project_id, session_id))
@@ -228,6 +243,8 @@ class AgentJobManager:
         queued_id=None,
         runner_fn: Callable[..., AsyncIterator[dict[str, Any]]] | None = None,
     ) -> AgentJob:
+        if not isinstance(message, str) or not message.strip():
+            raise HarnessError("请输入消息")
         key = self.key(project.project_id, session_id)
         existing = self._jobs.get(key)
         if existing and existing.status not in TERMINAL_STATUSES:
@@ -248,32 +265,40 @@ class AgentJobManager:
         st = sm.load_state()
         perm, _ = permission(project, permission_mode)
         journal = Journal(project, session_id)
-        meta = journal.view()["meta"]
+        view = journal.view(context=True)
+        meta = view["meta"]
         if not llm_config and meta["planner"]:
             from bi_harness.agent.llm_config import model_ref
 
             llm_config = model_ref(meta["planner"])
+        if not llm_config and not runner_fn:
+            from bi_harness.agent.llm_config import catalog, model_ref
+
+            options = catalog(workspace)
+            if options and options[0]["models"]:
+                llm_config = model_ref(options[0]["id"] + "::" + options[0]["models"][0])
         project_title = str(st.get("title") or project.root.name or project.project_id)
 
-        history = journal.history()
+        history = view["messages"]
         gid = queued_id or "job_" + uuid.uuid4().hex
         if target_widget_id:
             item = changes.get_widget(PageManager(workspace, project), target_widget_id)
             changes.check_revision(item["widget"], revision)
             mode = "patch_widget"
-        journal.append(
-            "message",
-            {
-                "role": "user",
-                "target_widget_id": target_widget_id,
-                "job_id": gid,
-                "content": message,
-                "command_mode": eff_cmd,
-                "image_ids": image_ids or [],
-                "at": utc_now_iso(),
-            },
-            gid,
-        )
+        user = {
+            "role": "user",
+            "target_widget_id": target_widget_id,
+            "document_id": project.document_id,
+            "job_id": gid,
+            "content": message,
+            "command_mode": eff_cmd,
+            "image_ids": image_ids or [],
+            "at": utc_now_iso(),
+        }
+        if queued_id:
+            journal.consume_queued(gid, user)
+        else:
+            journal.append("message", user, gid)
         max_steps = 25 if eff_cmd == "goal" else 12
         job = AgentJob(
             job_id=gid,
@@ -295,6 +320,7 @@ class AgentJobManager:
                 workspace=workspace,
                 project=project,
                 job=job,
+                meta=meta,
                 user_message=eff_message,
                 image_ids=image_ids or [],
                 prior_history=history,
@@ -314,6 +340,7 @@ class AgentJobManager:
         workspace: Workspace,
         project: ProjectPaths,
         job: AgentJob,
+        meta: dict,
         user_message: str,
         image_ids: list[str],
         prior_history: list[dict[str, Any]],
@@ -328,10 +355,12 @@ class AgentJobManager:
 
         current_session.set(job.session_id)
         current_permission.set(permission_mode)
+        # The next queued turn inherits its predecessor's task context, which may
+        # point at a different board. Bind the document actually selected at enqueue.
+        documents.selected.set((project.project_id, project.document_id))
         turn_scope.set(None)
         if job.target_widget_id:
             turn_scope.set({"target_widget_id": job.target_widget_id, "revision": target_revision})
-        meta = job.journal.view()["meta"]
         stream_fn = runner_fn or (
             coordinated(job, meta)
             if (meta["orchestrate"] or job.command_mode == "swarm") and job.command_mode not in ("grill", "plan")
@@ -373,7 +402,7 @@ class AgentJobManager:
         turn_token = changes.active_turn.set(job.job_id)
         final_msg = ""
         final_tools: list[dict[str, Any]] = []
-        final_status = "ok"
+        final_status = None
         try:
             if job.cancel_requested:
                 raise asyncio.CancelledError()
@@ -397,6 +426,8 @@ class AgentJobManager:
                 max_steps=job.max_steps,
                 on_user_prompt=_on_user_prompt,
             ):
+                if job.cancel_requested:
+                    raise asyncio.CancelledError()
                 etype = ev.get("type")
                 if etype == "status" and ev.get("step"):
                     job.step_index = int(ev["step"])
@@ -417,6 +448,10 @@ class AgentJobManager:
                     continue
                 job.push_event(ev)
 
+            if job.cancel_requested:
+                raise asyncio.CancelledError()
+            if final_status is None:
+                raise HarnessError("模型未返回结束事件，队列已暂停。")
             job.status = "done" if final_status == "ok" else "error"
         except asyncio.CancelledError:
             job.status = "cancelled"
@@ -447,6 +482,7 @@ class AgentJobManager:
                         "role": "assistant",
                         "job_id": job.job_id,
                         "change_group": job.job_id if modified else None,
+                        "document_id": project.document_id,
                         "target_widget_id": job.target_widget_id,
                         "content": final_msg,
                         "tool_calls": [{k: t[k] for k in ("tool", "error") if k in t} for t in final_tools],
@@ -472,8 +508,12 @@ class AgentJobManager:
             )
             self._broadcast_status(workspace, job)
             job.close_subscribers()
+            key = self.key(project.project_id, job.session_id)
             if job.status == "done":
-                self._advance(self.key(project.project_id, job.session_id))
+                self._advance(key)
+            else:
+                # A later independent turn must not accidentally execute the stopped queue.
+                self.queue.pop(key, None)
 
     async def subscribe(
         self, project_id: str, *, session_id="default", after_seq: int = 0, job_id: str | None = None

@@ -60,6 +60,8 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
     @mcp.prompt()
     def bi_harness_system_prompt(project_id: str | None = None) -> str:
         """Return the BI Harness Studio Agent System Prompt with live runtime context."""
+        if not load_global_settings()["mcp_server"]:
+            raise HarnessError("MCP Server 已关闭")
         proj = ws.get_project(project_id) if project_id else None
         return build_system_prompt(ws, proj)
 
@@ -229,7 +231,14 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
 
     @exposed
     def document_read(project_id: str, document_id: str) -> str:
-        return _safe_json(lambda: manager(project_id, document_id).inspect_page())
+        """Read the current draft and the document revision required for document_save."""
+
+        def read():
+            pm = manager(project_id, document_id)
+            with changes.database(pm.project, write=True):
+                return {**pm.inspect_page(), **documents.info(pm.project)}
+
+        return _safe_json(read)
 
     @exposed
     def document_save(project_id: str, document_id: str, revision: str, path: str | None = None) -> str:

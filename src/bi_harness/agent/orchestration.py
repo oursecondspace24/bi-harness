@@ -20,11 +20,11 @@ def coordinated(job, meta):
         refs = [p["id"] + "::" + m for p in catalog(ws) for m in p["models"] if m]
         ask = kwargs["on_user_prompt"]
         goal = kwargs["user_message"]
-        swarm = job.command_mode == "swarm"
+        swarm = kwargs["command_mode"] == "swarm"
         if not refs:
             raise HarnessError("请先配置模型")
         planner = meta["planner"] or refs[0]
-        executor = meta["executor"] or planner
+        executor = (meta["executor"] if meta["orchestrate"] else "") or planner
         if planner not in refs or executor not in refs:
             raise HarnessError("编排模型不可用，请重新选择")
 
@@ -70,24 +70,29 @@ def coordinated(job, meta):
                         "user_message": goal + "\n按此计划执行并核验，不重复已完成改动：" + plan,
                     },
                 ):
-                    if ev["type"] == "done" and (
-                        ev["status"] != "ok" or any(t.get("error") for t in ev.get("tool_calls", []))
-                    ):
+                    # A tool error followed by a successful correction within the same
+                    # turn must not replay the whole plan (and already applied writes).
+                    calls = ev.get("tool_calls") or []
+                    if ev["type"] == "done" and (ev["status"] != "ok" or (calls and calls[-1].get("error"))):
                         failure = ev
                     else:
                         yield ev
                 if not failure:
                     return
-                if attempt == 2 or not failure.get("tool_calls"):
+                calls = failure.get("tool_calls") or []
+                if (
+                    attempt == 2
+                    or not calls
+                    or not calls[-1].get("error")
+                    or failure["status"] not in ("ok", "stopped_3_strike")
+                    or any("USER_REJECTED" in str(t.get("result_preview")) for t in calls)
+                ):
                     yield {
                         **failure,
                         "status": "error",
                         "assistant_message": "执行受阻，已暂停。请检查状态后指示下一步。\n"
                         + failure.get("assistant_message", ""),
                     }
-                    return
-                if any("USER_REJECTED" in str(t) for t in failure["tool_calls"]):
-                    yield failure
                     return
                 yield {"type": "status", "message": f"规划模型修订 {attempt + 1}/2", "model": planner}
                 evidence = [
@@ -97,6 +102,10 @@ def coordinated(job, meta):
                 plan, _ = await draft(
                     f"原任务 {goal}；计划 {plan}；执行证据 {evidence}。仅纠正失败项，禁止扩大范围。", planner, []
                 )
+                # The previous attempt may already have compacted old context. Start
+                # from its checkpoint rather than summarizing the same prefix twice.
+                if job.journal:
+                    kwargs["history"] = [m for m in job.journal.history() if m.get("job_id") != job.job_id]
             return
         prompt = f"""将目标拆分为至多 {limit} 个独立只读子任务。严格按用户的自然语言模型分配指示选择 ref；无法匹配填空，未指定默认 {executor}。仅输出 JSON 数组，每项包含 role, task, model 三个字符串。可用 ref: {json.dumps(refs, ensure_ascii=False)}。目标：{goal}"""
         yield {"type": "status", "message": "正在拆分并行任务…", "model": planner}
@@ -105,7 +114,21 @@ def coordinated(job, meta):
             tasks = json.loads(raw[raw.index("[") : raw.rindex("]") + 1])
         except ValueError:
             raise HarnessError("分工格式无效，未启动子任务")
-        if not tasks or len(tasks) > limit or not all(isinstance(t, dict) and t.get("task") for t in tasks):
+
+        def valid_tasks(items):
+            return (
+                isinstance(items, list)
+                and 0 < len(items) <= limit
+                and all(
+                    isinstance(t, dict)
+                    and isinstance(t.get("task"), str)
+                    and t["task"].strip()
+                    and isinstance(t.get("role", ""), str)
+                    for t in items
+                )
+            )
+
+        if not valid_tasks(tasks):
             raise HarnessError("分工无效或超出总量上限")
         for t in tasks:
             if t.get("model") not in refs:
@@ -114,7 +137,7 @@ def coordinated(job, meta):
         if not answer.get("approved"):
             raise HarnessError("已取消分工")
         tasks = answer.get("tasks", tasks)
-        if not tasks or len(tasks) > limit or any(t.get("model") not in refs for t in tasks):
+        if not valid_tasks(tasks) or any(t.get("model") not in refs for t in tasks):
             raise HarnessError("请明确选择每个子任务的模型")
         sem = asyncio.Semaphore(parallel)
 
@@ -150,10 +173,27 @@ def coordinated(job, meta):
                     "plan_approval",
                     {"title": "部分任务失败，重试失败项？", "steps": [str(tasks[i]["task"]) for i in pending]},
                 )
+                if retry.get("cancelled"):
+                    raise asyncio.CancelledError()
                 if not retry.get("approved"):
                     break
-        evidence = [v[:10000] if isinstance(v, str) else "未完成" for v in results.values()]
-        async for ev in run_agent_turn_stream(
+        if all(isinstance(v, asyncio.CancelledError) for v in results.values()):
+            raise asyncio.CancelledError()
+        if not any(isinstance(v, str) and v.strip() for v in results.values()):
+            raise HarnessError("没有可用的子任务结果，已暂停执行。")
+        evidence = [
+            {
+                "task": tasks[i]["task"],
+                "result": v[:10000]
+                if isinstance(v, str)
+                else "已取消，请勿重试"
+                if isinstance(v, asyncio.CancelledError)
+                else "未完成",
+            }
+            for i, v in results.items()
+        ]
+        parent = stream if meta["orchestrate"] else run_agent_turn_stream
+        async for ev in parent(
             ws,
             project,
             **{

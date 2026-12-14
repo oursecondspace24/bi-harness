@@ -3,17 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextvars import ContextVar
-from pathlib import Path
-
-from bi_harness.agent.sessions import Journal, current_permission, current_session
-from bi_harness.page import changes
-
-turn_scope = ContextVar("turn_scope", default=None)
-worker_mode = ContextVar("worker_mode", default=False)
-file_versions = ContextVar("file_versions", default=None)
 import json
+from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
@@ -23,6 +16,7 @@ from bi_harness.agent.compactor import compact_chat_history, estimate_context_us
 from bi_harness.agent.llm_config import ResolvedLLMConfig, resolve_effective_llm_config
 from bi_harness.agent.mcp_client import call_external_mcp_tool, get_cached_mcp_tools
 from bi_harness.agent.prompt_builder import build_system_prompt
+from bi_harness.agent.sessions import Journal, current_permission, current_session
 from bi_harness.assets.manager import AssetManager
 from bi_harness.audit.discover import discover_relationships
 from bi_harness.audit.reconcile import reconcile_metrics
@@ -36,6 +30,7 @@ from bi_harness.explore.manager import ExploreManager
 from bi_harness.export.exporter import export_page
 from bi_harness.fs.manager import DirectorySandbox
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
+from bi_harness.page import changes
 from bi_harness.page.catalog import CatalogManager
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
@@ -43,6 +38,11 @@ from bi_harness.sandbox.runner import run_python_sandbox
 from bi_harness.skills.manager import SkillManager
 from bi_harness.sources.manager import SourceManager
 from bi_harness.views.manager import list_views, upsert_view
+
+turn_scope = ContextVar("turn_scope", default=None)
+worker_mode = ContextVar("worker_mode", default=False)
+file_versions = ContextVar("file_versions", default=None)
+widget_versions = ContextVar("widget_versions", default=None)
 
 
 @dataclass
@@ -734,6 +734,7 @@ WORKER_TOOLS = {
     "memory_read",
     "catalog_list",
     "dataset_schema",
+    "aggregate",
 }
 for name, desc, props in [
     (
@@ -742,7 +743,16 @@ for name, desc, props in [
         {"source": {"type": "string"}, "table_name": {"type": "string"}},
     ),
     ("terminal_run", "执行本地终端命令，返回退出码与输出。无需交互，120 秒超时。", {"command": {"type": "string"}}),
-    ("dataset_schema", "获取本地关系、字段和行数，不返回明细", {}),
+    (
+        "aggregate",
+        "只读汇总单表指标，返回统计结果而非原始明细。op: sum, count, count_distinct, min, max, avg。",
+        {
+            "dataset": {"type": "string"},
+            "column": {"type": "string"},
+            "op": {"type": "string", "enum": ["sum", "count", "count_distinct", "min", "max", "avg"]},
+        },
+    ),
+    ("dataset_schema", "获取本地关系、字段及类型，不返回明细", {}),
     (
         "dashboard_draft",
         "Create an interactive BIHX draft from selected existing relations and validated widget specs. Do not save to disk as a final file.",
@@ -768,6 +778,36 @@ for name, desc, props in [
 def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Execute a tool call against the unified BI Harness core runtime."""
     try:
+        if project.document_id and name in {"data_ingest", "source_materialize", "view_upsert"}:
+            raise HarnessError("当前是看板快照，请切回项目导入或建模，再选择数据创建或刷新看板。")
+        if name == "aggregate":
+            from bi_harness.data.duckdb_conn import (
+                get_relation_schema,
+                open_project_db,
+                quote_ident,
+                to_json_safe,
+            )
+
+            op = args["op"]
+            name_in = args["dataset"]
+            col = args["column"]
+            with open_project_db(project, read_only=True) as con:
+                if col not in {c["name"] for c in get_relation_schema(con, name_in)} or op not in (
+                    "sum",
+                    "count",
+                    "count_distinct",
+                    "min",
+                    "max",
+                    "avg",
+                ):
+                    raise HarnessError("未知字段或聚合函数")
+                expr = (
+                    "count(distinct " + quote_ident(col) + ")"
+                    if op == "count_distinct"
+                    else f"{op}({quote_ident(col)})"
+                )
+                val = con.execute(f"SELECT {expr} FROM {quote_ident(name_in)}").fetchone()[0]
+                return {"value": to_json_safe(val)}
         if name == "dataset_schema":
             from bi_harness.page.documents import schema
 
@@ -794,7 +834,8 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 project, command=args["command"], args=args.get("args")
             )
         if name == "data_ingest":
-            return ingest_data(workspace, project, source=args["source"], table_name=args["table_name"])
+            source = DirectorySandbox(workspace, project).resolve_safe_path(args["source"])
+            return ingest_data(workspace, project, source=str(source), table_name=args["table_name"])
         if name == "audit_discover":
             return discover_relationships(workspace, project, tables=args.get("tables"))
         if name == "audit_reconcile":
@@ -826,8 +867,13 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
         if name == "schema_block":
             return get_block_schema(args["block_type"])
         if name == "page_inspect":
-            return PageManager(workspace, project).inspect_page()
+            data = PageManager(workspace, project).inspect_page()
+            if widget_versions.get() is not None:
+                widget_versions.get().update(changes.revisions(data.get("page")))
+            return data
         if name == "page_init":
+            if project.page_path.exists():
+                raise HarnessError("当前页面已存在；请编辑组件或创建独立草稿")
             return PageManager(workspace, project).init_page(
                 template=args["template"],
                 theme=args["theme"],
@@ -840,15 +886,20 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
             wid = args["widget_id"]
             replacement = name == "widget_upsert"
             with changes.database(project, write=True):
-                existing = changes.index(pm._load_page()).get(wid)
+                existing = pm.find_widget(wid)
+                versions = widget_versions.get()
+                if versions is not None and existing and wid not in versions:
+                    raise HarnessError("组件已在其他会话创建，请重新读取")
                 result = changes.edit(
                     pm,
                     wid,
                     args["spec"] if replacement else args["patch"],
                     create=not existing and replacement,
                     replace=replacement,
-                    revision=scope.get("revision") if scope else args.get("revision"),
+                    revision=scope.get("revision") if scope else (versions or {}).get(wid, args.get("revision")),
                 )
+                if versions is not None:
+                    versions[wid] = result["revision"]
                 if scope:
                     scope["revision"] = changes.get_widget(pm, wid)["revision"]
                 return result
@@ -913,7 +964,7 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 source_ref=args.get("source_ref", ""),
             )
         if name == "memory_search":
-            return search_workspace_memory(workspace, args["query"])
+            return search_workspace_memory(workspace, args["query"], project_id=project.project_id)
         if name == "fs_tree":
             return DirectorySandbox(workspace, project).list_tree(max_depth=int(args.get("max_depth", 4)))
         if name == "fs_read":
@@ -929,7 +980,13 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 file_versions.get()[args["path"]] = data["revision"]
             return data
         if name == "fs_edit":
-            return DirectorySandbox(workspace, project).edit_file(args["path"], args["old_text"], args["new_text"])
+            rev = (file_versions.get() or {}).get(args["path"])
+            result = DirectorySandbox(workspace, project).edit_file(
+                args["path"], args["old_text"], args["new_text"], revision=rev
+            )
+            if file_versions.get() is not None:
+                file_versions.get()[args["path"]] = result["revision"]
+            return result
         if name == "fs_glob":
             return DirectorySandbox(workspace, project).glob_files(args["pattern"])
         if name == "fs_grep":
@@ -941,7 +998,9 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 args["path"], sheet=args.get("sheet"), limit=int(args.get("limit", 50))
             )
         if name == "sql_run":
-            return DirectorySandbox(workspace, project).run_sql(args["sql"], limit=int(args.get("limit", 200)))
+            return DirectorySandbox(workspace, project).run_sql(
+                args["sql"], limit=int(args.get("limit", 200)), read_only=bool(project.document_id)
+            )
         if name == "py_run_file":
             return DirectorySandbox(workspace, project).run_python(args.get("code", ""), rel_path=args.get("path"))
         if name == "catalog_list":
@@ -1013,6 +1072,8 @@ def _build_approval_preview(
     workspace: Workspace, project: ProjectPaths, tool_name: str, args: dict[str, Any]
 ) -> tuple[str, str]:
     sandbox = DirectorySandbox(workspace, project)
+    if tool_name == "terminal_run":
+        return "运行终端命令（系统用户权限）", str(args.get("command", ""))
     if tool_name == "fs_write":
         path = str(args.get("path") or "")
         summary = f"写入文件 `{path}`"
@@ -1242,6 +1303,7 @@ async def run_agent_turn_stream(
 
     system_prompt = build_system_prompt(workspace, project, mode=mode, command_mode=command_mode)
     file_versions.set({})
+    widget_versions.set(changes.revisions(PageManager(workspace, project)._load_page_or_none()))
     scope = turn_scope.get() if mode == "patch_widget" else None
     if worker_mode.get():
         system_prompt += "\nYou are a read-only worker. Return findings and proposed changes only; do not attempt to execute changes."
@@ -1592,7 +1654,7 @@ async def run_agent_turn_stream(
                     # Check 3-mode HITL approval gate
                     approved = True
                     reject_feedback = ""
-                    raw_path = str(fn_args.get("path", ""))
+                    raw_path = str(fn_args.get("path") or fn_args.get("source") or "")
                     outside = False
                     if raw_path:
                         try:
@@ -1607,6 +1669,10 @@ async def run_agent_turn_stream(
                         project.project_id, fn, permission_mode
                     ):
                         summary, diff_prev = _build_approval_preview(workspace, project, fn, fn_args)
+                        if detail:
+                            summary = f"允许将明细样本发送给 {cfg.model}？ " + summary
+                        if outside:
+                            summary = "项目外访问 · " + summary
                         req = GLOBAL_APPROVAL_BROKER.create_request(
                             project_id=project.project_id,
                             tool_name=fn,

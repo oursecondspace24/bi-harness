@@ -12,6 +12,7 @@ from bi_harness.core.workspace import utc_now_iso
 
 READ_TOOLS = {
     "dataset_schema",
+    "aggregate",
     "fs_tree",
     "fs_read",
     "fs_glob",
@@ -83,8 +84,6 @@ def classify_tool_category(tool_name: str) -> str:
         return "exec"
     if tool_name in WRITE_TOOLS:
         return "write"
-    if tool_name in EXEC_TOOLS:
-        return "exec"
     return "write"
 
 
@@ -125,7 +124,7 @@ class ApprovalBroker:
     def __init__(self) -> None:
         self._pending: dict[str, PendingApproval] = {}
         # project_id -> set of categories auto-allowed for current session
-        self._session_allow: dict[str, set[str]] = {}
+        self._session_allow: dict[tuple[str, str], set[str]] = {}
 
     def needs_approval(self, project_id: str, tool_name: str, permission_mode: str = "strict") -> bool:
         cat = classify_tool_category(tool_name)

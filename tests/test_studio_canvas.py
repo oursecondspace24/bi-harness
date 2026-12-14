@@ -11,10 +11,10 @@ from bi_harness.agent.job_manager import AgentJob, AgentJobManager
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.state import StateManager
 from bi_harness.core.workspace import Workspace
+from bi_harness.mcp_server.server import create_mcp_server
 from bi_harness.page import changes
 from bi_harness.page.manager import PageManager
 from bi_harness.server.app import create_app
-from bi_harness.mcp_server.server import create_mcp_server
 
 
 @pytest.fixture
@@ -113,23 +113,29 @@ async def test_replay_race_and_backpressure():
 @pytest.mark.asyncio
 async def test_mcp_disabled_and_revision_conflict(board):
     from bi_harness.core.global_config import save_global_settings
-    ws,p,pm,c=board
-    with pytest.raises(HarnessError): create_mcp_server(ws)
-    save_global_settings({'mcp_server':True})
-    srv=create_mcp_server(Workspace(ws.root))
-    rev=changes.get_widget(pm,'a')['revision']
+
+    ws, p, pm, c = board
+    with pytest.raises(HarnessError):
+        create_mcp_server(ws)
+    save_global_settings({"mcp_server": True})
+    srv = create_mcp_server(Workspace(ws.root))
+    rev = changes.get_widget(pm, "a")["revision"]
+
     async def edit(title):
-        response=await srv.call_tool('widget_patch',{'project_id':'canvas','widget_id':'a','revision':rev,'patch':{'title':title}})
+        response = await srv.call_tool(
+            "widget_patch", {"project_id": "canvas", "widget_id": "a", "revision": rev, "patch": {"title": title}}
+        )
         return json.loads(response.content[0].text)
-    applied=await edit('one')
-    assert applied['widget']['title']=='one'
-    assert (await edit('stale'))['code']=='REVISION_CONFLICT'
-    pm.patch_widget(widget_id='b',patch={'title':'other'})
-    changes.replay(pm,group=applied['group_id'])
-    assert changes.get_widget(pm,'a')['widget']['title']=='a'
-    assert changes.get_widget(pm,'b')['widget']['title']=='other'
-    changes.replay(pm,redo=True)
-    assert changes.get_widget(pm,'a')['widget']['title']=='one'
+
+    applied = await edit("one")
+    assert applied["widget"]["title"] == "one"
+    assert (await edit("stale"))["code"] == "REVISION_CONFLICT"
+    pm.patch_widget(widget_id="b", patch={"title": "other"})
+    changes.replay(pm, group=applied["group_id"])
+    assert changes.get_widget(pm, "a")["widget"]["title"] == "a"
+    assert changes.get_widget(pm, "b")["widget"]["title"] == "other"
+    changes.replay(pm, redo=True)
+    assert changes.get_widget(pm, "a")["widget"]["title"] == "one"
 
 
 @pytest.mark.asyncio
@@ -239,13 +245,15 @@ def test_board_creation_respects_phase_and_cannot_reset(board):
 @pytest.mark.asyncio
 async def test_mcp_stdio_handoff_between_processes(board):
     import sys
+
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
     ws, p, pm, _ = board
     from bi_harness.core.global_config import save_global_settings
-    save_global_settings({'mcp_server':True})
-    args={'project_id':p.project_id,'widget_id':'a'}
+
+    save_global_settings({"mcp_server": True})
+    args = {"project_id": p.project_id, "widget_id": "a"}
     conf = StdioServerParameters(
         command=sys.executable,
         args=["-m", "bi_harness.cli.main", "mcp"],
@@ -264,11 +272,11 @@ async def test_mcp_stdio_handoff_between_processes(board):
                 res = await client.call_tool(name, arguments={**args, **extra})
                 return json.loads(res.content[0].text)
 
-            revision=(await call('widget_get'))['revision']
-            assert (await call('widget_patch',revision=revision,patch={'title':'stdio'}))['group_id']
-    assert changes.get_widget(pm,'a')['widget']['title']=='stdio'
+            revision = (await call("widget_get"))["revision"]
+            assert (await call("widget_patch", revision=revision, patch={"title": "stdio"}))["group_id"]
+    assert changes.get_widget(pm, "a")["widget"]["title"] == "stdio"
     changes.replay(pm)
-    assert changes.get_widget(pm,'a')['widget']['title']=='a'
+    assert changes.get_widget(pm, "a")["widget"]["title"] == "a"
 
 
 def test_page_info_reorder_and_module_history(board):

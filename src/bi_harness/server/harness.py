@@ -17,7 +17,7 @@ from bi_harness.page import documents
 class DocumentScope:
     # Route the existing canvas API through a request-local document binding.
     pattern = re.compile(
-        r"^/api/projects/([^/]+)/documents/([a-f0-9]{32})(/(?:overview|changes|widgets|canvas|relations|theme|query_all|export|agent)(?:/.*)?)$"
+        r"^/api/projects/([^/]+)/documents/([a-f0-9]{32})(/(?:overview|changes|widgets|canvas|relations|theme|query_all|export|agent|chat|catalog)(?:/.*)?)$"
     )
 
     def __init__(self, app):
@@ -68,7 +68,10 @@ def router(ws):
 
     @api.post("/projects/{pid}/sessions/{sid}/queue")
     async def enqueue(pid: str, sid: str, body: dict):
-        return jobs.enqueue(ws, ws.get_project(pid), sid, body.get("message", ""))
+        p = ws.get_project(pid)
+        if body.get("document_id"):
+            p = documents.document(p, body["document_id"])
+        return jobs.enqueue(ws, p, sid, body.get("message", ""), body.get("permission_mode"))
 
     @api.delete("/projects/{pid}/sessions/{sid}/queue/{qid}")
     async def withdraw(pid: str, sid: str, qid: str):

@@ -59,7 +59,6 @@ from bi_harness.core.workspace import (
     utc_now_iso,
 )
 from bi_harness.data.duckdb_conn import (
-    get_relation_schema,
     list_relations,
     open_project_db,
 )
@@ -95,15 +94,6 @@ class GateApproveRequest(BaseModel):
     approved_by: str = "analyst"
     skipped: bool = False
     note: str = ""
-
-
-class PatchLockRequest(BaseModel):
-    target_widget_id: str
-    user_instruction: str
-    active_global_filters: dict[str, Any] = {}
-    image_ids: list[str] = []
-    run_builtin_llm: bool = False
-    llm_config: dict[str, Any] | None = None
 
 
 class ChatTurnRequest(BaseModel):
@@ -304,14 +294,20 @@ class CompactRequest(BaseModel):
 def create_app(workspace: Workspace | None = None, *, auth_token: str | None = None) -> FastAPI:
     ws = workspace or Workspace()
     effective_token = auth_token if auth_token is not None else os.environ.get("BIH_AUTH_TOKEN", "").strip()
-    app = FastAPI(title="BI Harness Studio", version="0.5.0")
+    app = FastAPI(title="BI Harness Studio", version="3.0.0")
 
     app.include_router(canvas_router(ws))
     app.include_router(harness_router(ws))
     app.add_middleware(DocumentScope)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=[
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ],
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -386,7 +382,12 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
             body = await request.json()
         except Exception:
             body = {}
-        return await fetch_remote_models(ws, body if isinstance(body, dict) and body else None)
+        result = await fetch_remote_models(ws, body if isinstance(body, dict) and body else None)
+        if result.get("ok") and isinstance(body, dict) and body.get("provider_id"):
+            from bi_harness.agent.llm_config import cache_models
+
+            cache_models(body["provider_id"], [item["id"] for item in result["models"]])
+        return result
 
     @app.post("/api/llm/test")
     async def api_test_llm(request: Request):
@@ -421,6 +422,27 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
     @app.get("/api/projects/{project_id}/overview")
     async def api_project_overview(project_id: str, session_id: str = "default"):
         p = ws.get_project(project_id)
+        # Reconcile interrupted turns on the job manager's event loop before releasing it.
+        journal = Journal(p, session_id)
+        if not GLOBAL_JOB_MANAGER.get_job(project_id, session_id):
+            for tid in journal.view()["unfinished"]:
+                journal.append(
+                    "message",
+                    {
+                        "role": "assistant",
+                        "content": "任务因应用退出而中断，未自动重试。",
+                        "status": "interrupted",
+                        "at": utc_now_iso(),
+                    },
+                    tid,
+                )
+        # Catalog, DuckDB and filesystem reads must not interrupt another session's SSE stream.
+        data = await asyncio.to_thread(_project_snapshot, p, journal)
+        data["active_job"] = GLOBAL_JOB_MANAGER.get_job_summary(project_id, session_id)
+        data["pending_approvals"] = GLOBAL_APPROVAL_BROKER.list_pending(project_id, session_id)
+        return data
+
+    def _project_snapshot(p, journal):
         sm = StateManager(p)
         pm = PageManager(ws, p)
         relations: list[dict[str, Any]] = []
@@ -434,22 +456,7 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
             if p.lineage_path.exists()
             else {"nodes": [], "edges": []}
         )
-        journal = Journal(p, session_id)
         view = journal.view()
-        job = GLOBAL_JOB_MANAGER.get_job(project_id, session_id)
-        if not job and view["unfinished"]:
-            for tid in view["unfinished"]:
-                journal.append(
-                    "message",
-                    {
-                        "role": "assistant",
-                        "content": "任务因应用退出而中断，未自动重试。",
-                        "status": "interrupted",
-                        "at": utc_now_iso(),
-                    },
-                    tid,
-                )
-            view = journal.view()
         chat_history = view["messages"]
         effective, origin = permission(p)
         mt_path = p.root / "metric_tree.json"
@@ -471,10 +478,10 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
         ctx_usage = estimate_context_usage(
             sys_prompt_prev,
             journal.history(),
-            model_id=str(llm_status.get("model") or ""),
+            model_id=model_ref(view["meta"]["planner"])["model"] or llm_status.get("model", ""),
         )
         return {
-            "project_id": project_id,
+            "project_id": p.project_id,
             "folder_path": str(p.root),
             "extra_dirs": [str(d) for d in p.extra_roots],
             "layout": p.layout,
@@ -508,10 +515,8 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
             "permission": effective,
             "permission_source": origin,
             "context_usage": ctx_usage,
-            "active_job": GLOBAL_JOB_MANAGER.get_job_summary(project_id, session_id),
-            "pending_approvals": GLOBAL_APPROVAL_BROKER.list_pending(project_id, session_id),
             "system_prompt_preview": sys_prompt_prev,
-            "builtin_llm_configured": resolve_effective_llm_config(ws) is not None,
+            "builtin_llm_configured": llm_status["configured"],
             "llm_status": llm_status,
         }
 
@@ -731,46 +736,7 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
         emit_event(ws, "gate_changed", {"project_id": project_id, "phase": "phase_2_modeling"})
         return {"status": "ok", **res}
 
-    # --- Scoped Patch Mode (GUI Click-to-Patch) ---
-    @app.post("/api/projects/{project_id}/patch/start")
-    async def api_patch_start(project_id: str, body: PatchLockRequest):
-        p = ws.get_project(project_id)
-        sm = StateManager(p)
-        if body.run_builtin_llm:
-            # Maintain the old synchronous response shape, using the same
-            # lifecycle, interaction and history coordinator as /agent/start.
-            job = GLOBAL_JOB_MANAGER.start_job(
-                ws,
-                p,
-                message=body.user_instruction,
-                image_ids=body.image_ids,
-                llm_config=body.llm_config,
-                target_widget_id=body.target_widget_id,
-                filters=body.active_global_filters,
-            )
-            lock = sm.get_patch_lock()
-            await asyncio.shield(job.task)
-            return {"status": "ok", "patch_lock": lock, "agent_result": job.events[-1]}
-
-        # Compatibility for clients that still use patch_get_active without tickets.
-        with changes.database(p, write=True):
-            widget = changes.get_widget(PageManager(ws, p), body.target_widget_id)["widget"]
-            view = (widget.get("query") or {}).get("view")
-            schema = None
-            if view:
-                with open_project_db(p, read_only=True, attach_scratch=True) as con:
-                    schema = {"view": view, "columns": get_relation_schema(con, view)}
-            lock = sm.create_patch_lock(
-                target_widget_id=body.target_widget_id,
-                current_widget_spec=widget,
-                view_schema=schema,
-                allowed_views=[],
-                active_global_filters=body.active_global_filters,
-                user_instruction=body.user_instruction,
-            )
-        emit_event(ws, "patch_lock_changed", {"project_id": project_id, "lock": lock})
-        return {"status": "ok", "patch_lock": lock, "agent_result": None}
-
+    # Recovery only: allow a user to clear old Studio 2 project locks.
     @app.post("/api/projects/{project_id}/patch/release")
     def api_patch_release(project_id: str):
         p = ws.get_project(project_id)
@@ -1325,6 +1291,9 @@ def create_app(workspace: Workspace | None = None, *, auth_token: str | None = N
 
     @app.post("/api/projects/{project_id}/chat/compact")
     async def api_chat_compact(project_id: str, body: CompactRequest, session_id: str = "default"):
+        active = GLOBAL_JOB_MANAGER.get_job(project_id, session_id)
+        if active and active.task and not active.task.done():
+            raise HarnessError("请等待当前任务完成后再压缩会话。")
         p = ws.get_project(project_id)
         ensure_project_runtime_initialized(p)
         journal = Journal(p, session_id)

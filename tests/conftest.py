@@ -19,14 +19,17 @@ def isolated_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Works
     from bi_harness.agent import llm_config as _llm_cfg
 
     monkeypatch.setattr(_llm_cfg, "CLAUDE_SETTINGS_PATH", tmp_path / "no_claude_settings.json")
-    monkeypatch.setattr(_llm_cfg, "CODEX_CONFIG_PATH", tmp_path / "no_codex_config.toml")
     for k in ("BIH_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.delenv(k, raising=False)
 
-    monkeypatch.setenv("BIH_HOME",str(tmp_path/"home"))
+    monkeypatch.setenv("BIH_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("BIH_DATA_DIR", raising=False)
+    monkeypatch.delenv("BIH_WORKSPACE", raising=False)
     ws_root = tmp_path / "ws"
     ws_root.mkdir()
-    shutil.copytree(REPO_ROOT / "shared", ws_root / "shared")
+    (ws_root / "shared").mkdir()
+    for name in ("INDEX.md", "macros.sql"):
+        shutil.copyfile(REPO_ROOT / "shared" / name, ws_root / "shared" / name)
     shutil.copytree(REPO_ROOT / "skills", ws_root / "skills")
     shutil.copytree(REPO_ROOT / "prompts", ws_root / "prompts")
     # Symlink built bi-shell so exporter tests exercise real single-file shell + wasm inline assets
@@ -49,5 +52,7 @@ def saas_project(isolated_workspace: Workspace, tmp_path: Path) -> tuple[Workspa
     ingest_data(isolated_workspace, project, source=str(data_dir / "raw_accounts.csv"), table_name="raw_accounts")
     ingest_data(isolated_workspace, project, source=str(data_dir / "raw_orders.csv"), table_name="raw_orders")
     ingest_data(isolated_workspace, project, source=str(data_dir / "raw_payments.xlsx"), table_name="raw_payments")
-    ingest_data(isolated_workspace, project, source=str(data_dir / "raw_entitlements.csv"), table_name="raw_entitlements")
+    ingest_data(
+        isolated_workspace, project, source=str(data_dir / "raw_entitlements.csv"), table_name="raw_entitlements"
+    )
     return isolated_workspace, project, data_dir

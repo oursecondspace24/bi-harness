@@ -35,7 +35,7 @@ def build_system_prompt(
         f"- **Available Themes**: {', '.join(all_themes)}",
         f"- **Available Templates**: {', '.join(all_templates)}",
         f"- **Available Blocks**: {', '.join(b['type'] for b in schemas['blocks'])} (call `schema_block` before first use)",
-        "- **Analyst Directory Tools**: `fs_tree`, `fs_read`, `fs_write`, `fs_edit`, `fs_glob`, `fs_grep`, `data_preview_path`, `sql_run`, `py_run_file` (scoped strictly to mounted workspace directories; mutations & script runs follow HITL approval and trigger live GUI canvas refresh).",
+        "- **Analyst Directory Tools**: `fs_tree`, `fs_read`, `fs_write`, `fs_edit`, `fs_glob`, `fs_grep`, `data_preview_path`, `sql_run`, `py_run_file` (use project-relative paths by default and follow the user permission mode).",
         "- **4-Layer Declarative BI Catalog Tools**: `catalog_list`, `catalog_upsert_theme`, `catalog_upsert_template`, `catalog_upsert_module`, `catalog_upsert_component`, `catalog_apply_module` (strict Pydantic validated, zero arbitrary JS/HTML, 100% compatible with Studio Live & Offline WASM Export).",
     ]
     if cat.get("modules"):
@@ -53,6 +53,11 @@ def build_system_prompt(
         runtime_lines.append(
             f"- **Active Workspace Folder**: `{project.root}` (id=`{project.project_id}`, layout=`{project.layout}`, phase=`{st.get('phase')}`)"
         )
+        if project.document_id:
+            runtime_lines.append(
+                f"- 当前看板草稿 document_id={project.document_id}。数据集为只读快照，先用 dataset_schema 检查。"
+                "仅改目标组件；如需导入、物化或新建视图，请用户切回项目。修改后由用户显式保存看板文件。"
+            )
         if project.extra_roots:
             extras = ", ".join(str(r) for r in project.extra_roots)
             runtime_lines.append(
