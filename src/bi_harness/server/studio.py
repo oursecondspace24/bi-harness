@@ -1,0 +1,198 @@
+"""Local application bootstrap and explicit user/project skill management."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+
+from fastapi import APIRouter
+from pydantic import BaseModel
+
+from bi_harness.core.errors import HarnessError
+from bi_harness.core.events import emit_event
+from bi_harness.core.global_config import (
+    get_bih_home,
+    list_recent_workspaces,
+    load_global_settings,
+    load_ui_state,
+    save_global_settings,
+)
+from bi_harness.skills import registry
+
+
+def documents_folder():
+    override = os.environ.get("BIH_DOCUMENTS_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    if sys.platform == "win32":
+        import ctypes
+        import uuid
+
+        # FOLDERID_Documents can be redirected by OneDrive or group policy.
+        key = ctypes.create_string_buffer(uuid.UUID("FDD39AD0-238F-46AF-ADB4-6C85480369C7").bytes_le)
+        raw = ctypes.c_wchar_p()
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(key), 0, None, ctypes.byref(raw)) == 0:
+            try:
+                return Path(raw.value)
+            finally:
+                ctypes.windll.ole32.CoTaskMemFree(raw)
+    if sys.platform.startswith("linux"):
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "user-dirs.dirs"
+        try:
+            text = config.read_text("utf8", errors="replace")
+        except OSError:
+            pass
+        else:
+            match = re.search(r'^XDG_DOCUMENTS_DIR="([^"\n]+)"', text, re.M)
+            if match:
+                value = Path(match[1].replace("$HOME", str(Path.home())))
+                if value.is_absolute():
+                    return value
+    return Path.home() / "Documents"
+
+
+def default_path():
+    custom = load_global_settings().get("default_project_dir")
+    return Path(custom).expanduser().resolve() if custom else documents_folder() / "BI Harness"
+
+
+class ProjectSpec(BaseModel):
+    parent: str = ""
+    name: str
+
+
+class DefaultProject(BaseModel):
+    path: str
+
+
+class Preview(BaseModel):
+    project_id: str | None = None
+    scope: str = "user"
+    source: str
+    ref: str = ""
+    subdir: str = ""
+
+
+class SkillChange(BaseModel):
+    project_id: str | None = None
+    scope: str = "user"
+    id: str
+    action: str
+
+
+class Ticket(BaseModel):
+    token: str
+
+
+def standalone(root: Path) -> bool:
+    return root.parent == get_bih_home() / "standalone"
+
+
+def router(ws, initial_folder: str | None = None):
+    api = APIRouter(prefix="/api")
+
+    @api.post("/studio/bootstrap")
+    def bootstrap(explicit: bool = False):
+        root = default_path()
+        prefs = load_ui_state()
+        warning = ""
+        preferred = ""
+        if not explicit and not initial_folder:
+            if prev := prefs.get("last_project_id"):
+                try:
+                    previous = ws.get_project(prev)
+                    if os.access(previous.root, os.W_OK | os.R_OK) and not standalone(previous.root):
+                        preferred = previous.project_id
+                except (HarnessError, OSError):
+                    pass
+            if not preferred:
+                try:
+                    # Do not silently recreate a custom project at an unmounted path.
+                    if not load_global_settings().get("default_project_dir"):
+                        root.mkdir(parents=True, exist_ok=True)
+                    if not root.is_dir() or not os.access(root, os.W_OK | os.R_OK):
+                        raise OSError
+                    recent = list_recent_workspaces()
+                    p = ws.open_folder(
+                        root, initialize=False, record_recent=not any(x["path"] == str(root.resolve()) for x in recent)
+                    )
+                    preferred = p.project_id
+                except (HarnessError, OSError):
+                    warning = "默认项目目录不可用。请打开可写的目录并在设置中更改默认项目。"
+        return {
+            "project_id": preferred,
+            "initial_folder": initial_folder,
+            "default_root": str(root),
+            "ui_state": prefs,
+            "recent": list_recent_workspaces(),
+            "warning": warning,
+        }
+
+    @api.post("/studio/projects")
+    def create(body: ProjectSpec):
+        parent = Path(body.parent).expanduser().resolve() if body.parent else default_path().parent
+        name = body.name.strip()
+        if not name or name in (".", "..") or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith("."):
+            raise HarnessError("请输入有效的文件夹名称")
+        folder = parent / name
+        try:
+            folder.mkdir()
+        except FileExistsError as exc:
+            raise HarnessError("文件夹已存在，请直接打开或选择其他名称") from exc
+        except OSError as exc:
+            raise HarnessError("创建失败，请检查父目录和写入权限") from exc
+        p = ws.open_folder(folder, initialize=False)
+        emit_event(ws, "workspace_opened", {"project_id": p.project_id})
+        return {"project_id": p.project_id, "recent": list_recent_workspaces(), "path": str(p.root)}
+
+    @api.post("/studio/default-project")
+    def set_default(body: DefaultProject):
+        directory = body.path.strip()
+        folder = Path(directory).expanduser().resolve() if directory else documents_folder() / "BI Harness"
+        if directory and (not folder.is_dir() or not os.access(folder, os.W_OK | os.R_OK)):
+            raise HarnessError("请选择可写的本地文件夹")
+        if directory:
+            p = ws.open_folder(folder, initialize=False)
+            emit_event(ws, "workspace_opened", {"project_id": p.project_id})
+        save_global_settings({"default_project_dir": str(folder) if directory else ""})
+        return {"default_root": str(folder)}
+
+    @api.get("/skills/manage")
+    def manage(project_id: str | None = None):
+        return {
+            "skills": [info for info, _ in registry.inventory(ws, ws.get_project(project_id) if project_id else None)]
+        }
+
+    @api.post("/skills/preview")
+    def preview(body: Preview):
+        return registry.preview(
+            ws,
+            ws.get_project(body.project_id) if body.project_id else None,
+            body.source,
+            body.scope,
+            body.ref,
+            body.subdir,
+        )
+
+    @api.post("/skills/install")
+    def install(body: Ticket):
+        result = registry.install(ws, body.token)
+        emit_event(ws, "skills_changed", {})
+        return result
+
+    @api.post("/skills/discard")
+    def discard(body: Ticket):
+        registry.discard(body.token)
+        return {"ok": True}
+
+    @api.post("/skills/change")
+    def change(body: SkillChange):
+        result = registry.change(
+            ws, ws.get_project(body.project_id) if body.project_id else None, body.id, body.action, body.scope
+        )
+        emit_event(ws, "skills_changed", {})
+        return result
+
+    return api

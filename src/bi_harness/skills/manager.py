@@ -20,69 +20,35 @@ class SkillManager:
         self.workspace = workspace
         self.project = project
 
-    def _skill_search_roots(self) -> list[tuple[str, Path]]:
-        from bi_harness.core.global_config import get_effective_global_skills_dirs
-
-        roots: list[tuple[str, Path]] = []
-        if self.project is not None and self.project.local_skills_dir.is_dir():
-            roots.append(("project", self.project.local_skills_dir))
-        for gdir in get_effective_global_skills_dirs():
-            if gdir.is_dir() and gdir.resolve() != self.workspace.skills_dir.resolve():
-                roots.append(("global", gdir))
-        if self.workspace.skills_dir.is_dir():
-            roots.append(("builtin", self.workspace.skills_dir))
-        return roots
-
     def list_skills(self) -> list[dict[str, Any]]:
-        skills: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for scope, root_dir in self._skill_search_roots():
-            for d in sorted(root_dir.iterdir()):
-                if not d.is_dir():
-                    continue
-                meta_file = d / "skill.json"
-                skill_md = d / "SKILL.md"
-                if not meta_file.exists() and not skill_md.exists():
-                    continue
-                if meta_file.exists():
-                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                else:
-                    first_line = skill_md.read_text(encoding="utf-8").splitlines()[0].lstrip("# ").strip() if skill_md.stat().st_size > 0 else d.name
-                    meta = {"name": d.name, "title": first_line or d.name, "description": ""}
-                sname = str(meta.get("name", d.name))
-                if sname in seen:
-                    continue
-                seen.add(sname)
-                skills.append(
-                    {
-                        "name": sname,
-                        "scope": scope,
-                        "path": str(d),
-                        "version": meta.get("version", "0.1.0"),
-                        "title": meta.get("title", d.name),
-                        "description": meta.get("description", ""),
-                        "triggers": meta.get("triggers", []),
-                        "has_macros": (d / meta.get("macros_file", "macros.sql")).exists(),
-                        "audits": [
-                            {"name": a["name"], "description": a.get("description", "")}
-                            for a in meta.get("audits", [])
-                        ],
-                        "recommended_templates": meta.get("recommended_templates", {}),
-                    }
-                )
+        from bi_harness.skills.registry import inventory
+
+        skills = []
+        for item, meta in inventory(self.workspace, self.project):
+            if not item["enabled"] or item["shadowed"]:
+                continue
+            scope = item["scope"]
+            skills.append(
+                {
+                    **item,
+                    "scope": "global" if scope in ("user", "shared") else scope,
+                    "triggers": meta.get("triggers", []),
+                    "has_macros": (Path(item["path"]) / meta.get("macros_file", "macros.sql")).is_file(),
+                    "audits": [
+                        {"name": a["name"], "description": a.get("description", "")} for a in meta.get("audits", [])
+                    ],
+                    "recommended_templates": meta.get("recommended_templates", {}),
+                }
+            )
         return skills
 
     def _find_skill_dir(self, skill_name: str) -> tuple[Path, dict[str, Any]]:
-        for _scope, root_dir in self._skill_search_roots():
-            d = root_dir / skill_name
-            if not d.is_dir():
-                continue
-            meta_file = d / "skill.json"
-            if meta_file.exists():
-                return d, json.loads(meta_file.read_text(encoding="utf-8"))
-            if (d / "SKILL.md").exists():
-                return d, {"name": skill_name, "title": skill_name, "macros_file": "macros.sql", "audits": []}
-        raise NotFoundError(f"Skill '{skill_name}' is not installed in project, global, or builtin skills.")
+        from bi_harness.skills.registry import inventory
+
+        for item, meta in inventory(self.workspace, self.project):
+            if item["name"] == skill_name and item["enabled"] and not item["shadowed"]:
+                return Path(item["path"]), meta
+        raise NotFoundError(f"Skill '{skill_name}' is not installed or is disabled.")
 
     def load_skill(self, skill_name: str) -> dict[str, Any]:
         d, meta = self._find_skill_dir(skill_name)
@@ -95,7 +61,7 @@ class SkillManager:
             "name": meta.get("name", skill_name),
             "meta": meta,
             "skill_md": skill_md.read_text(encoding="utf-8"),
-            "macros_sql": macros_file.read_text(encoding="utf-8") if macros_file.exists() else "",
+            "macros_sql": macros_file.read_text(encoding="utf-8") if macros_file.is_file() else "",
         }
 
     def run_skill_audit(
@@ -108,9 +74,7 @@ class SkillManager:
     ) -> dict[str, Any]:
         """Run `<skill_name>:<audit_cmd>` inside the controlled sandbox bootstrap."""
         if ":" not in command:
-            raise HarnessError(
-                f"Invalid skill command '{command}'. Expected format '<skill_name>:<audit_cmd>'."
-            )
+            raise HarnessError(f"Invalid skill command '{command}'. Expected format '<skill_name>:<audit_cmd>'.")
         skill_name, audit_name = command.split(":", 1)
         skill_dir, meta = self._find_skill_dir(skill_name)
         audit_entry = next((a for a in meta.get("audits", []) if a.get("name") == audit_name), None)
@@ -120,7 +84,7 @@ class SkillManager:
                 f"Audit command '{audit_name}' not found in skill '{skill_name}'. Available: {available}"
             )
         script_path = (skill_dir / audit_entry["script"]).resolve()
-        if not script_path.exists():
+        if not script_path.is_file():
             raise NotFoundError(f"Skill audit script '{script_path}' does not exist.")
 
         run_id = f"skill_{uuid.uuid4().hex[:10]}"

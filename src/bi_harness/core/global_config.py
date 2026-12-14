@@ -9,10 +9,12 @@ import re
 from pathlib import Path
 from typing import Any
 
+from bi_harness.core.storage import replace_json
 from bi_harness.core.workspace import utc_now_iso
 
 DEFAULT_GLOBAL_SETTINGS: dict[str, Any] = {
     "shared_knowledge_dir": "",
+    "default_project_dir": "",
     "default_permission_mode": "strict",
     "mcp_client": False,
     "mcp_server": False,
@@ -67,6 +69,9 @@ def load_global_settings() -> dict[str, Any]:
 
 def save_global_settings(patch: dict[str, Any]) -> dict[str, Any]:
     cur = load_global_settings()
+    if "default_project_dir" in patch:
+        val = str(patch["default_project_dir"] or "").strip()
+        cur["default_project_dir"] = str(Path(val).expanduser().resolve()) if val else ""
     if "shared_knowledge_dir" in patch:
         val = str(patch["shared_knowledge_dir"] or "").strip()
         cur["shared_knowledge_dir"] = str(Path(val).expanduser().resolve()) if val else ""
@@ -86,7 +91,7 @@ def save_global_settings(patch: dict[str, Any]) -> dict[str, Any]:
             cur["default_editor"] = ed
 
     fp = get_bih_home() / "settings.json"
-    fp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    replace_json(fp, cur)
     return cur
 
 
@@ -175,20 +180,14 @@ def record_recent_workspace(
         },
     )
     trimmed = [{k: v for k, v in w.items() if k != "exists"} for w in items[:30]]
-    _recent_file().write_text(
-        json.dumps({"updated_at": utc_now_iso(), "workspaces": trimmed}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    replace_json(_recent_file(), {"updated_at": utc_now_iso(), "workspaces": trimmed})
     return list_recent_workspaces()
 
 
 def remove_recent_workspace(path_or_id: str) -> list[dict[str, Any]]:
     items = [w for w in list_recent_workspaces() if w.get("path") != path_or_id and w.get("folder_id") != path_or_id]
     trimmed = [{k: v for k, v in w.items() if k != "exists"} for w in items]
-    _recent_file().write_text(
-        json.dumps({"updated_at": utc_now_iso(), "workspaces": trimmed}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    replace_json(_recent_file(), {"updated_at": utc_now_iso(), "workspaces": trimmed})
     return list_recent_workspaces()
 
 
@@ -322,10 +321,13 @@ def import_local_cli_mcp_servers() -> dict[str, Any]:
 DEFAULT_UI_STATE: dict[str, Any] = {
     "left_panel": "files",  # files | tables | workspaces | skills
     "left_open": True,
-    "left_width": 268,
-    "right_panel": "agent",  # agent | patch | proposals | catalog
-    "right_open": True,
-    "right_width": 420,
+    "left_width": 254,
+    "right_panel": "files",
+    "right_open": False,
+    "right_width": 312,
+    "preview_width": 668,
+    "preview_open": False,
+    "layout_version": 3,
     "last_project_id": None,
 }
 
@@ -337,6 +339,8 @@ def load_ui_state() -> dict[str, Any]:
         try:
             raw = json.loads(fp.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                if raw.get("layout_version") != 3:
+                    raw = {k: raw[k] for k in ("left_width", "last_project_id") if k in raw}
                 data.update({k: raw[k] for k in DEFAULT_UI_STATE if k in raw})
         except Exception:
             pass
@@ -354,7 +358,7 @@ def save_ui_state(patch: dict[str, Any]) -> dict[str, Any]:
             cur["left_width"] = max(200, min(460, int(patch["left_width"])))
         except Exception:
             pass
-    if patch.get("right_panel") in ("agent", "patch", "proposals", "catalog", "properties"):
+    if patch.get("right_panel") in ("files", "boards", "data", "proposals", "catalog", "properties"):
         cur["right_panel"] = patch["right_panel"]
     if "right_open" in patch:
         cur["right_open"] = bool(patch["right_open"])
@@ -363,11 +367,15 @@ def save_ui_state(patch: dict[str, Any]) -> dict[str, Any]:
             cur["right_width"] = max(300, min(620, int(patch["right_width"])))
         except Exception:
             pass
+    if "preview_open" in patch:
+        cur["preview_open"] = bool(patch["preview_open"])
+    if isinstance(patch.get("preview_width"), (int, float)):
+        cur["preview_width"] = max(360, min(2400, int(patch["preview_width"])))
     if "last_project_id" in patch:
         cur["last_project_id"] = str(patch["last_project_id"]) if patch["last_project_id"] else None
 
     fp = get_bih_home() / "ui_state.json"
-    fp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    replace_json(fp, cur)
     return cur
 
 
