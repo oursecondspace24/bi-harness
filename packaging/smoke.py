@@ -16,6 +16,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env = {
         "HOME": tmp,
         "BIH_HOME": tmp + "/home",
+        "BIH_DOCUMENTS_DIR": tmp + "/documents",
         "BIH_WORKSPACE": str(assets),
         "BIH_DATA_DIR": tmp,
         "PATH": os.defpath,
@@ -50,6 +51,21 @@ with tempfile.TemporaryDirectory() as tmp:
                 return json.load(res)
 
         assert api("health")["status"] == "ok"
+        profile = api("studio/bootstrap", {})
+        project = "projects/" + profile["project_id"]
+        root = Path(profile["default_root"])
+        assert root == Path(tmp).resolve() / "documents" / "BI Harness"
+        assert not api(project + "/overview?session_id=new")["sessions"]
+        assert not list(root.iterdir())
+        (root / "orders.csv").write_text("n\n3\n4\n", encoding="utf-8")
+        assert api(project + "/mentions?q=orders")["paths"][0]["path"] == "orders.csv"
+        sample = api(project + "/documents", {"title": "Monthly totals"})
+        scoped = project + "/documents/" + sample["document_id"]
+        assert api(scoped + "/files/ingest-to-db", {"path": "orders.csv", "table_name": "orders"})["row_count"] == 2
+        api(scoped + "/views", {"view_name": "mart_total", "sql_text": "SELECT SUM(n) AS n FROM orders"})
+        assert api(scoped + "/files/run-sql", {"sql": "SELECT n FROM mart_total"})["rows"] == [{"n": 7}]
+        assert not (root / ".bih" / "workspace.duckdb").exists()
+        assert not api(project + "/overview?session_id=new")["relations"]
         assert api("projects", {"project_id": "smoke", "title": "Smoke"})["project_id"] == "smoke"
         assert any(s["name"] == "gap" for s in api("skills")["skills"])
         assert api("projects/smoke/files/run-python", {"code": "print(7 * 6)"})["stdout"].strip() == "42"
@@ -72,7 +88,9 @@ with tempfile.TemporaryDirectory() as tmp:
         base = f"projects/{opened['project_id']}/documents/{opened['document_id']}"
         wid = api(base + "/overview")["page"]["widgets"][0]["id"]
         assert api(base + f"/widgets/{wid}/query", {})["rows"] == [{"n": 42}]
-        print("PASS: isolated backend, project, skills, Python, DuckDB, BIHX save/open and widget query")
+        print(
+            "PASS: clean startup, project, mentions, skills, Python, isolated BIHX models, save/open and widget query"
+        )
     finally:
         proc.terminate()
         proc.wait(timeout=15)
