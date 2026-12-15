@@ -5,6 +5,7 @@ import json
 import time
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from bi_harness.agent import llm_config, runner
@@ -75,8 +76,11 @@ async def test_native_open_switches_one_chat_and_subsequent_tool_scope(package, 
 
 
 @pytest.mark.asyncio
-async def test_mcp_open_reaches_only_matching_studio_event_stream(package):
+@pytest.mark.parametrize("sid", ["chat", "new"])
+async def test_mcp_open_reaches_only_matching_studio_event_stream(package, sid):
     ws, p, name, did = package
+    if sid != "new":
+        Journal(p, sid).update({"title": "已有会话"})
     save_global_settings({"mcp_server": True})
     server = create_mcp_server(Workspace(ws.root))
     app = create_app(ws)
@@ -84,23 +88,41 @@ async def test_mcp_open_reaches_only_matching_studio_event_stream(package):
     request = AsyncMock()
     request.is_disconnected.return_value = False
     start = time.time()
-    stream = (await sse(request, project_id=p.project_id, session_id="chat")).body_iterator
+    stream = (await sse(request, project_id=p.project_id, session_id=sid)).body_iterator
     try:
         assert "connected" in await anext(stream)
-        args = {"project_id": p.project_id, "path": name, "session_id": "chat"}
+        args = {"project_id": p.project_id, "path": name}
+        if sid != "new":
+            args["session_id"] = sid
         imported = await server.call_tool("document_open", {**args, "reveal": False})
         assert not json.loads(imported.content[0].text)["preview_requested"]
-        assert take_document_preview(ws, p.project_id, "chat", start) is None
+        assert take_document_preview(ws, p.project_id, sid, start) is None
         opened = await server.call_tool("document_open", args)
         assert json.loads(opened.content[0].text)["preview_requested"]
-        assert take_document_preview(ws, "source", "chat", start) is None
-        assert take_document_preview(ws, p.project_id, "other", start) is None
+        assert take_document_preview(ws, "source", sid, start) is None
+        if "session_id" in args:
+            assert take_document_preview(ws, p.project_id, "other", start) is None
         event = await asyncio.wait_for(anext(stream), timeout=2)
         assert json.loads(event.removeprefix("data: ")) == {
             "type": "document_open",
-            "payload": {"project_id": p.project_id, "session_id": "chat", "document_id": did},
+            "payload": {"project_id": p.project_id, "session_id": sid, "document_id": did},
         }
-        assert take_document_preview(ws, p.project_id, "chat", start) is None
-        assert not Journal(p, "chat").path.exists()  # Only the receiving UI commits its own binding.
+        assert take_document_preview(ws, p.project_id, sid, start) is None
+        assert not Journal(p, sid).view()["meta"]["document_id"]  # Only the UI commits the binding.
     finally:
         await stream.aclose()
+
+    # Follow the receiving window's actual routes, including DocumentScope for a journal-free draft.
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://studio.test") as api:
+        root = f"/api/projects/{p.project_id}"
+        if sid != "new":
+            (await api.patch(f"{root}/sessions/{sid}", json={"document_id": did})).raise_for_status()
+        response = await api.get(f"{root}/documents/{did}/overview", params={"session_id": sid})
+        overview = response.raise_for_status().json()
+        assert overview["session"]["session_id"] == sid
+        assert overview["document_id"] == did and overview["page"]["title"] == "收入差异"
+        if sid == "new":
+            assert not Journal(p, sid).path.exists()
+            assert not overview["session"]["document_id"]
+        else:
+            assert overview["session"]["document_id"] == did

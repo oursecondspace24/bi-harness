@@ -1701,6 +1701,7 @@ export function StudioApp() {
                   session={overview.session}
                   projectMode={overview.state.permission_mode}
                   queued={overview.queued}
+                  defaultSendMode={overview.default_send_mode}
                   documentId={overview.document_id}
                   onBoard={revealAgentDocument}
                   onRevealPreview={preview && activeTabId === 'bi' ? undefined : () => showPreview('bi')}

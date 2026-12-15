@@ -1,6 +1,6 @@
 import { Select, DatePicker } from './ui';
-import { useEffect, useState } from 'react';
-import type { GlobalFilterSpec, PageSpec } from '../types';
+import { useEffect, useState, type ReactNode } from 'react';
+import type { GlobalFilterSpec, PageSpec, WidgetSpec } from '../types';
 import { resolveDynamicDatePreset } from '../runtime/queryCompiler';
 
 export function shouldRenderAsDropdown(ctl: GlobalFilterSpec): boolean {
@@ -55,6 +55,8 @@ export function MultiFilter({
 
 interface HeroFilterBarProps {
   page: PageSpec;
+  hero?: WidgetSpec;
+  frame?: (widget: WidgetSpec, children: ReactNode) => ReactNode;
   activeFilters: Record<string, unknown>;
   onApplyFilters: (next: Record<string, unknown>) => void;
   sections: Array<{ code: string; title: string }>;
@@ -65,8 +67,19 @@ interface HeroFilterBarProps {
   onOpenMetricTree?: () => void;
 }
 
+// Keep the sticky section navigation outside the header's containing block.
+function HeroFrame({
+  hero,
+  frame,
+  children,
+}: Pick<HeroFilterBarProps, 'hero' | 'frame'> & { children: ReactNode }) {
+  return hero && frame ? frame(hero, children) : <header className="bih-hero-card">{children}</header>;
+}
+
 export function HeroFilterBar({
   page,
+  hero,
+  frame,
   activeFilters,
   onApplyFilters,
   sections,
@@ -267,14 +280,15 @@ export function HeroFilterBar({
 
   const hasDateFilter = (page.global_filters || []).some((f) => f.type === 'date_range');
   const secByCode = new Map(sections.map((s) => [s.code, s]));
+  const heading = hero ?? page;
 
   return (
     <>
-      <header className="bih-hero-card">
-        <div className="bih-hero-top">
+      <HeroFrame hero={hero} frame={frame}>
+        <div className="bih-hero-top" style={{ gap: hero?.style?.gap }}>
           <div>
-            {page.org_badge && <div className="bih-org-badge">{page.org_badge}</div>}
-            <h1 className="bih-hero-title">{page.title}</h1>
+            {heading.org_badge && <div className="bih-org-badge">{heading.org_badge}</div>}
+            <h1 className="bih-hero-title">{heading.title}</h1>
             {((hasMetricTree && onOpenMetricTree) || (page.header_links && page.header_links.length > 0)) && (
               <div style={{ marginTop: '10px', display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
                 {hasMetricTree && (
@@ -314,16 +328,16 @@ export function HeroFilterBar({
                 ))}
               </div>
             )}
-            {page.subtitle && <p className="bih-hero-subtitle">{page.subtitle}</p>}
-            {page.caliber_note && (
-              <div style={{ marginTop: '8px', fontSize: '13px', opacity: 0.9 }}>口径：{page.caliber_note}</div>
+            {heading.subtitle && <p className="bih-hero-subtitle">{heading.subtitle}</p>}
+            {heading.caliber_note && (
+              <div style={{ marginTop: '8px', fontSize: '13px', opacity: 0.9 }}>口径：{heading.caliber_note}</div>
             )}
           </div>
           <div className="bih-hero-date-box">
             {page.data_date && <div className="bih-hero-date-pill tabular">数据日：{page.data_date}</div>}
-            {page.data_range && (
+            {heading.data_range && (
               <div style={{ opacity: 0.88 }} className="tabular">
-                数据周期：{page.data_range}
+                数据周期：{heading.data_range}
               </div>
             )}
             {exportBanner && <div style={{ marginTop: '6px', opacity: 0.92, fontWeight: 600 }}>{exportBanner}</div>}
@@ -353,8 +367,7 @@ export function HeroFilterBar({
             )}
           </div>
         )}
-      </header>
-
+      </HeroFrame>
       {sections.length > 1 && (
         <nav className="bih-section-nav bih-section-nav-sticky" aria-label="章节导航">
           {page.nav_groups && page.nav_groups.length > 0 ? (

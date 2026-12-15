@@ -67,10 +67,10 @@ def test_component_crud_revisions_and_move(board, monkeypatch):
         base + "/widgets/reorder",
         json={"revision": r.json()["revision"], "widget_id": "a", "target": "c", "after": True},
     ).is_success
-    assert [w["id"] for w in pm._load_page()["widgets"] if not w.get("section_card")] == ["b", "c", "a"]
+    assert [w["id"] for w in pm._load_page()["widgets"] if not w.get("section_card")] == ["b", "c", "a", "__bih_hero"]
     assert changes.get_widget(pm, "a")["widget"]["section"] == "01"
     assert c.post(base + "/changes/undo").is_success
-    assert [w["id"] for w in pm._load_page()["widgets"] if not w.get("section_card")] == ["a", "b", "c"]
+    assert [w["id"] for w in pm._load_page()["widgets"] if not w.get("section_card")] == ["a", "b", "c", "__bih_hero"]
     assert c.post(base + "/changes/redo").is_success
     created = c.post(
         base + "/widgets", json={"spec": {"type": "insight_markdown", "title": "New", "markdown": "Hi"}}
@@ -238,7 +238,8 @@ def test_board_creation_respects_phase_and_cannot_reset(board):
     assert c.post(url).status_code == 409
     assert not p.page_path.exists()
     StateManager(p).approve_gate(skipped=True)
-    assert c.post(url).json()["page"]["widgets"] == []
+    [heading] = c.post(url).json()["page"]["widgets"]
+    assert heading["hero_card"] and heading["title"] == "new"
     assert c.post(url).status_code == 409
 
 
@@ -292,7 +293,10 @@ def test_page_info_reorder_and_module_history(board):
     }
     assert c.patch(base + "/canvas/info", json=body).is_success
     assert c.patch(base + "/canvas/info", json=body).status_code == 409
-    assert changes.feed(p, cursor)["events"][0]["kind"] == "display"
+    hero, display = changes.feed(p, cursor)["events"]
+    assert hero["kind"] == "widget" and hero["widget_id"] == "__bih_hero" and hero["refresh"] == "display"
+    assert display["kind"] == "display" and display["fields"]["title"] == "Hello"
+    assert pm.find_widget("__bih_hero")["title"] == "Hello"
     changes.replay(pm)
     assert pm._load_page()["title"] != "Hello"
     changes.replay(pm, redo=True)
@@ -303,6 +307,7 @@ def test_page_info_reorder_and_module_history(board):
         "a",
         "b",
         "c",
+        "__bih_hero",
     ]
     items = [{"id": k, "type": "data_table", "title": k} for k in ("n1", "n2")]
     pm.insert_widgets(items)
@@ -311,6 +316,7 @@ def test_page_info_reorder_and_module_history(board):
         "a",
         "b",
         "c",
+        "__bih_hero",
     ]
     changes.replay(pm, redo=True)
     assert [wid for wid, widget in changes.index(pm._load_page()).items() if not widget.get("section_card")] == [
@@ -319,6 +325,7 @@ def test_page_info_reorder_and_module_history(board):
         "c",
         "n1",
         "n2",
+        "__bih_hero",
     ]
     with pytest.raises(HarnessError):
         pm.insert_widgets(items)

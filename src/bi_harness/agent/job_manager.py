@@ -254,30 +254,9 @@ class AgentJobManager:
             raise QueueConsumed("消息已执行或已撤回")
 
         job = self._jobs.get(key)
-        if job and job.status not in TERMINAL_STATUSES and not job.cancel_requested:
-            journal.prioritize_queued(qid)
-            runtime_queue = []
-            for record in journal.view()["queued"]:
-                # Keep already-paused work durable, but don't let unrelated
-                # paused items block dispatch of the item explicitly sent now.
-                direct = record["id"] == qid
-                if record.get("paused") and not direct:
-                    continue
-                item_project = (
-                    documents.document(project, record["document_id"])
-                    if record.get("document_id")
-                    else project
-                )
-                item = dict(record)
-                item.pop("paused", None)
-                if direct:
-                    item["_direct_send"] = True
-                runtime_queue.append((ws, item_project, sid, item))
-            self.queue[key] = runtime_queue
-            return {"ok": True, "queued": True, "queue_id": qid, "notice": "当前任务结束后优先发送"}
-
-        # Leave the durable queue entry (including its paused marker) intact
-        # until start_job has completed all validation and consumes it.
+        active = job and job.status not in TERMINAL_STATUSES
+        if active and job.cancel_requested:
+            raise RevisionConflict("当前任务正在停止，请稍后再发送。")
         item_project = (
             documents.document(project, pending["document_id"])
             if pending.get("document_id")
@@ -285,6 +264,18 @@ class AgentJobManager:
         )
         item = dict(pending)
         item.pop("paused", None)
+        if active:
+            # The journal includes pending work from earlier runs. Only schedule
+            # this request, preserving other explicit sends and the live FIFO.
+            journal.prioritize_queued(qid)
+            item["_direct_send"] = True
+            self.queue[key] = [(ws, item_project, sid, item)] + [
+                entry for entry in self.queue.get(key, []) if entry[3]["id"] != qid
+            ]
+            return {"ok": True, "queued": True, "queue_id": qid, "notice": "当前任务结束后优先发送"}
+
+        # Leave the durable queue entry (including its paused marker) intact
+        # until start_job has completed all validation and consumes it.
         started = self.start_job(
             ws,
             item_project,
@@ -299,20 +290,6 @@ class AgentJobManager:
             subtree_revision=item.get("subtree_revision"),
             frozen_options=item.get("options"),
         )
-        runtime_queue = []
-        for record in journal.view()["queued"]:
-            if record.get("paused"):
-                continue
-            queued_project = (
-                documents.document(project, record["document_id"])
-                if record.get("document_id")
-                else project
-            )
-            runtime_queue.append((ws, queued_project, sid, dict(record)))
-        if runtime_queue:
-            self.queue[key] = runtime_queue
-        else:
-            self.queue.pop(key, None)
         return {"ok": True, "queued": False, "job": started.to_summary()}
 
     def steer(self, ws, project, sid, message, *, file_refs=None, document_id=None):

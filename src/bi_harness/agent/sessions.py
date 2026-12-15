@@ -133,15 +133,6 @@ class Journal:
                 write("message", message, qid)
             return pending
 
-    def promote_queued(self, qid: str):
-        """Append a durable queue-order update and resume this item for direct dispatch."""
-        with self._lock() as write:
-            pending = next((q for q in self._projection()["queued"] if q["id"] == qid), None)
-            if pending is None:
-                raise QueueConsumed("消息已执行或已撤回")
-            write("queue_promoted", {}, qid)
-            return pending
-
     def prioritize_queued(self, qid: str):
         """Move one item to the front without changing its paused state."""
         with self._lock() as write:
@@ -151,16 +142,19 @@ class Journal:
             write("queue_priority", {}, qid)
             return pending
 
-    def checkpoint(self, summary: dict[str, Any], count: int, expected_history: list[dict[str, Any]]):
-        """Compact a known history prefix without applying a stale checkpoint over a newer one."""
-        if type(count) is not int or count < 0 or count > len(expected_history):
+    def checkpoint(
+        self, summary: dict[str, Any], count: int, expected_history: list[dict[str, Any]], *, allow_appended=False
+    ) -> None:
+        """Commit an exact snapshot, or just the pre-turn prefix for an active job."""
+        if type(count) is not int or not 0 < count <= len(expected_history):
             raise HarnessError("会话压缩范围无效")
         with self._lock() as write:
             current = self._projection()["history"]
-            if current[: len(expected_history)] != expected_history:
+            if allow_appended:
+                current = current[: len(expected_history)]
+            if current != expected_history:
                 raise RevisionConflict("会话历史已变化，请重新压缩。")
             write("checkpoint", {"summary": summary, "count": count})
-            return [summary, *current[count:]]
 
     def events(self, after=0):
         if not self.path.exists():
@@ -214,14 +208,11 @@ class Journal:
                 for qid in d["ids"]:
                     if qid in pending:
                         pending[qid]["paused"] = True
-            elif kind == "queue_promoted":
+            elif kind in ("queue_priority", "queue_promoted"):
                 record = pending.pop(tid, None)
                 if record is not None:
-                    record.pop("paused", None)
-                    pending = {tid: record, **pending}
-            elif kind == "queue_priority":
-                record = pending.pop(tid, None)
-                if record is not None:
+                    if kind == "queue_promoted":  # Older logs combined priority and resume.
+                        record.pop("paused", None)
                     pending = {tid: record, **pending}
             elif kind == "message":
                 pending.pop(tid, None)

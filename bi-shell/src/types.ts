@@ -111,6 +111,10 @@ export interface WidgetSpec {
   type: string;
   title: string;
   subtitle?: string | null;
+  hero_card?: boolean;
+  org_badge?: string | null;
+  data_range?: string | null;
+  caliber_note?: string | null;
   section?: string;
   section_card?: boolean;
   section_title?: string | null;

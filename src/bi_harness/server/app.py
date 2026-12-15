@@ -314,7 +314,7 @@ def create_app(
 ) -> FastAPI:
     ws = workspace or Workspace()
     effective_token = auth_token if auth_token is not None else os.environ.get("BIH_AUTH_TOKEN", "").strip()
-    app = FastAPI(title="BI Harness Studio", version="3.2.3")
+    app = FastAPI(title="BI Harness Studio", version="3.2.4")
 
     app.include_router(studio.router(ws, initial_folder))
     app.include_router(composer.router(ws))
@@ -563,6 +563,7 @@ def create_app(
             "session": view["meta"],
             "sessions": journal.list(current=view),
             "queued": view["queued"],
+            "default_send_mode": load_global_settings()["default_send_mode"],
             "document_id": p.document_id,
             "documents": boards,
             "permission": effective,
@@ -1389,13 +1390,13 @@ def create_app(
         p = ws.get_project(project_id)
         ensure_project_runtime_initialized(p)
         journal = Journal(p, session_id)
-        history = journal.history()
-        llm_cfg = resolve_effective_llm_config(ws, body.llm_config or model_ref(journal.view()["meta"]["planner"]))
+        snapshot = await asyncio.to_thread(journal.snapshot)
+        llm_cfg = resolve_effective_llm_config(ws, body.llm_config or model_ref(snapshot["meta"]["planner"]))
         sys_prompt = build_system_prompt(ws, p)
         res = await compact_chat_history(
             ws,
             p,
-            history,
+            snapshot["history"],
             llm_cfg=llm_cfg,
             focus_note=body.focus_note,
             keep_recent=body.keep_recent,
@@ -1404,7 +1405,8 @@ def create_app(
             session_id=session_id,
             model_ref=context_window_ref(llm_cfg),
         )
-        emit_event(ws, "chat_updated", {"project_id": project_id, "compacted": True})
+        if res["status"] == "ok":
+            emit_event(ws, "chat_updated", {"project_id": project_id, "session_id": session_id, "compacted": True})
         return res
 
     @app.get("/api/projects/{project_id}/chat/usage")

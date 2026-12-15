@@ -1,5 +1,6 @@
 """Run against a bundled server with empty HOME and no Python on PATH."""
 
+import asyncio
 import io
 import json
 import os
@@ -11,6 +12,68 @@ import time
 import zipfile
 from pathlib import Path
 from urllib.request import Request, urlopen
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+
+async def check_mcp(config, env, project_id, filename, document_id, table):
+    """Use Studio's copyable configuration, not a development Python entry point."""
+    keys = {"BIH_WORKSPACE", "BIH_DATA_DIR", "BIH_HOME"}
+    if (
+        Path(config["command"]).resolve() != server
+        or config["args"] != ["mcp"]
+        or set(config["env"]) != keys
+        or any(Path(config["env"][k]).resolve() != Path(env[k]).resolve() for k in keys)
+    ):
+        raise RuntimeError("MCP configuration does not target the isolated bundled server")
+    params = StdioServerParameters(
+        command=config["command"], args=config["args"], env=env | config["env"], cwd=env["HOME"]
+    )
+    # The first launch from a mounted image can include a macOS signature scan.
+    async with asyncio.timeout(120):
+        async with stdio_client(params) as (rd, wr), ClientSession(rd, wr) as client:
+            init = await client.initialize()
+            assert "document_open" in (init.instructions or "")
+            tools = await client.list_tools()
+            required = {"project_list", "document_open", "document_read", "widget_get", "widget_patch"}
+            assert required <= {tool.name for tool in tools.tools}
+
+            async def call(name, **args):
+                result = await client.call_tool(name, arguments=args)
+                assert not result.is_error and result.content, f"MCP {name} failed"
+                data = json.loads(result.content[0].text)
+                assert not data.get("error"), f"MCP {name} returned an error"
+                return data
+
+            projects = await call("project_list")
+            assert any(p["project_id"] == project_id for p in projects["projects"])
+            opened = await call("document_open", project_id=project_id, path=filename)
+            assert opened["project_id"] == project_id and opened["document_id"] == document_id
+            assert opened["preview_requested"] and opened["title"] == "report"
+            scope = {"project_id": project_id, "document_id": opened["document_id"]}
+            child = await call("widget_get", **scope, widget_id=table["id"])
+            assert child["widget"] == table
+            card = await call("widget_get", **scope, widget_id=table["parent_id"])
+            assert card["widget"]["type"] == "card" and card["widget"]["id"] == table["parent_id"]
+            assert card["revisions"][table["id"]] == child["revision"]
+
+            page = (await call("document_read", **scope))["page"]
+            [hero] = [w for w in page["widgets"] if w.get("hero_card")]
+            assert hero["type"] == "card" and hero["id"] != table["parent_id"]
+            heading = await call("widget_get", **scope, widget_id=hero["id"])
+            assert heading["widget"]["hero_card"] is True
+            assert heading["widget"]["title"] == page["title"] == opened["title"]
+            edited = await call(
+                "widget_patch",
+                **scope,
+                widget_id=hero["id"],
+                revision=heading["revision"],
+                patch={"title": "Sales report"},
+            )
+            assert edited["revision"] != heading["revision"]
+            return edited["widget"]
+
 
 server = Path(sys.argv[1]).resolve()
 assets = Path(sys.argv[2]).resolve()
@@ -27,6 +90,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for k in ["SystemRoot", "TEMP", "TMP", "TMPDIR", "WINDIR"]:
         if k in os.environ:
             env[k] = os.environ[k]
+    if os.name == "nt":
+        # stdio_client inherits Windows profile locations unless explicitly overridden.
+        drive, home = os.path.splitdrive(tmp)
+        env.update(APPDATA=tmp, LOCALAPPDATA=tmp, HOMEDRIVE=drive, HOMEPATH=home)
     t = time.monotonic()
     proc = subprocess.Popen(
         [server, "serve", "--port", "0", "--sidecar", "--token-stdin"],
@@ -53,6 +120,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 return json.load(res)
 
         assert api("health")["status"] == "ok"
+        assert not json.loads(Path(tmp, ".bih_server.json").read_text(encoding="utf8")).get("notify_url")
         profile = api("studio/bootstrap", {})
         project = "projects/" + profile["project_id"]
         root = Path(profile["default_root"])
@@ -98,7 +166,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 "widgets": [{"type": "data_table", "title": "Count", "query": {"view": "sales", "columns": ["n"]}}],
             },
         )
-        file = Path(tmp) / "demo.bihx"
+        # The MCP process opens the archive by a project-relative path in a different
+        # project from the source draft, so it must import the BIHX, not reuse a cache.
+        file = root / "demo.bihx"
         api(
             "projects/smoke/documents/" + draft["document_id"] + "/save",
             {"path": str(file), "revision": draft["revision"]},
@@ -110,10 +180,43 @@ with tempfile.TemporaryDirectory() as tmp:
         assert opened["title"] == "report"
         base = f"projects/{opened['project_id']}/documents/{opened['document_id']}"
         page = api(base + "/overview")["page"]
-        wid = next(w["id"] for w in page["widgets"] if w["type"] == "data_table")
-        assert api(base + f"/widgets/{wid}/query", {})["rows"] == [{"n": 42}]
+        table = next(w for w in page["widgets"] if w["type"] == "data_table")
+        assert api(base + f"/widgets/{table['id']}/query", {})["rows"] == [{"n": 42}]
+        assert api("mcp/connection-config")["enabled"] is False
+        try:
+            api("settings/global", {"mcp_server": True})
+            config = api("mcp/connection-config")
+            assert config["enabled"] is True
+            edited = asyncio.run(check_mcp(config, env, profile["project_id"], file.name, opened["document_id"], table))
+            # Read the actual project draft from the separate Studio sidecar, not the standalone copy.
+            board_path = f"{project}/documents/{opened['document_id']}"
+            overview = api(f"{board_path}/overview?session_id=new")
+            [hero] = [w for w in overview["page"]["widgets"] if w.get("hero_card")]
+            assert hero["id"] == edited["id"]
+            assert overview["page"]["title"] == hero["title"] == edited["title"] == "Sales report"
+            # Replay only the final widget + display events through the same
+            # stream as Studio, not just a freshly loaded page snapshot.
+            after = max(0, overview["change_cursor"] - 2)
+            req = Request(
+                f"http://127.0.0.1:{hello['port']}/api/{board_path}/changes/stream?after={after}",
+                headers={"Authorization": "Bearer " + token},
+            )
+            with urlopen(req, timeout=10) as response:
+                for _ in range(5):
+                    line = response.readline()
+                    if line.startswith(b"data: "):
+                        widget, display = json.loads(line[6:])["events"]
+                        assert widget["widget_id"] == hero["id"] and widget["refresh"] == "display"
+                        assert display["kind"] == "display" and display["fields"]["title"] == hero["title"]
+                        break
+                else:
+                    raise AssertionError("Studio did not receive the MCP heading update")
+        finally:
+            api("settings/global", {"mcp_server": False})
+            assert api("mcp/connection-config")["enabled"] is False
         print(
-            "PASS: clean startup, project, mentions, skill ZIP, Python, isolated BIHX v3 sources, save/open and widget query"
+            "PASS: clean startup, project, mentions, skill ZIP, Python, isolated BIHX v3 sources, save/open, "
+            "widget query and bundled MCP stdio (project_list, document_open, widget_get, card tree, hero patch -> HTTP + SSE)"
         )
     finally:
         proc.terminate()

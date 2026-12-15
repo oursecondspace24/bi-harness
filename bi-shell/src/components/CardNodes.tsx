@@ -13,7 +13,10 @@ import { HtmlCard } from "../blocks/HtmlCard";
 import "./cardNodes.css";
 
 export const isContainer = (w?: WidgetSpec) =>
-  w?.type === "card" || w?.type === "layout";
+  !w?.hero_card && (w?.type === "card" || w?.type === "layout");
+
+export const hasMinimumPadding = (w: WidgetSpec) =>
+  w.hero_card || isContainer(w);
 
 export function cardIndex(widgets: WidgetSpec[]) {
   const children = new Map<string, WidgetSpec[]>();
@@ -37,16 +40,32 @@ export function cardPath(
   return path;
 }
 
+// Built-in hero gradients use white text. A user-selected light solid fill
+// needs a dark foreground; transparent headers should use the page palette.
+function heroForeground(fill: string) {
+  if (fill === "transparent") return "var(--bih-text)";
+  const hex = fill.slice(1);
+  const rgb = hex.length <= 4 ? hex.replace(/./g, "$&$&") : hex;
+  if (rgb.length === 8 && parseInt(rgb.slice(6), 16) < 128) return "var(--bih-text)";
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(rgb.slice(i, i + 2), 16));
+  return 0.299 * r + 0.587 * g + 0.114 * b >= 145 ? "#0f2350" : "white";
+}
+
 export function cardStyle(w: WidgetSpec, span = w.span || 12): CSSProperties {
   const s = w.style;
   const containerPadding =
-    isContainer(w) && s?.padding != null ? Math.max(8, s.padding) : s?.padding;
+    hasMinimumPadding(w) && s?.padding != null
+      ? Math.max(8, s.padding)
+      : s?.padding;
   return {
     gridColumn: `span ${w.type === "control_bar" || w.variant === "banner" ? 12 : span}`,
     "--bih-mobile-span": s?.mobile_span || 12,
     padding: containerPadding,
     margin: s?.margin,
     backgroundColor: s?.background,
+    ...(w.hero_card && s?.background
+      ? { backgroundImage: "none", color: heroForeground(s.background) }
+      : {}),
     border: s?.border ? `1px solid ${s.border}` : undefined,
     borderRadius: s?.radius,
     boxShadow:
@@ -61,17 +80,26 @@ export function cardStyle(w: WidgetSpec, span = w.span || 12): CSSProperties {
   } as CSSProperties;
 }
 
+// Use one DOM identity for the real header, not a card around a second header.
+export function cardFrameProps(w: WidgetSpec, extra = "") {
+  const kind = w.hero_card
+    ? "bih-hero-card"
+    : `bih-node-${w.type}${w.section_card ? " bih-section-card" : ""}`;
+  return {
+    className: `bih-card-frame ${kind} ${extra}`.trim(),
+    id: w.section_card ? `section-${w.section}` : undefined,
+    "data-widget-id": w.id,
+    "data-section-card": w.section_card ? "" : undefined,
+    "data-hero-card": w.hero_card ? "" : undefined,
+  };
+}
+
 export function rawFrame(w: WidgetSpec, child: ReactNode) {
+  const Frame = w.hero_card ? "header" : "div";
   return (
-    <div
-      className={`bih-card-frame bih-node-${w.type} ${w.section_card ? "bih-section-card" : ""}`}
-      style={cardStyle(w)}
-      id={w.section_card ? `section-${w.section}` : undefined}
-      data-widget-id={w.id}
-      data-section-card={w.section_card ? "" : undefined}
-    >
+    <Frame {...cardFrameProps(w)} style={cardStyle(w)}>
       {child}
-    </div>
+    </Frame>
   );
 }
 

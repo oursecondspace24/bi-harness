@@ -1111,7 +1111,10 @@ def cmd_serve(
                 {
                     "host": host,
                     "port": actual_port,
-                    "notify_url": f"http://{host}:{actual_port}/api/internal/notify",
+                    # The legacy HTTP relay is for standalone web sessions.
+                    # Desktop processes consume the per-document change feed
+                    # and preview intents directly, not an HTTP callback.
+                    "notify_url": None if sidecar or auth_token else f"http://{host}:{actual_port}/api/internal/notify",
                     "opened_folder_id": opened_id,
                 }
             ),

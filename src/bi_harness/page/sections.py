@@ -1,4 +1,4 @@
-"""Read-time adapter and stable IDs for legacy section headings.
+"""Read-time adapter and stable IDs for page and section headings.
 
 Older BIHX pages stored section titles as metadata on each root widget. The
 Studio and MCP APIs now expose sections as actual card widgets. This adapter
@@ -18,6 +18,55 @@ from bi_harness.page.schemas import MIN_CONTAINER_REFERENCE_PADDING
 
 SECTION_CARD_PREFIX = "__bih_section_"
 SECTION_CARD_MARKER = "section_card"
+HERO_CARD_ID = "__bih_hero"
+HERO_TEXT_FIELDS = ("title", "subtitle", "org_badge", "caliber_note", "data_range")
+
+
+def _ensure_hero(page: dict[str, Any], widgets: list[dict[str, Any]], reserved_ids: set[str]) -> None:
+    """Expose the page heading as one fixed card, without rewriting legacy files.
+
+    Page metadata stays authoritative for old readers and page-level edits. Only
+    identity and styling belong exclusively to the card. It sorts last in storage
+    so pre-existing content keeps its array indices, but renders above the body.
+    """
+    if not isinstance(page.get("title"), str):
+        return
+    hero = None
+    for widget in widgets:
+        marker = widget.pop("hero_card", None)
+        if marker is not True:
+            continue
+        if (
+            widget.get("type") != "card"
+            or widget.get("parent_id")
+            or widget.get("section_card")
+            or not re.fullmatch(HERO_CARD_ID + r"(?:_[1-9]\d*)?", str(widget.get("id")))
+        ):
+            continue
+        if hero is not None:
+            raise HarnessError("看板只能有一张页首卡片")
+        hero = widget
+
+    if hero is None:
+        wid = HERO_CARD_ID
+        suffix = 0
+        while wid in reserved_ids:
+            suffix += 1
+            wid = f"{HERO_CARD_ID}_{suffix}"
+        hero = {"id": wid}
+    else:
+        widgets.remove(hero)
+    if any(w.get("parent_id") == hero["id"] for w in widgets):
+        raise HarnessError("页首卡片固定展示看板信息，不能添加子项")
+    widgets.append(
+        {
+            "id": hero["id"],
+            "type": "card",
+            "hero_card": True,
+            **{key: page[key] for key in HERO_TEXT_FIELDS if page.get(key) is not None},
+            "style": {"padding": 24, **(hero.get("style") or {})},
+        }
+    )
 
 
 def section_card_id(section: str) -> str:
@@ -52,7 +101,7 @@ def _is_generated_section_card(widget: dict[str, Any]) -> bool:
 def sanitize_section_card_markers(page: dict[str, Any]) -> dict[str, Any]:
     """Drop unrecognized section-card markers from untrusted page input."""
     result = copy.deepcopy(page)
-    widgets = result.get("widgets", [])
+    widgets = result.setdefault("widgets", [])
     if isinstance(widgets, list):
         for widget in widgets:
             if not isinstance(widget, dict):
@@ -114,6 +163,7 @@ def adapt_section_cards(page: dict[str, Any] | None) -> dict[str, Any] | None:
                 raise HarnessError(f"重复的分区卡片：{code}")
             wrappers[code] = widget
 
+    _ensure_hero(result, widgets, reserved_ids)
     # Root card/layout nodes are containers themselves. Every other root
     # component is attached to a section card, including pages that already
     # contain generated wrappers. This prevents a lone user-supplied marker
@@ -209,7 +259,7 @@ def ensure_section_cards(page: dict[str, Any], widget_ids: list[str]) -> dict[st
     used_ids = set(by_id)
     for widget_id in widget_ids:
         widget = by_id.get(widget_id)
-        if not widget or widget.get("parent_id") or _is_generated_section_card(widget):
+        if not widget or widget.get("parent_id") or widget.get("hero_card") or _is_generated_section_card(widget):
             continue
         code = _section_code(widget)
         wrapper = wrappers.get(code)

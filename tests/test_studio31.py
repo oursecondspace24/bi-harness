@@ -134,11 +134,11 @@ def test_user_owned_database_reads_only_selected_file(studio):
     assert not (root / ".bih").exists()
 
 
-def test_claude_api_is_imported_into_local_config(studio, isolated_workspace):
+def test_model_status_never_imports_an_external_client_profile(studio, isolated_workspace, tmp_path, monkeypatch):
     client, _ = studio
-    assert client.get("/api/llm/providers").json()["providers"] == []
-    assert not client.get("/api/llm/config").json()["configured"]
-    llm_config.CLAUDE_SETTINGS_PATH.write_text(
+    external = tmp_path / ".claude" / "settings.json"
+    external.parent.mkdir()
+    external.write_text(
         json.dumps(
             {
                 "env": {
@@ -149,14 +149,41 @@ def test_claude_api_is_imported_into_local_config(studio, isolated_workspace):
             }
         )
     )
+
+    # Even an existence check on a path captured at module import time is unwanted.
+    stat = Path.stat
+
+    def check_path(path, *args, **kwargs):
+        if path.parts[-2:] == (".claude", "settings.json"):
+            pytest.fail("Model discovery probed an external client profile")
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", check_path)
+    local = isolated_workspace.data_dir / llm_config.LOCAL_LLM_CONFIG_FILE
+    assert not client.get("/api/health").json()["builtin_llm_configured"]
+    assert client.get("/api/llm/providers").json()["providers"] == []
     status = client.get("/api/llm/config").json()
-    assert status["model"] == "claude-sonnet-4-6" and status["mode"] == "manual"
-    assert status["active_source"] == "manual" and "claude_code" not in status
-    saved = llm_config.load_saved_llm_settings(isolated_workspace)
-    assert saved["base_url"] == "http://local.test"
-    assert saved["api_key"] == "synthetic-local"
-    assert saved["model"] == "claude-sonnet-4-6"
-    assert [p["id"] for p in client.get("/api/llm/providers").json()["providers"]] == ["manual"]
+    assert not status["configured"] and status["mode"] == "manual" and "claude_code" not in status
+    assert client.post("/api/llm/config/import-claude-code").status_code in (404, 405)
+    assert not local.exists()
+
+    # A saved address without a key is not permission to source one elsewhere.
+    partial = json.dumps({"base_url": "http://saved.test/v1", "model": "saved-model"})
+    local.write_text(partial)
+    status = client.get("/api/llm/config").json()
+    assert status["manual"]["base_url"] == "http://saved.test/v1" and not status["manual"]["has_api_key"]
+    assert not status["configured"] and local.read_text() == partial
+    monkeypatch.setenv("BIH_LLM_API_KEY", "synthetic-env")
+    monkeypatch.setenv("BIH_LLM_BASE_URL", "http://env.test/v1")
+    monkeypatch.setenv("BIH_LLM_MODEL", "env-model")
+    cfg = llm_config.resolve_effective_llm_config(isolated_workspace)
+    assert (cfg.source, cfg.base_url, cfg.model) == ("env", "http://env.test/v1", "env-model")
+    assert not llm_config.resolve_effective_llm_config(isolated_workspace, {"provider_id": "claude"})
+    assert local.read_text() == partial
+
+
+def test_saved_default_api_and_legacy_session_selection_survive_restart(studio, isolated_workspace):
+    client, _ = studio
     manual = {
         "mode": "manual",
         "model": "gpt-5.4",
@@ -165,13 +192,15 @@ def test_claude_api_is_imported_into_local_config(studio, isolated_workspace):
         "protocol": "openai",
     }
     updated = client.post("/api/llm/config", json=manual).json()
-    assert updated["model"] == "gpt-5.4"
-    assert "synthetic-local" not in str(updated)
-    assert llm_config.resolve_effective_llm_config(isolated_workspace, {"provider_id": "manual"}).model == "gpt-5.4"
-    assert client.post("/api/llm/config/import-claude-code").status_code in (404, 405)
-    assert llm_config.load_saved_llm_settings(isolated_workspace)["base_url"] == "http://manual.test/v1"
-    llm_config.CLAUDE_SETTINGS_PATH.unlink()
-    assert llm_config.resolve_effective_llm_config(isolated_workspace, {"provider_id": "manual"}).model == "gpt-5.4"
+    assert updated["model"] == "gpt-5.4" and manual["api_key"] not in str(updated)
+    restarted = Workspace(isolated_workspace.root)
+    assert llm_config.catalog(restarted) == [{"id": "manual", "name": "默认 API", "models": ["gpt-5.4"]}]
+    cfg = llm_config.resolve_effective_llm_config(restarted)
+    assert (cfg.source, cfg.base_url, cfg.model) == ("manual", manual["base_url"], manual["model"])
+    for ref in ("manual::legacy-model", "claude::legacy-model"):
+        cfg = llm_config.resolve_effective_llm_config(restarted, llm_config.model_ref(ref))
+        assert (cfg.source, cfg.base_url, cfg.model) == ("manual", manual["base_url"], "legacy-model")
+    assert llm_config.load_saved_llm_settings(restarted)["model"] == manual["model"]
 
 
 def test_mcp_connection_config_is_copyable_but_disabled_by_default(studio, isolated_workspace):

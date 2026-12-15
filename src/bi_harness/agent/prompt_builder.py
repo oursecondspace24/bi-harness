@@ -59,6 +59,7 @@ def build_system_prompt(
             runtime_lines.append(
                 f"- 当前看板草稿 document_id={project.document_id}。数据、视图和组件都属于此看板。先用 dataset_schema 检查。"
                 "用 data_ingest、source_materialize 和 view_upsert 进行文档建模，sql_run 仅用于查询。修改后由用户显式保存看板文件。"
+                "看板主标题在 hero_card=true 的页首卡片，分区标题在 section_card=true 的分区卡片；按实际 ID 用 widget_patch 修改。"
             )
         if project.extra_roots:
             extras = ", ".join(str(r) for r in project.extra_roots)
@@ -127,7 +128,7 @@ def build_system_prompt(
                 "",
                 "## ACTIVE COMMAND MODE: `/goal` (Autonomous Multi-Step Execution & Self-Verification)",
                 "- Begin by calling `goal_checklist_update` with concrete, verifiable milestones.",
-                "- Work autonomously step by step (up to 25 steps), updating `goal_checklist_update` as each item moves through `in_progress` -> `done`.",
+                "- Continue until the goal is verified, blocked, or stopped by the user. Update `goal_checklist_update` as each item moves through `in_progress` -> `done`.",
                 "- Verify every SQL view, metric conservation, or BI block change before marking the final item complete.",
             ]
         )

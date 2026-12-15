@@ -12,7 +12,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from bi_harness.agent import llm_config, runner
+from bi_harness.agent import runner
 from bi_harness.agent.approvals import ApprovalBroker
 from bi_harness.core.errors import NotFoundError
 from bi_harness.core.global_config import get_bih_home
@@ -42,7 +42,6 @@ def workspace(tmp_path, monkeypatch):
         "ANTHROPIC_API_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(llm_config, "CLAUDE_SETTINGS_PATH", tmp_path / "no-claude.json")
     monkeypatch.setattr(registry, "_PREVIEWS", {})
     root = tmp_path / "ws"
     (root / "shared").mkdir(parents=True)

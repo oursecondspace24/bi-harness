@@ -155,14 +155,21 @@ function followsUriScheme(prefix: string) {
 function slashRangeAt(input: string, cursor: number) {
   const caret = Math.max(0, Math.min(cursor, input.length));
   const before = input.slice(0, caret);
-  const match = /(^|[\s([{,，:：;；!?！？])\/([a-z\d_-]*)$/i.exec(before);
+  const match = /(^|[\s([{,，:：;；!?！？。]|\p{Script=Han})\/([a-z\d_-]*)$/iu.exec(before);
   if (!match) return null;
   const start = caret - match[2].length - 1;
-  if (followsUriScheme(input.slice(0, start))) return null;
+  const prefix = input.slice(0, start);
+  if (followsUriScheme(prefix)) return null;
+  // Offer a completion directly after Chinese prose, but not mid-path or in a URL.
+  const needsSpace = /[\p{Script=Han}。]/u.test(match[1]);
+  if (needsSpace && /[/\\@][^\s，。；！？]*$/u.test(prefix)) return null;
   let end = caret;
   while (end < input.length && /[a-z\d_-]/i.test(input[end])) end++;
-  return { start, end, query: input.slice(start + 1, end).toLowerCase() };
+  if (/[/\\]/.test(input.charAt(end))) return null;
+  return { start, end, needsSpace, query: input.slice(start + 1, end).toLowerCase() };
 }
+
+type ComposerModel = ModelChoice & { contextWindow?: number; contextWindowConfigured?: boolean };
 
 interface StreamingChatPanelProps {
   skills?: { name: string; title?: string; description?: string; scope?: string }[];
@@ -176,6 +183,7 @@ interface StreamingChatPanelProps {
   onBeforeSend?: () => Promise<void>;
   session?: Session;
   queued?: HarnessOverview['queued'];
+  defaultSendMode?: SendMode;
   documentId?: string;
   sourceLabel?: string;
   projectMode?: Mode | 'inherit';
@@ -188,7 +196,7 @@ interface StreamingChatPanelProps {
   activeJob: AgentJobSummary | null;
   permissionMode: Mode;
   llmStatus: PublicLLMStatus | null;
-  availableModels: ModelChoice[];
+  availableModels: ComposerModel[];
   draftPrompt?: string | null;
   onConsumeDraftPrompt?: () => void;
   onChangePermissionMode: (mode: Mode) => void;
@@ -200,26 +208,41 @@ interface StreamingChatPanelProps {
 
 function ContextRing({
   usage,
+  model,
   busy,
   onCompactClick,
 }: {
   usage: ContextUsage | null;
+  model?: ComposerModel;
   busy: boolean;
   onCompactClick: () => void;
 }) {
-  const pct = Math.max(0, Math.min(100, usage?.usage_pct ?? 4));
+  // Draft model choices are local until the first send. The token estimate is
+  // shared across models, but the capacity in the last overview may be stale.
+  const selectedWindow = model?.id !== usage?.model_ref ? model?.contextWindow : undefined;
+  const capacity = selectedWindow || usage?.max_tokens || 0;
+  const pct = Math.max(
+    0,
+    Math.min(100, usage && selectedWindow ? (usage.used_tokens / selectedWindow) * 100 : usage?.usage_pct ?? 0),
+  );
   const compactTokens = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n.toLocaleString());
-  const estimated = usage?.max_tokens_source !== 'override';
+  const estimated = selectedWindow ? !model?.contextWindowConfigured : usage?.max_tokens_source !== 'override';
+  const prefix = estimated ? '≈' : '';
   const visibleUsage = usage
-    ? `${Math.round(pct)}% · ${estimated ? '≈' : ''}${compactTokens(usage.used_tokens)}/${compactTokens(usage.max_tokens)}`
-    : '上下文';
+    ? `${Math.round(pct)}% · ${prefix}${compactTokens(usage.used_tokens)}/${compactTokens(capacity)}`
+    : capacity
+      ? `上下文 · ${prefix}${compactTokens(capacity)}`
+      : '上下文';
+  const pendingLabel = capacity
+    ? `上下文窗口：${estimated ? '约 ' : ''}${capacity.toLocaleString()} tokens，使用量尚未计算；点击压缩`
+    : '上下文窗口占比尚未计算；点击压缩';
   const r = 7;
   const c = 2 * Math.PI * r;
   const dash = c - (pct / 100) * c;
   const strokeColor = pct >= 75 ? '#c2410c' : pct >= 50 ? '#b45309' : '#52525b';
   const titleText = usage
-    ? `上下文占用约 ${pct.toFixed(1)}%（${usage.used_tokens.toLocaleString()} / ${usage.max_tokens.toLocaleString()} tokens；${estimated ? '窗口容量按模型名称估算' : '窗口容量为手动配置'}，使用量为估算 · 满 ${usage.auto_compact_threshold}% 自动压缩）。点击立即 /compact`
-    : '上下文窗口占比（点击手动 /compact 压缩）';
+    ? `上下文占用约 ${pct.toFixed(1)}%（${usage.used_tokens.toLocaleString()} / ${capacity.toLocaleString()} tokens；${estimated ? '窗口容量按模型名称估算' : '窗口容量为手动配置'}，使用量为估算 · 满 ${usage.auto_compact_threshold}% 自动压缩）。点击立即 /compact`
+    : pendingLabel;
 
   return (
     <button
@@ -228,8 +251,8 @@ function ContextRing({
       title={titleText}
       aria-label={
         usage
-          ? `上下文窗口：约占用 ${pct.toFixed(0)}%，${usage.used_tokens.toLocaleString()} / ${usage.max_tokens.toLocaleString()} tokens，${estimated ? '窗口容量估算' : '窗口容量已配置'}；点击压缩`
-          : '上下文窗口占比尚未计算；点击压缩'
+          ? `上下文窗口：约占用 ${pct.toFixed(0)}%，${usage.used_tokens.toLocaleString()} / ${capacity.toLocaleString()} tokens，${estimated ? '窗口容量估算' : '窗口容量已配置'}；点击压缩`
+          : pendingLabel
       }
       disabled={busy}
       onClick={onCompactClick}
@@ -266,6 +289,7 @@ export function StreamingChatPanel({
   onBeforeSend,
   session,
   queued = [],
+  defaultSendMode,
   documentId = '',
   onBoard,
   onSession,
@@ -293,12 +317,16 @@ export function StreamingChatPanel({
   const previousDraft = useRef(draftKey);
   const [input, setInput] = useState(() => sessionStorage.getItem(draftKey) || '');
   const [sendMode, setSendMode] = useState<SendMode>(() => {
+    if (defaultSendMode) return defaultSendMode;
     try {
       return localStorage.getItem('bih:default-send-mode') === 'queue' ? 'queue' : 'steer';
     } catch {
       return 'steer';
     }
   });
+  useEffect(() => {
+    if (defaultSendMode) setSendMode(defaultSendMode);
+  }, [defaultSendMode]);
   const [busyQueueActions, setBusyQueueActions] = useState(() => new Set<string>());
   useEffect(() => {
     const onModeChanged = (event: Event) => {
@@ -382,7 +410,7 @@ export function StreamingChatPanel({
         controller.signal,
       )
         .then((data) => {
-          if (alive.current && data.usage) setLiveUsage(data.usage);
+          if (alive.current && !attachedJobIdRef.current && data.usage) setLiveUsage(data.usage);
         })
         .catch(() => {});
     };
@@ -468,12 +496,13 @@ export function StreamingChatPanel({
     if (withdrawing.has(token) || busyQueueActions.has(q.id)) return;
     setBusyQueueActions((prev) => new Set(prev).add(q.id));
     try {
-      await request(
+      const result = await request<{ queued: boolean; notice?: string }>(
         path(projectId) + '/sessions/' + sid + '/queue/' + q.id + '/send-now',
         'POST',
         {},
       );
-      setCompactNotice('已将这条消息设为优先发送。');
+      if (!result.queued) setRemoved((prev) => [...prev, q.id]);
+      setCompactNotice(result.notice || (result.queued ? '当前任务结束后优先发送。' : '已直接发送，任务已启动。'));
       onTurnFinished();
     } catch (e) {
       setCompactNotice(`直接发送失败：${String(e)}`);
@@ -517,7 +546,9 @@ export function StreamingChatPanel({
   const attachedJobIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    setLiveUsage(contextUsage);
+    // An overview can reflect the model chosen for the next turn, not the
+    // in-flight model whose actual usage is arriving over SSE.
+    if (!attachedJobIdRef.current) setLiveUsage(contextUsage);
   }, [contextUsage]);
 
   useEffect(() => {
@@ -812,14 +843,18 @@ export function StreamingChatPanel({
   }, [input, isSlashCommandAllowedAt]);
   function chooseSlashCommand(cmd: string) {
     if (!slashRange) return;
-    const next = input.slice(0, slashRange.start) + cmd + ' ' + input.slice(slashRange.end);
-    const caret = slashRange.start + cmd.length + 1;
+    const insertion = (slashRange.needsSpace ? ' ' : '') + cmd + ' ';
+    const next = input.slice(0, slashRange.start) + insertion + input.slice(slashRange.end);
+    const caret = slashRange.start + insertion.length;
     setInput(next);
     moveCursor(caret);
     setSlashIdx(0);
     setSlashDismissed(true);
     editor.current?.focus();
-    requestAnimationFrame(() => editor.current?.setSelectionRange(caret, caret));
+    requestAnimationFrame(() => {
+      // Don't rewind the caret and cancel a file mention typed immediately after the command.
+      if (editor.current?.value === next) editor.current.setSelectionRange(caret, caret);
+    });
   }
 
   function deleteSlashCommandAtCaret(textarea: HTMLTextAreaElement) {
@@ -994,7 +1029,8 @@ export function StreamingChatPanel({
       }
       return;
     }
-    if (/(^|\s)@[^@\n]*$/u.test(text)) {
+    // Match useMentions even while a path search after Chinese prose is pending.
+    if (/(?<![\w.])@[^@\n]*$/u.test(text)) {
       setCompactNotice('请从 @ 列表选择文件或目录，或删除未完成的引用。');
       return;
     }
@@ -1047,12 +1083,6 @@ export function StreamingChatPanel({
       );
       const needsIsolatedTurn = !!target || fileRefs.length > 0 || !!modeToken;
       const deliveryMode = requestedMode === 'steer' && needsIsolatedTurn ? 'queue' : requestedMode;
-      if (requestedMode === 'steer' && needsIsolatedTurn)
-        setCompactNotice(
-          modeToken
-            ? `包含 ${modeToken.cmd} 指令，已加入队列；该指令会作为独立任务执行。`
-            : '包含卡片或文件引用，已加入队列；引用内容会在当前任务结束后发送。',
-        );
       if (deliveryMode === 'queue' && attachedImageIds.length) {
         setCompactNotice('排队暂不支持图片附件，请移除图片后再发送。');
         return;
@@ -1081,6 +1111,13 @@ export function StreamingChatPanel({
         { ...context, document_id: latest.documentId },
         () => {
           clearSent();
+          setCompactNotice(
+            requestedMode === 'queue'
+              ? '已加入队列。'
+              : modeToken
+                ? `包含 ${modeToken.cmd} 指令，已加入队列；该指令会作为独立任务执行。`
+                : '包含卡片或文件引用，已加入队列；引用内容会在当前任务结束后发送。',
+          );
           onTurnFinished();
         },
       );
@@ -1940,7 +1977,12 @@ export function StreamingChatPanel({
               </Dropdown>
             </div>
             <div className="cdx-composer-right">
-              <ContextRing usage={liveUsage} busy={compacting} onCompactClick={() => void handleCompact('')} />
+              <ContextRing
+                usage={liveUsage}
+                model={streaming ? undefined : availableModels.find((m) => m.id === planner)}
+                busy={compacting}
+                onCompactClick={() => void handleCompact('')}
+              />
               <ComposerPicker
                 session={session}
                 models={availableModels}

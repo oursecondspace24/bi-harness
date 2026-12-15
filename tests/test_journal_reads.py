@@ -8,7 +8,10 @@ from threading import Barrier
 import pytest
 from fastapi.testclient import TestClient
 
+from bi_harness.agent.compactor import compact_chat_history
 from bi_harness.agent.sessions import Journal, QueueConsumed
+from bi_harness.core.errors import HarnessError
+from bi_harness.core.storage import RevisionConflict
 from bi_harness.server.app import create_app
 
 
@@ -112,6 +115,55 @@ def test_stamp_tracks_external_checkpoint_and_queue_consume(isolated_workspace):
     assert reader.path.read_bytes().startswith(prior)
     assert [e["seq"] for e in reader.events()] == [1, 2, 3, 4, 5]
     assert len(old["history"]) == 2 and old["queued"][0]["message"] == "later"
+
+
+def test_checkpoints_only_replace_the_expected_prefix(isolated_workspace):
+    p = isolated_workspace.init_project("checkpoints")
+    j = Journal(p, "analysis")
+    turn(j, "old")
+    turn(j, "keep")
+    before = j.history()
+    other = Journal(p, j.sid)
+    other.append("message", {"role": "user", "content": "new prompt"}, "current")
+    other.append("message", {"role": "user", "content": "new steer"}, "current")
+    all_messages = other.history()
+    summary = {"role": "assistant", "kind": "compacted_summary", "content": "first summary"}
+
+    # A manual request must not commit after the user adds another message.
+    with pytest.raises(RevisionConflict):
+        j.checkpoint(summary, 2, before)
+    with pytest.raises(HarnessError):
+        j.checkpoint(summary, 0, all_messages)
+    assert j.history() == all_messages
+    # An active turn owns only its history prefix, not its newly appended input.
+    j.checkpoint(summary, 2, before, allow_appended=True)
+    with pytest.raises(RevisionConflict):
+        other.checkpoint(summary, 2, before, allow_appended=True)
+    assert other.history() == [summary, *all_messages[2:]]
+    assert other.view()["messages"] == all_messages
+    assert sum(e["type"] == "checkpoint" for e in other.events()) == 1
+
+
+@pytest.mark.asyncio
+async def test_compaction_can_archive_an_oversized_last_reply_without_losing_the_log(isolated_workspace):
+    ws = isolated_workspace
+    p = ws.init_project("recent_budget")
+    j = Journal(p)
+    turn(j, "first")
+    j.append("message", {"role": "user", "content": "define revenue"}, "next")
+    j.append("message", {"role": "assistant", "content": "收入" * 6000}, "next")
+    original = j.path.read_bytes()
+    with pytest.raises(HarnessError):
+        await compact_chat_history(ws, p, j.history(), keep_recent=0)
+    result = await compact_chat_history(ws, p, j.history(), recent_token_budget=128)
+    assert result["archived_count"] == 4 and result["saved_tokens"] > 9000
+    assert j.path.read_bytes().startswith(original)
+    assert len(j.history()) == 1 and len(j.view()["messages"]) == 4
+    for index in range(3):
+        turn(j, f"next {index}")
+        result = await compact_chat_history(ws, p, j.history(), keep_recent=1)
+    assert result["summary"].count("### 历史对话压缩摘要") == 1
+    assert result["summary"].count("define revenue") == 1
 
 
 def test_cached_legacy_and_user_unbind_take_precedence(isolated_workspace):

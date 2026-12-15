@@ -69,10 +69,12 @@ export function PageCanvas({
   }, [activeFilters]);
 
   const children = useMemo(() => cardIndex(page.widgets || []), [page.widgets]);
+  // The fixed page header has a stable widget ID, but no grid slot or section.
+  const hero = children.get("")?.find((w) => w.hero_card);
   const groupedSections = useMemo(
     () =>
       (children.get("") || [])
-        .filter((w) => w.section_card)
+        .filter((w) => w.section_card && !w.hero_card)
         .map((card) => ({
           card,
           code: String(card.section || "00"),
@@ -83,9 +85,10 @@ export function PageCanvas({
     [children],
   );
   const unsectionedRoots = useMemo(
-    () => (children.get("") || []).filter((w) => !w.section_card),
+    () => (children.get("") || []).filter((w) => !w.section_card && !w.hero_card),
     [children],
   );
+  const emptyBody = !groupedSections.length && !unsectionedRoots.length;
 
   // Hand-authored pages passed directly to the canvas can still be rendered
   // before they have been loaded through PageManager's section-card adapter.
@@ -377,6 +380,8 @@ export function PageCanvas({
     >
       <HeroFilterBar
         page={page}
+        hero={hero}
+        frame={frame}
         activeFilters={activeFilters}
         onApplyFilters={onApplyFilters}
         sections={groupedSections.map((s) => ({
@@ -390,19 +395,21 @@ export function PageCanvas({
         onOpenMetricTree={() => setTreeOpen(true)}
       />
 
-      {groupedSections.length === 0 && unsectionedRoots.length === 0 ? (
-        <div
-          className="bih-section-card"
-          style={{
-            textAlign: "center",
-            padding: "40px 24px",
-            color: "var(--bih-text-muted)",
-          }}
-        >
-          {studioMode
-            ? "选择「＋ 组件」添加图表，或在聊天中描述你想分析的问题。"
-            : "暂无组件。"}
-        </div>
+      {emptyBody ? (
+        (!hero || studioMode) && (
+          <div
+            className="bih-section-card"
+            style={{
+              textAlign: "center",
+              padding: "40px 24px",
+              color: "var(--bih-text-muted)",
+            }}
+          >
+            {studioMode
+              ? "选择「＋ 组件」添加图表，或在聊天中描述你想分析的问题。"
+              : "暂无组件。"}
+          </div>
+        )
       ) : groupedSections.length === 0 ? (
         <div className="bih-grid">
           {unsectionedRoots.map((widget) => (

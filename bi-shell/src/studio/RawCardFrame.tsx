@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { WidgetSpec } from '../types';
-import { cardStyle } from '../components/CardNodes';
+import { cardFrameProps, cardStyle } from '../components/CardNodes';
 import { useReferenceHold } from './useReferenceHold';
 
 export function RawCardFrame({
@@ -15,13 +15,11 @@ export function RawCardFrame({
   const { showReference, onPointerDown, onClickCapture, dismissReference } = useReferenceHold(true, () =>
     reference(widget),
   );
+  const Frame = widget.hero_card ? 'header' : 'div';
 
   return (
-    <div
-      id={widget.section_card ? `section-${widget.section}` : undefined}
-      data-widget-id={widget.id}
-      data-section-card={widget.section_card ? '' : undefined}
-      className={`bih-raw-hold-frame bih-card-frame bih-node-${widget.type} ${widget.section_card ? 'bih-section-card' : ''}`}
+    <Frame
+      {...cardFrameProps(widget, 'bih-raw-hold-frame')}
       style={cardStyle(widget)}
       onPointerDown={onPointerDown}
       onClickCapture={onClickCapture}
@@ -44,6 +42,6 @@ export function RawCardFrame({
         </button>
       )}
       {children}
-    </div>
+    </Frame>
   );
 }

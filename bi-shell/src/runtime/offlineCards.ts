@@ -18,7 +18,8 @@ function validate(widgets: WidgetSpec[]) {
       depth = 1;
     while (current.parent_id != null) {
       const parent = byId.get(current.parent_id);
-      if (!parent || !['card', 'layout'].includes(parent.type) || ++depth > 32) throw Error('无效的父卡片或循环嵌套');
+      if (!parent || parent.hero_card || !['card', 'layout'].includes(parent.type) || ++depth > 32)
+        throw Error('无效的父卡片或循环嵌套');
       current = parent;
     }
   }
@@ -54,11 +55,22 @@ export function editOffline(page: PageSpec, op: string, args: Params) {
   const node = widgets.find((w) => w.id === id);
   if (op === 'create') {
     const spec = args.spec as WidgetSpec;
+    if (spec.hero_card) throw Error('不能新增页首卡片');
     id = spec.id || 'w_' + crypto.randomUUID();
     widgets.push({ ...spec, id });
   } else if (!node) throw Error('未找到卡片');
   else if (op === 'update') {
     const patch = args.patch as Partial<WidgetSpec>;
+    if (patch.hero_card !== undefined && patch.hero_card !== node.hero_card) throw Error('不能修改页首卡片标记');
+    if (node.hero_card) {
+      const fields = ['title', 'subtitle', 'org_badge', 'caliber_note', 'data_range'];
+      for (const [key, value] of Object.entries(patch)) {
+        if (key === 'style' || value === node[key]) continue;
+        if (!fields.includes(key) || (value != null && typeof value !== 'string'))
+          throw Error('页首卡片仅支持修改文字和样式');
+        if (key === 'title' && !String(value || '').trim()) throw Error('看板标题不能为空');
+      }
+    }
     widgets[widgets.indexOf(node)] = {
       ...node,
       ...patch,
@@ -66,6 +78,7 @@ export function editOffline(page: PageSpec, op: string, args: Params) {
       ...(patch.style ? { style: { ...node.style, ...patch.style } } : {}),
     };
   } else if (op === 'tree') {
+    if (node.hero_card) throw Error('页首卡片固定在看板顶部');
     const ids = descendants(widgets, id);
     const copy = args.action === 'copy';
     const branch = widgets.filter((w) => ids.has(w.id));
@@ -86,6 +99,13 @@ export function editOffline(page: PageSpec, op: string, args: Params) {
     } else if (args.action !== 'delete') throw Error('无效操作');
   } else throw Error('不支持该操作');
   validate(widgets);
+  if (op === 'update' && node?.hero_card) {
+    const { title, subtitle, org_badge, data_range, caliber_note } = widgets.find((w) => w.id === id)!;
+    return {
+      page: { ...page, widgets, title, subtitle: subtitle ?? '', org_badge: org_badge ?? '', data_range, caliber_note },
+      id,
+    };
+  }
   return { page: { ...page, widgets }, id };
 }
 

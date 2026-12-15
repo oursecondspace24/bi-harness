@@ -1,4 +1,4 @@
-import { cardPath, isContainer } from '../components/CardNodes';
+import { cardPath, hasMinimumPadding, isContainer } from '../components/CardNodes';
 import { Select as UiSelect, Checkbox } from '../components/ui';
 import { useEffect, useRef, useState } from 'react';
 import { confirmAction } from '../platform/bridge';
@@ -149,6 +149,9 @@ const labels: Record<string, string> = {
   footer_template: '脚注模板',
   title: '标题',
   subtitle: '副标题',
+  org_badge: '组织标识',
+  data_range: '数据周期说明',
+  caliber_note: '口径说明',
   caliber_badge: '口径标记',
   section: '分区编号',
   section_title: '分区标题',
@@ -252,7 +255,7 @@ export function AddWidget({
         useCanvas.getState().byId[parent]?.section ||
         useCanvas
           .getState()
-          .page?.widgets.filter((w) => !w.parent_id)
+          .page?.widgets.filter((w) => !w.parent_id && !w.hero_card)
           .at(-1)?.section ||
         '00';
       spec.title = title.trim() || names[kind];
@@ -821,7 +824,9 @@ function Inspector({
   reference: Pick;
   componentIds: string[];
 }) {
-  const [tab, choose] = useState(w.type === 'control_bar' ? '交互' : isContainer(w) ? '布局' : '数据');
+  const [tab, choose] = useState(
+    w.hero_card ? '样式' : w.type === 'control_bar' ? '交互' : isContainer(w) ? '布局' : '数据',
+  );
   const [schema, setSchema] = useState<Record<string, Schema>>({});
   const [fields, setFields] = useState<string[]>([]);
   const pid = useCanvas((s) => s.pid);
@@ -835,6 +840,7 @@ function Inspector({
   const imagePicker = useRef<HTMLInputElement>(null);
   const failure = (e: unknown) => setCanvas({ notice: String(e) });
   useEffect(() => {
+    if (w.hero_card) return;
     let current = true;
     request<SchemaResult>(`/api/schemas/${w.type}`)
       .then((s) => {
@@ -844,7 +850,7 @@ function Inspector({
     return () => {
       current = false;
     };
-  }, [w.type]);
+  }, [w.type, w.hero_card]);
   useEffect(() => {
     let current = true;
     setFields([]);
@@ -1074,11 +1080,11 @@ function Inspector({
   const box = {
     margin: '外边距',
     padding: '内边距',
-    gap: '子项间距',
+    gap: w.hero_card ? '标题与日期间距' : '子项间距',
     radius: '圆角',
     min_height: '最小高度',
     max_width: '最大宽度',
-    mobile_span: '窄屏列数',
+    ...(!w.hero_card && { mobile_span: '窄屏列数' }),
   };
   const skip = [
     ...contentKeys,
@@ -1112,13 +1118,17 @@ function Inspector({
         </button>
       </div>
       <code>{w.id}</code>
-      <div className="st-segment">
-        {['数据', '样式', '交互', '布局'].map((t) => (
-          <button key={t} aria-pressed={t === tab} onClick={() => choose(t)}>
-            {t}
-          </button>
-        ))}
-      </div>
+      {w.hero_card ? (
+        <p>固定页首 · 标题和副标题与看板信息同步。</p>
+      ) : (
+        <div className="st-segment">
+          {['数据', '样式', '交互', '布局'].map((t) => (
+            <button key={t} aria-pressed={t === tab} onClick={() => choose(t)}>
+              {t}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="prop-scroll" key={tab}>
         {tab === '数据' && (
           <>
@@ -1197,14 +1207,17 @@ function Inspector({
         )}
         {tab === '样式' && (
           <>
-            {['title', 'subtitle', 'caliber_badge'].map(field)}
+            {(w.hero_card
+              ? ['title', 'subtitle', 'org_badge', 'data_range', 'caliber_note']
+              : ['title', 'subtitle', 'caliber_badge']
+            ).map(field)}
             {Object.entries(box).map(([k, label]) => (
               <label key={k} className="prop">
                 {label}
                 <Text
                   number
                   min={
-                    k === 'padding' && isContainer(w)
+                    k === 'padding' && hasMinimumPadding(w)
                       ? 8
                       : ['mobile_span', 'max_width'].includes(k)
                         ? 1
@@ -1215,7 +1228,7 @@ function Inspector({
                   save={(v) =>
                     change('style', {
                       [k]:
-                        k === 'padding' && isContainer(w) && v != null
+                        k === 'padding' && hasMinimumPadding(w) && v != null
                           ? Math.max(8, Number(v))
                           : v,
                     })
@@ -1242,7 +1255,7 @@ function Inspector({
               对齐
               <Select
                 translate
-                options={['start', 'center', 'end', 'stretch']}
+                options={w.hero_card ? ['start', 'center', 'end'] : ['start', 'center', 'end', 'stretch']}
                 value={w.style?.align}
                 change={(v) => change('style', { align: v || null })}
               />

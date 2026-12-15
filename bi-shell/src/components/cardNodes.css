@@ -4,6 +4,29 @@
   color: var(--bih-text);
   text-align: start;
 }
+.bih-card-frame.bih-hero-card {
+  color: white;
+  border-radius: 20px;
+  overflow-wrap: anywhere;
+}
+.bih-card-frame .bih-hero-top > :first-child {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.bih-card-frame .bih-hero-date-box:empty {
+  display: none;
+}
+.bih-card-frame .bih-hero-subtitle {
+  color: inherit;
+  opacity: 0.86;
+}
+.bih-card-frame .bih-hero-link {
+  color: inherit;
+  border-color: currentColor;
+}
+.bih-card-frame .bih-hero-date-pill {
+  color: white;
+}
 .bih-node-card {
   background-color: var(--bih-surface);
   border: 1px solid var(--bih-border);

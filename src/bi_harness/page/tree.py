@@ -41,6 +41,8 @@ def validate_tree(page):
                 not isinstance(key, str) or key not in by_id or by_id[key]["type"] not in CONTAINERS
             ):
                 raise HarnessError(f"父卡片不存在或不是卡片 / 布局容器：{key}")
+            if key is not None and by_id[key].get("hero_card"):
+                raise HarnessError("页首卡片不能添加子项")
         depth = depths.get(key, 0)
         for child in reversed(trail):
             depth += 1
@@ -125,6 +127,8 @@ def restructure(page, action, ids, parent_id=None, index=None):
         raise HarnessError("未知卡片操作")
     by_id = {w["id"]: w for w in page["widgets"]}
     root = by_id[ids[0]]
+    if root.get("hero_card") or by_id.get(parent_id, {}).get("hero_card"):
+        raise HarnessError("页首卡片不能移动、复制、删除或添加子项")
     affected = set(ids)
     mapping = {}
     if action == "delete":

@@ -8,9 +8,10 @@ import {
   editTree,
   setCanvas,
 } from "./canvasStore";
-import { cardStyle, isContainer } from "../components/CardNodes";
+import { cardFrameProps, cardStyle, isContainer } from "../components/CardNodes";
 import { CardCaptureActions } from "./PreviewBridge";
 import { IconMore, IconRefresh } from "../components/Icons";
+import { Dropdown } from "../components/ui";
 import { useReferenceHold } from "./useReferenceHold";
 
 export function WidgetFrame({
@@ -34,11 +35,9 @@ export function WidgetFrame({
     chosen = useCanvas((s) => s.selected === w.id),
     target = useCanvas((s) => s.target === w.id),
     error = useCanvas((s) => s.errors[w.id]);
-  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
-    id: w.id,
-    disabled: !editing,
-  });
-  const drop = useDroppable({ id: w.id, disabled: !editing });
+  const dragOptions = { id: w.id, disabled: !editing || !!w.hero_card };
+  const { attributes, listeners, setNodeRef, isDragging } = useDraggable(dragOptions);
+  const drop = useDroppable(dragOptions);
   const [size, setSize] = useState<{ span: number; height?: number } | null>(
     null,
   );
@@ -54,18 +53,19 @@ export function WidgetFrame({
     "stacked_breakdown",
     "echarts_custom",
   ].includes(w.type);
-  const full = w.type === "control_bar" || w.variant === "banner";
+  const full = w.hero_card || w.type === "control_bar" || w.variant === "banner";
+  const Frame = w.hero_card ? "header" : "div";
   return (
-    <div
+    <Frame
       ref={(n) => {
         setNodeRef(n);
         drop.setNodeRef(n);
       }}
-      id={w.section_card ? `section-${w.section}` : undefined}
-      data-widget-id={w.id}
+      {...cardFrameProps(
+        w,
+        `${editing ? "studio-frame editing-frame" : "bih-preview-hold-frame"} ${inSelection ? "in-selection" : ""} ${chosen ? "chosen" : ""} ${target ? "target" : ""} ${isDragging ? "moving" : drop.isOver ? "destination" : ""}`,
+      )}
       data-placement={drop.isOver ? placement : undefined}
-      className={`${editing ? "studio-frame editing-frame" : "bih-preview-hold-frame"} bih-card-frame bih-node-${w.type} ${w.section_card ? "bih-section-card" : ""} ${inSelection ? "in-selection" : ""} ${chosen ? "chosen" : ""} ${target ? "target" : ""} ${isDragging ? "moving" : drop.isOver ? "destination" : ""}`}
-      data-section-card={w.section_card ? "" : undefined}
       style={{
         ...cardStyle(w, size?.span),
         ...(size?.height ? { minHeight: size.height } : {}),
@@ -103,15 +103,18 @@ export function WidgetFrame({
           role="toolbar"
           aria-label={`编辑 ${w.title}`}
         >
-          <button
-            type="button"
-            className="grip"
-            title="拖动排序或放入容器"
-            {...attributes}
-            {...listeners}
-          >
-            ⠿
-          </button>
+          {!w.hero_card && (
+            <button
+              type="button"
+              className="grip"
+              aria-label="拖动排序或放入容器"
+              title="拖动排序或放入容器"
+              {...attributes}
+              {...listeners}
+            >
+              ⠿
+            </button>
+          )}
           <button
             type="button"
             onClick={() => reference(w)}
@@ -127,37 +130,33 @@ export function WidgetFrame({
               ＋ 子项
             </button>
           )}
-          <details
-            onBlur={(e) => {
-              if (!e.currentTarget.contains(e.relatedTarget))
-                e.currentTarget.open = false;
-            }}
+          <Dropdown
+            label={<IconMore />}
+            title="卡片操作"
+            className="frame-more"
           >
-            <summary aria-label="卡片操作">
-              <IconMore />
-            </summary>
-            <div
-              className="st-menu"
-              onClick={(e) =>
-                e.currentTarget.parentElement!.removeAttribute("open")
-              }
-            >
-              <CardCaptureActions widget={w} />
-              {w.query && (
-                <button type="button" onClick={() => void refreshWidget(w.id)}>
-                  <IconRefresh size={13} />
-                  刷新数据
-                </button>
-              )}
-              <button onClick={() => void editTree(w, "copy")}>复制卡片</button>
-              <button
-                className="danger"
-                onClick={() => void editTree(w, "delete")}
-              >
-                删除卡片
+            <CardCaptureActions widget={w} />
+            {w.query && (
+              <button type="button" onClick={() => void refreshWidget(w.id)}>
+                <IconRefresh size={13} />
+                刷新数据
               </button>
-            </div>
-          </details>
+            )}
+            {!w.hero_card && (
+              <>
+                <button type="button" onClick={() => void editTree(w, "copy")}>
+                  复制卡片
+                </button>
+                <button
+                  type="button"
+                  className="frame-delete"
+                  onClick={() => void editTree(w, "delete")}
+                >
+                  删除卡片
+                </button>
+              </>
+            )}
+          </Dropdown>
         </div>
       )}
       {children}
@@ -241,6 +240,6 @@ export function WidgetFrame({
           {size.span} / 12 {size.height ? `· ${size.height}px` : ""}
         </span>
       )}
-    </div>
+    </Frame>
   );
 }

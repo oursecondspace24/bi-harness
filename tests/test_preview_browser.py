@@ -45,7 +45,7 @@ class StudioBrowser:
             time.sleep(0.05)
         pytest.fail(f"Timed out: {expression}\n{self.js('document.body.innerText.slice(-1500)')}")
 
-    def click(self, target):
+    def click(self, target, hold=0):
         point = self.wait(
             """(() => {
           const el = ("""
@@ -59,6 +59,8 @@ class StudioBrowser:
         )
         for kind in ("mousePressed", "mouseReleased"):
             self.call("Input.dispatchMouseEvent", type=kind, button="left", clickCount=1, **point)
+            if hold and kind == "mousePressed":
+                time.sleep(hold)
 
     def button(self, title):
         self.click(f"[...document.querySelectorAll('button')].find(b=>b.innerText.trim()==='{title}')")
@@ -220,9 +222,28 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
               return count;
             })()""")
             assert pixels > 10000, "Missing scripted HTML content in exported PNG"
+            # The actual H1, not a similarly named H2 section, owns the hero card.
+            title = """document.querySelector('h1.bih-hero-title')"""
+            assert browser.js(f"{title}.closest('[data-widget-id]')?.dataset.widgetId") == "__bih_hero"
+            assert browser.js(f"{title}.textContent") == "Two tables"
+            browser.click(title, hold=0.65)
+            browser.click("""document.querySelector('[data-widget-id="__bih_hero"] [data-card-reference-action]')""")
+            browser.wait("""document.querySelector('.mention-tag[title="解除引用"]')?.innerText.includes('Two tables')""")
+            browser.click("""document.querySelector('.mention-tag[title="解除引用"]')""")
             browser.button("编辑布局")
             browser.click("""document.querySelector('[data-widget-id="parent"] > .bih-widget-title')""")
-            browser.click("""document.querySelector('.frame-tools summary')""")
+            # Even on a narrow card, both ends of the toolbar must be accessible.
+            assert browser.js("""(() => {
+              const bar = document.querySelector('.frame-tools');
+              bar.style.maxWidth = '96px';
+              bar.scrollLeft = 0;
+              const left = bar.querySelector('.grip').getBoundingClientRect().left;
+              if (bar.scrollWidth <= bar.clientWidth || left < bar.getBoundingClientRect().left) return false;
+              bar.scrollLeft = bar.scrollWidth;
+              const right = bar.querySelector('[aria-label="卡片操作"]').getBoundingClientRect().right;
+              return right <= bar.getBoundingClientRect().right + 1;
+            })()""")
+            browser.click("""document.querySelector('.frame-tools [aria-label="卡片操作"]')""")
             browser.button("附到对话")
             width = browser.wait(
                 """document.querySelector('.cdx-attach-bar [aria-label="移除附件 parent"] img')?.naturalWidth"""

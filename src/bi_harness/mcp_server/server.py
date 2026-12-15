@@ -316,7 +316,11 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
 
     @exposed
     def document_read(project_id: str, document_id: str) -> str:
-        """Read the current draft and the document revision required for document_save."""
+        """Read the draft and document revision required for document_save.
+
+        The fixed hero_card is the dashboard heading, not a section_card. To change
+        the page title or subtitle use its actual ID with widget_get and widget_patch.
+        """
 
         def read():
             pm = manager(project_id, document_id)

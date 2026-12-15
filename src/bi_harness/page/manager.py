@@ -28,7 +28,7 @@ from bi_harness.page.schemas import (
     GlobalFilterSpec,
     validate_widget_spec,
 )
-from bi_harness.page.sections import adapt_section_cards, ensure_section_cards
+from bi_harness.page.sections import HERO_TEXT_FIELDS, adapt_section_cards, ensure_section_cards
 from bi_harness.page.tree import subtree_ids, validate_tree
 from bi_harness.query.compiler import execute_widget_query
 
@@ -190,6 +190,8 @@ class PageManager:
                     "parent_id": w.get("parent_id"),
                     "type": w["type"],
                     "title": w.get("title"),
+                    **({"hero_card": True} if w.get("hero_card") else {}),
+                    **({"section_card": True} if w.get("section_card") else {}),
                     "section": w.get("section", "00"),
                     "span": w.get("span", 12),
                     "bound_view": (w.get("query") or {}).get("view"),
@@ -266,7 +268,7 @@ class PageManager:
             from bi_harness.page import models
 
             page["updated_at"] = utc_now_iso()
-            models.rebuild(self.workspace, self.project, page=page)
+            models.rebuild(self.workspace, self.project, page=adapt_section_cards(page))
         else:
             self._save_page(page)
         if data_date is not None and not self.project.document_id:
@@ -358,6 +360,8 @@ class PageManager:
         missing = [wid for wid in order if wid not in by_id]
         if missing:
             raise NotFoundError(f"Cannot reorder unknown widget ID(s): {missing}.")
+        if any(by_id[wid].get("hero_card") for wid in order):
+            raise HarnessError("页首卡片固定在看板顶部，不能排序")
 
         if section is not None:
             section_card = next(
@@ -480,6 +484,8 @@ class PageManager:
 
     def _check_widget(self, previous, validated, filters):
         self.validated_result = None
+        if validated.get("hero_card") and not (previous or {}).get("hero_card"):
+            raise HarnessError("页首卡片由看板自动提供，不能新增")
         if previous and previous.get("parent_id") != validated.get("parent_id"):
             raise HarnessError("请通过卡片移动操作修改所属容器")
         lock = self.state_mgr.get_patch_lock()
@@ -538,10 +544,13 @@ class PageManager:
             raise HarnessError("Either spec or spec_file must be provided.")
 
         raw["id"] = widget_id
-        validated = validate_widget_spec(raw)
-
         widgets = page.get("widgets", [])
         previous = next((w for w in widgets if w["id"] == widget_id), None)
+        if previous and previous.get("hero_card"):
+            # There is only one header, including when an editor submits its
+            # complete JSON. Keep its identity and validate via the patch path.
+            return self.patch_widget(widget_id=widget_id, patch=raw, active_filters=active_filters)
+        validated = validate_widget_spec(raw)
         if previous and "parent_id" not in raw and previous.get("parent_id"):
             validated["parent_id"] = previous["parent_id"]
         if previous and previous.get("query") == raw.get("query") and "query" in raw:
@@ -602,10 +611,23 @@ class PageManager:
                 validated[key] = value
 
         previous = widgets[idx]
+        if previous.get("hero_card"):
+            allowed = {*HERO_TEXT_FIELDS, "style"}
+            if any(k not in allowed and validated.get(k) != previous.get(k) for k in set(previous) | set(validated)):
+                raise HarnessError("页首卡片只支持修改标题、副标题、标识、口径、数据周期和样式")
+            if not validated["title"].strip():
+                raise HarnessError("看板标题不能为空")
+            for key in HERO_TEXT_FIELDS:
+                if key in patch:
+                    if key in validated and not isinstance(validated[key], str):
+                        raise HarnessError("看板信息必须为文本")
+                    page[key] = validated.get(key)
         self._check_widget(previous, validated, active_filters)
         widgets[idx] = validated
         page["widgets"] = widgets
-        self._save_page(page)
+        saved = self._save_page(page)
+        if previous.get("hero_card"):
+            validated = next(w for w in saved["widgets"] if w["id"] == widget_id)
 
         emit_event(
             self.workspace,

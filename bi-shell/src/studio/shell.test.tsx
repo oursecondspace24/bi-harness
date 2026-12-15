@@ -80,7 +80,8 @@ function start(configured = true) {
     if (url.startsWith('/api/projects/demo/overview?') || url.startsWith('/api/projects/demo/documents/b1/overview?')) {
       const sid = new URL(url, 'http://studio.test').searchParams.get('session_id');
       const session = sessions.find((s) => s.session_id === sid) || blank;
-      const document_id = session.document_id || '';
+      // A document-scoped overview wins even when the draft chat has no journal yet.
+      const document_id = url.includes('/documents/b1/') ? board.document_id : session.document_id || '';
       return ok({
         project_id: 'demo',
         state: project,
@@ -110,7 +111,8 @@ function start(configured = true) {
           : null,
       });
     }
-    if (url === '/api/projects/demo/agent/start') return ok({ job: { job_id: 'job1' } });
+    if (url === '/api/projects/demo/agent/start' || url === '/api/projects/demo/documents/b1/agent/start')
+      return ok({ job: { job_id: 'job1' } });
     if (url.startsWith('/api/projects/demo/agent/stream?'))
       return new Response('data: ' + JSON.stringify({ type: 'done', seq: 1, job_id: 'job1' }) + '\n\n', {
         headers: { 'content-type': 'text/event-stream' },
@@ -227,14 +229,14 @@ test('closing preview keeps binding and changing sessions restores just their ow
   expect(sessionWrites()).toEqual([]);
 });
 
-test('MCP document_open binds the displayed session only and reveals a previously hidden preview', async () => {
+test.each(['notes', 'new'])('MCP document_open reveals the board without replacing the %s draft', async (sid) => {
   let publish: (project_id: string, session_id: string) => void;
   vi.stubGlobal(
     'EventSource',
     class {
       onmessage?: (event: { data: string }) => void;
       constructor(url: string) {
-        if (url === '/api/events?project_id=demo&session_id=notes') {
+        if (url === `/api/events?project_id=demo&session_id=${sid}`) {
           publish = (project_id, session_id) => {
             const payload = { project_id, session_id, document_id: board.document_id };
             this.onmessage?.({ data: JSON.stringify({ type: 'document_open', payload }) });
@@ -245,22 +247,41 @@ test('MCP document_open binds the displayed session only and reveals a previousl
     },
   );
   start();
-  fireEvent.click(await screen.findByTitle('口径笔记'));
-  await screen.findByText('记录 notes');
+  await screen.findByPlaceholderText('和BI Harness一起工作');
+  if (sid !== 'new') {
+    fireEvent.click(screen.getByTitle('口径笔记'));
+    await screen.findByText('记录 notes');
+  }
+  const draft = '请对比实际收入和预算';
+  fireEvent.change(editor(), { target: { value: draft } });
   await act(async () => {
-    publish('other', 'notes');
+    publish('other', sid);
     publish('demo', 'sales');
   });
   expect(sessionWrites()).toEqual([]);
   expect(screen.queryByRole('region', { name: '预览' })).toBeNull();
-  await act(async () => publish('demo', 'notes'));
-  await screen.findByRole('region', { name: '预览' });
+  await act(async () => publish('demo', sid));
+  const preview = await screen.findByRole('region', { name: '预览' });
+  expect(within(preview).getByText('Test board preview')).toBeTruthy();
   expect(useCanvas.getState().documentId).toBe(board.document_id);
-  expect(sessionWrites()[0][0]).toBe('/api/projects/demo/sessions/notes');
+  expect(editor().value).toBe(draft);
   fireEvent.click(screen.getByTitle('关闭预览'));
-  await act(async () => publish('demo', 'notes'));
+  await act(async () => publish('demo', sid));
   await screen.findByRole('region', { name: '预览' });
+  expect(editor().value).toBe(draft);
+  expect(sessionStorage.getItem(`bih:draft:demo:${sid}`)).toBe(draft);
+  if (sid === 'new') {
+    expect(sessionWrites()).toEqual([]);
+    fireEvent.keyDown(editor(), { key: 'Enter' });
+    await screen.findByText('记录 created');
+    const launch = http.mock.calls.find(([url]) => url === '/api/projects/demo/documents/b1/agent/start');
+    expect(JSON.parse(String(launch?.[1]?.body))).toMatchObject({ session_id: 'created', message: draft });
+  }
   expect(sessionWrites()).toHaveLength(1);
+  const [url, init] = sessionWrites()[0];
+  expect(url).toBe('/api/projects/demo/sessions' + (sid === 'new' ? '' : '/notes'));
+  expect(init?.method).toBe(sid === 'new' ? 'POST' : 'PATCH');
+  expect(JSON.parse(String(init?.body))).toMatchObject({ document_id: board.document_id });
 });
 
 test('archiving the active session returns to empty chat; restoring it keeps its binding', async () => {

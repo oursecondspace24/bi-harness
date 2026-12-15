@@ -14,6 +14,7 @@ from bi_harness.core.errors import HarnessError, NotFoundError
 from bi_harness.core.storage import RevisionConflict, fingerprint, replace_json
 from bi_harness.core.workspace import ProjectPaths, utc_now_iso
 from bi_harness.page import tree
+from bi_harness.page.sections import adapt_section_cards
 
 # Context propagates into asyncio.to_thread, but never into unrelated HTTP requests.
 active_turn: ContextVar[str | None] = ContextVar("active_turn", default=None)
@@ -221,7 +222,9 @@ def log_page(p, old, new, *, history=True, moved=None, group=None):
         if old and keys and (keys <= DISPLAY_FIELDS or anchor_change):
             values = {k: new.get(k) for k in keys}
             if history:
-                wid = changed[0] if anchor_change else None
+                wid = changed[0] if anchor_change else next(
+                    (k for k in changed if after.get(k, {}).get("hero_card")), None
+                )
                 _remember(db, gid, wid, {"display": {k: old.get(k) for k in keys}}, {"display": values})
             _record(db, {"kind": "display", "fields": values, "metadata_revision": metadata_revision(new)})
         else:
@@ -272,13 +275,16 @@ def replay(pm, redo=False, group=None):
                 return {"status": "ok", "group_id": gid, **history_state(pm.project)}
             if "order" in expected:
                 by_id = index(page)
-                if list(by_id) != expected["order"]:
+                # Orders written before the fixed header was introduced only
+                # enumerate body widgets. Keep that header across old undos.
+                fixed = [k for k, w in by_id.items() if w.get("hero_card") and k not in expected["order"]]
+                if list(by_id) != [*expected["order"], *fixed]:
                     raise RevisionConflict("组件顺序已变更，请检查后重试。")
                 if "tree" in expected:
                     if any(by_id.get(k) != v for k, v in expected["tree"].items()):
                         raise RevisionConflict("子卡片已有其他改动，不能覆盖。")
                     by_id.update(desired["tree"])
-                page["widgets"] = [by_id[key] for key in desired["order"]]
+                page["widgets"] = [by_id[key] for key in [*desired["order"], *fixed]]
                 continue
             if "display" in expected:
                 if any(page.get(k) != v for k, v in expected["display"].items()):
@@ -296,6 +302,7 @@ def replay(pm, redo=False, group=None):
                 page["widgets"].insert(desired.get("position", position), desired["spec"])
             if "position" in desired:
                 moved = wid
+        page = adapt_section_cards(page)
         tree.validate_tree(page)
         db.execute("UPDATE changes SET undone=? WHERE gid=?", (int(not redo), gid))
         page["updated_at"] = utc_now_iso()
@@ -313,6 +320,8 @@ def move(pm, wid, target, revision, after=False):
         if wid not in by_id or target not in by_id or wid == target:
             raise HarnessError("无效的移动位置")
         w, t = by_id[wid], by_id[target]
+        if w.get("hero_card") or t.get("hero_card"):
+            raise HarnessError("页首卡片固定在看板顶部，不能排序")
         check_revision(w, revision)
         if w.get("parent_id") != t.get("parent_id"):
             by_id = index(page)
@@ -360,7 +369,7 @@ def tree_edit(pm, action, widget_id, revision, *, parent_id=None, index=None, su
         mapping = tree.restructure(page, action, ids, parent_id, index)
         if page == pm.indexed()[0]:
             raise HarnessError("位置未改变")
-        pm._save_page(page, moved=widget_id if action == "move" else None)
+        page = pm._save_page(page, moved=widget_id if action == "move" else None)
         key = mapping.get(widget_id, widget_id)
         return {
             "status": "ok",

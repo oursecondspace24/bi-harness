@@ -10,7 +10,7 @@ from bi_harness.core.errors import HarnessError
 from bi_harness.page import changes, tree
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import BLOCK_EXAMPLES, validate_widget_spec
-from bi_harness.page.sections import adapt_section_cards, section_card_id
+from bi_harness.page.sections import HERO_CARD_ID, adapt_section_cards, section_card_id
 from bi_harness.server.app import create_app
 
 
@@ -129,9 +129,54 @@ def test_move_and_invalid_structure_no_partial_writes(cards):
         w["id"]
         for w in moved_page["widgets"]
         if not w.get("parent_id")
-    ] == [section["id"], "inner"]
+    ] == [section["id"], "inner", HERO_CARD_ID]
     changes.replay(pm)
     assert pm.find_widget("inner")["parent_id"] == "outer"
+
+
+def test_hero_has_stable_identity_without_hiding_an_existing_card():
+    page = {"title": "实际与预算", "widgets": [
+        {"id": HERO_CARD_ID, "type": "text", "title": "Existing", "hero_card": True},
+    ]}
+    adapted = adapt_section_cards(page)
+    assert adapt_section_cards(adapted) == adapted
+    by_id = changes.index(adapted)
+    assert by_id[HERO_CARD_ID]["title"] == "Existing"
+    assert not by_id[HERO_CARD_ID].get("hero_card")
+    [header] = [w for w in adapted["widgets"] if w.get("hero_card")]
+    assert header["id"] == HERO_CARD_ID + "_1" and header["title"] == page["title"]
+    assert len(page["widgets"]) == 1
+
+
+def test_hero_patch_undo_and_fixed_position(cards):
+    pm = cards
+    original = pm._load_page()
+    header = changes.get_widget(pm, HERO_CARD_ID)
+    edit = changes.edit(pm, HERO_CARD_ID, {
+        "title": "收入差异分析", "subtitle": "年度", "org_badge": "团队",
+        "caliber_note": "税后", "data_range": "2025", "style": {"padding": 0},
+    }, revision=header["revision"])
+    current = pm._load_page()
+    assert current["title"] == "收入差异分析" and current["subtitle"] == "年度"
+    assert current["org_badge"] == "团队" and current["caliber_note"] == "税后" and current["data_range"] == "2025"
+    assert edit["widget"]["style"]["padding"] == 8
+    assert edit["revision"] == changes.get_widget(pm, HERO_CARD_ID)["revision"]
+    assert changes.history_state(pm.project)["widget_id"] == HERO_CARD_ID
+    changes.replay(pm)
+    assert pm._load_page()["widgets"] == original["widgets"] and pm._load_page()["title"] == original["title"]
+    changes.replay(pm, redo=True)
+    assert pm._load_page()["widgets"] == current["widgets"]
+    assert pm._load_page()["title"] == current["title"]
+    before = pm.project.page_path.read_bytes()
+    for action in ("move", "copy", "delete"):
+        with pytest.raises(HarnessError):
+            operate(pm, HERO_CARD_ID, action)
+    with pytest.raises(HarnessError):
+        operate(pm, "outer", "move", parent_id=HERO_CARD_ID)
+    for patch in ({"title": " "}, {"hero_card": False}, {"parent_id": "outer"}, {"type": "layout"}):
+        with pytest.raises(HarnessError):
+            pm.patch_widget(widget_id=HERO_CARD_ID, patch=patch)
+    assert pm.project.page_path.read_bytes() == before
 
 
 @pytest.mark.parametrize("route", ["tree", "reorder"])

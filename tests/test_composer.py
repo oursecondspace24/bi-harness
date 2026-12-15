@@ -1,5 +1,6 @@
 """Synthetic API fixtures only. No project data or remote traffic."""
 
+import asyncio
 import json
 
 import httpx
@@ -32,6 +33,28 @@ def mock_http(monkeypatch, respond):
     real = httpx.AsyncClient
     transport = httpx.MockTransport(respond)
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw))
+
+
+def test_default_send_mode_syncs_to_new_and_existing_chats_after_restart(isolated_workspace):
+    ws = isolated_workspace
+    p = ws.init_project("send-mode")
+    Journal(p, "existing").update({"title": "已有会话"})
+    api = TestClient(create_app(ws))
+    settings = "/api/settings/global"
+    overview = "/api/projects/send-mode/overview"
+
+    def check(client, mode):
+        assert client.get(settings).json()["settings"]["default_send_mode"] == mode
+        for sid in ("new", "existing"):
+            assert client.get(overview, params={"session_id": sid}).json()["default_send_mode"] == mode
+
+    check(api, "steer")
+    assert api.post(settings, json={"default_send_mode": "queue"}).json()["settings"]["default_send_mode"] == "queue"
+    restarted = TestClient(create_app(ws))
+    check(restarted, "queue")
+    assert restarted.post(settings, json={"default_send_mode": "steer"}).is_success
+    check(api, "steer")
+    assert not Journal(p, "new").path.exists()
 
 
 def test_btw_uses_unsent_draft_settings_without_creating_a_session(isolated_workspace, monkeypatch):
@@ -186,6 +209,95 @@ async def test_runner_has_no_default_model_request_ceiling(isolated_workspace, m
     assert "Finished after extended work." in events[-1]["assistant_message"]
     status_messages = [event["message"] for event in events if event["type"] == "status"]
     assert any("模型交互第 13 轮" in message for message in status_messages)
+
+
+@pytest.mark.asyncio
+async def test_runner_preserves_more_than_sixteen_short_history_messages(isolated_workspace, monkeypatch):
+    ws = isolated_workspace
+    synthetic_provider(ws)
+    p = ws.init_project("short-history")
+    history = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"prior message {i}"} for i in range(22)
+    ]
+    Journal(p, "work").append("import", history)
+    calls = []
+
+    def respond(req):
+        calls.append(json.loads(req.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "done"}}]})
+
+    mock_http(monkeypatch, respond)
+    job = AgentJobManager().start_job(ws, p, session_id="work", message="continue")
+    await job.task
+    assert job.status == "done"
+    [request] = calls
+    assert request["messages"][1:] == [*history, {"role": "user", "content": "continue"}]
+    assert not any(event["type"] == "context_compacted" for event in job.events)
+
+
+@pytest.mark.asyncio
+async def test_auto_compaction_delivers_prompt_and_concurrent_steer_once_without_rewriting_log(
+    isolated_workspace, monkeypatch
+):
+    ws = isolated_workspace
+    synthetic_provider(ws)
+    p = ws.init_project("compact-steer")
+    journal = Journal(p, "analysis")
+    history = [
+        {"role": "user", "content": "历史口径：" + "旧" * 190_000},
+        {"role": "assistant", "content": "已确认历史口径"},
+        {"role": "user", "content": "问题一"},
+        {"role": "assistant", "content": "回答一"},
+        {"role": "user", "content": "问题二"},
+        {"role": "assistant", "content": "回答二"},
+    ]
+    for index, message in enumerate(history):
+        journal.append("message", message, f"prior-{index // 2}")
+    original = journal.path.read_bytes()
+    prompt, steer, answer = "本轮对比预算", "另按地区拆分", "已完成地区对比"
+    summarizing, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def respond(req):
+        body = json.loads(req.content)
+        calls.append(body)
+        if not body.get("stream"):
+            summarizing.set()
+            await release.wait()
+            content = "历史口径摘要"
+        else:
+            content = answer
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    mock_http(monkeypatch, respond)
+    manager = AgentJobManager()
+    job = manager.start_job(ws, p, session_id=journal.sid, message=prompt)
+    try:
+        await asyncio.wait_for(summarizing.wait(), 5)
+        assert manager.steer(ws, p, journal.sid, steer)["job_id"] == job.job_id
+    finally:
+        release.set()
+        await asyncio.wait_for(job.task, 5)
+
+    assert job.status == "done"
+    summary_request, model_request = calls
+    transcript = summary_request["messages"][0]["content"]
+    assert "已确认历史口径" in transcript and prompt not in transcript and steer not in transcript
+    assert sum(e["type"] == "steering_applied" for e in job.events) == 1
+    assert sum(e["type"] == "context_compacted" for e in job.events) == 1
+
+    # Replay from disk: the model gets the checkpoint, while the timeline keeps every original message.
+    assert journal.path.read_bytes().startswith(original)
+    replay = Journal(p, journal.sid)
+    [checkpoint] = [event["data"] for event in replay.events() if event["type"] == "checkpoint"]
+    assert checkpoint["count"] == 2 and "历史口径摘要" in checkpoint["summary"]["content"]
+    view = replay.snapshot()
+    assert not view["unfinished"] and view["messages"][: len(history)] == history
+    assert [m["content"] for m in view["messages"][len(history) :]] == [prompt, steer, answer]
+    assert view["history"] == [checkpoint["summary"], *view["messages"][2:]]
+    assert model_request["messages"][1:] == [
+        {"role": m["role"], "content": m["content"]} for m in view["history"][:-1]
+    ]
 
 
 @pytest.mark.asyncio
@@ -390,8 +502,6 @@ async def test_adopt_created_board_if_user_has_not_switched(isolated_workspace):
 
 @pytest.mark.asyncio
 async def test_sessions_api_ignores_retired_agent_roles_and_keeps_queue_context(isolated_workspace, monkeypatch):
-    import asyncio
-
     from bi_harness.server import app, harness
 
     ws = isolated_workspace

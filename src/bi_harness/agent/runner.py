@@ -17,7 +17,7 @@ from bi_harness.agent import card_tools
 from bi_harness.agent import preview as preview_tools
 from bi_harness.agent import external_tools
 from bi_harness.agent.approvals import GLOBAL_APPROVAL_BROKER, classify_tool_category
-from bi_harness.agent.compactor import compact_chat_history, estimate_context_usage
+from bi_harness.agent.compactor import compact_chat_history, estimate_context_usage, estimate_history_tokens
 from bi_harness.agent.llm_config import (
     ResolvedLLMConfig,
     context_window_ref,
@@ -36,6 +36,7 @@ from bi_harness.context.manager import ContextManager
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.events import emit_event
 from bi_harness.core.state import StateManager
+from bi_harness.core.storage import RevisionConflict
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 from bi_harness.data.duckdb_conn import validate_ident
 from bi_harness.explore.manager import ExploreManager
@@ -875,7 +876,7 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
             if project.document_id:
                 pm = PageManager(workspace, project)
                 with changes.database(project, write=True):
-                    if not pm.inspect_page().get("widgets"):
+                    if not any(not w.get("hero_card") for w in pm.inspect_page().get("widgets", [])):
                         if not set(args["datasets"]).issubset(documents.info(project)["datasets"]):
                             raise HarnessError("请先将选中的表导入当前看板")
                         pm.insert_widgets(
@@ -1413,7 +1414,7 @@ def _with_paths(text, refs):
 
 
 def _compactable_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Flatten provider-specific messages into a bounded, readable compaction transcript."""
+    """Count full text before limiting the transcript sent to the summarizer."""
     history = []
     for message in messages:
         role = str(message.get("role") or "")
@@ -1438,7 +1439,7 @@ def _compactable_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
                     result = block.get("content")
                     if isinstance(result, list):
                         result = " ".join(str(item.get("text") or "") for item in result if isinstance(item, dict))
-                    parts.append("[工具结果] " + str(result or "")[:6000])
+                    parts.append("[工具结果] " + str(result or ""))
                 elif kind in ("image", "image_url"):
                     parts.append("[用户附带的图片已由模型查看]")
             text = "\n".join(part for part in parts if part)
@@ -1457,7 +1458,7 @@ def _compactable_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
         if role == "tool":
             role = "assistant"
             text = f"[工具执行结果] {text}"
-        history.append({"role": role if role in ("user", "assistant") else "assistant", "content": text[:8000]})
+        history.append({"role": role if role in ("user", "assistant") else "assistant", "content": text})
     return history
 
 
@@ -1575,18 +1576,20 @@ async def run_agent_turn_stream(
         yield {"type": "done", "status": "error", "assistant_message": image_error, "tool_calls": []}
         return
     working_history = list(history or [])
+    current_input = {"role": "user", "content": user_message}
 
     # Check context window usage and trigger automatic compaction at threshold (default 75%)
     usage = estimate_context_usage(
         system_prompt,
-        working_history,
+        [*working_history, current_input],
         model_id=cfg.model,
         model_ref=context_ref,
         auto_compact_threshold=auto_compact_threshold,
     )
     yield {"type": "context_usage", "usage": usage}
-    if usage["should_auto_compact"] and len(working_history) >= 2:
-        history_before_compaction = list(working_history)
+    if usage["should_auto_compact"] and working_history and (
+        len(working_history) > 1 or working_history[0].get("kind") != "compacted_summary"
+    ):
         yield {
             "type": "status",
             "step": 0,
@@ -1594,25 +1597,35 @@ async def run_agent_turn_stream(
             "message": f"上下文已达 {usage['usage_pct']}%，正在自动摘要压缩历史上下文...",
         }
         resolved_for_compact = resolve_effective_llm_config(workspace=workspace, override=llm_override)
+        # Reserve the current input, system prompt, tool schemas and summary
+        # before deciding whether the four most recent messages actually fit.
+        budget = int(usage["max_tokens"] * auto_compact_threshold / 100)
+        budget -= usage["used_tokens"] - usage["history_tokens"] + estimate_history_tokens([current_input]) + 1024
         comp = await compact_chat_history(
             workspace,
             project,
             working_history,
             llm_cfg=resolved_for_compact,
-            focus_note="自动上下文压缩（达到 75% 阈值）",
+            focus_note=f"自动上下文压缩（达到 {auto_compact_threshold}% 阈值）",
             keep_recent=4,
+            recent_token_budget=max(0, budget),
             system_prompt=system_prompt,
             persist=False,
             model_ref=context_ref,
         )
-        working_history = Journal(project, current_session.get()).checkpoint(
-            comp["compacted_history"][0],
-            comp["archived_count"],
-            history_before_compaction,
-        )
+        # The journal already contains this turn's prompt, and may contain
+        # steering received during the await. Both are delivered separately.
+        try:
+            Journal(project, current_session.get()).checkpoint(
+                comp["compacted_history"][0], comp["archived_count"], working_history, allow_appended=True
+            )
+        except RevisionConflict:
+            # Another summary won the race. Keep this one local to the running turn.
+            pass
+        working_history = comp["compacted_history"]
         usage = estimate_context_usage(
             system_prompt,
-            working_history,
+            [*working_history, current_input],
             model_id=cfg.model,
             model_ref=context_ref,
             auto_compact_threshold=auto_compact_threshold,
@@ -1636,7 +1649,7 @@ async def run_agent_turn_stream(
 
     # Build initial message list (include compacted summary + recent turns)
     messages: list[dict[str, Any]] = [] if is_anthropic else [{"role": "system", "content": system_prompt}]
-    for h in working_history[-16:]:
+    for h in working_history:
         if h.get("role") in ("user", "assistant") and h.get("content"):
             messages.append({"role": h["role"], "content": _with_paths(str(h["content"]), h.get("file_refs"))})
 
@@ -1677,14 +1690,12 @@ async def run_agent_turn_stream(
         }
     )
 
+    working_history.append(current_input)
+    pending_steering: list[str] = []
     async with httpx.AsyncClient(timeout=180.0) as client:
         for step_idx in count():
             if max_turns is not None and step_idx >= max_turns:
                 break
-            if on_steering is not None:
-                for instruction in await on_steering():
-                    messages.append({"role": "user", "content": instruction})
-                    working_history.append({"role": "user", "content": instruction})
             mode_badge = {"plan": "规划", "grill": "对齐", "goal": "目标闭环"}.get(command_mode, "思考")
             context_history = _compactable_messages(messages)
             usage = estimate_context_usage(
@@ -1695,7 +1706,9 @@ async def run_agent_turn_stream(
                 auto_compact_threshold=auto_compact_threshold,
             )
             yield {"type": "context_usage", "usage": usage}
-            if usage["should_auto_compact"] and len(context_history) >= 2:
+            # Before the first request only past turns may be summarized. In
+            # particular the user's new text and images must reach the model intact.
+            if step_idx and usage["should_auto_compact"] and len(context_history) >= 2:
                 yield {
                     "type": "status",
                     "step": step_idx + 1,
@@ -1713,8 +1726,7 @@ async def run_agent_turn_stream(
                     persist=False,
                     model_ref=context_ref,
                 )
-                working_history = comp["compacted_history"]
-                messages = _messages_from_compaction(system_prompt, working_history, anthropic=is_anthropic)
+                messages = _messages_from_compaction(system_prompt, comp["compacted_history"], anthropic=is_anthropic)
                 compacted_usage = estimate_context_usage(
                     system_prompt,
                     _compactable_messages(messages),
@@ -1738,6 +1750,26 @@ async def run_agent_turn_stream(
                     "summary": comp["summary"],
                 }
                 yield {"type": "context_usage", "usage": compacted_usage}
+            # Fresh steering must reach the next request verbatim, even when it
+            # arrived during summarization or just before the previous final reply.
+            if on_steering is not None:
+                pending_steering.extend(await on_steering())
+            if pending_steering:
+                for instruction in pending_steering:
+                    message = {"role": "user", "content": instruction}
+                    messages.append(message)
+                    working_history.append(message)
+                pending_steering.clear()
+                yield {
+                    "type": "context_usage",
+                    "usage": estimate_context_usage(
+                        system_prompt,
+                        _compactable_messages(messages),
+                        model_id=cfg.model,
+                        model_ref=context_ref,
+                        auto_compact_threshold=auto_compact_threshold,
+                    ),
+                }
             turn_label = f"{step_idx + 1}/{max_turns}" if max_turns is not None else str(step_idx + 1)
             yield {
                 "type": "status",
@@ -1839,16 +1871,13 @@ async def run_agent_turn_stream(
                 if incoming:
                     if step_text.strip():
                         messages.append({"role": "assistant", "content": step_text.strip()})
-                    for instruction in incoming:
-                        messages.append({"role": "user", "content": instruction})
-                        working_history.append({"role": "user", "content": instruction})
+                    pending_steering.extend(incoming)
                     continue
                 final_msg = "\n\n".join(full_assistant_parts).strip()
                 post_usage = estimate_context_usage(
                     system_prompt,
                     [
                         *working_history,
-                        {"role": "user", "content": user_message},
                         {"role": "assistant", "content": final_msg, "tool_calls": tool_trace},
                     ],
                     model_id=cfg.model,

@@ -28,6 +28,7 @@
 - 文件预览不等于建表。正式引用时 `replace` 替换，`append` 按列名追加，刷新按原顺序重放，不重复追加。没有完整来源的老快照需先用完整数据替换再追加。
 - 视图使用单条 DuckDB `SELECT` / `WITH` 定义，支持 `-- @grain:`、`-- @parent:`、`-- @conserve:`、`-- @description:` 等契约头。`strict` 校验失败时保留原模型。日期宏使用看板自己的 `data_date`。重建按依赖顺序进行，变更流通知变化的数据集；只改卡片样式不触发数据重查。
 - `dashboard.json.widgets` 是扁平数组：节点 `id` 在文档内唯一，`parent_id` 省略时为根节点，指向 `card` 或 `layout` 容器时是子节点。同级顺序取数组顺序，子节点不必紧邻父节点。拒绝重号、缺失父节点、循环及超过 32 层的树。按 `document_id + widget_id` 可定位节点；选中父卡片包含其子树，选择子节点不向上冒泡。卡片/布局容器保留至少 8px 内边距作为引用命中区域；旧 BIHX 中更小的值会在读取时归一化。卡片版本和文档版本不能混用。
+- 页首是唯一的固定根卡片（`hero_card: true`），与分区卡片（`section_card: true`）不同。打开旧看板时生成稳定 ID，不写回原件；ID 冲突时自动加后缀，请以 `document_read` 的实际 ID 为准。可通过 `widget_patch` 修改 `title`、`subtitle`、`org_badge`、`caliber_note`、`data_range` 和 `style`，文字自动与页面元数据同步。页首不能移动、复制、删除或添加子项。Studio 预览和原始看板均可长按主标题约半秒后引用该卡片。
 - 图片在包内按内容摘要去重。HTML 通过隔离的 iframe 显示，是否信任在本机决定，不能通过 BIHX 文件传递授权。离线页面上的临时交互只修改内存，不会把更改写回原文件。
 
 ### 自定义 HTML 卡片

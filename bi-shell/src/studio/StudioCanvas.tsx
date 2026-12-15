@@ -43,6 +43,7 @@ const cardCollision: CollisionDetection = (args) => {
 };
 
 export function cardPlacement(event: Pick<DragMoveEvent, 'activatorEvent' | 'delta' | 'over'>, target: WidgetSpec) {
+  if (target.hero_card) return '';
   const { over, activatorEvent, delta } = event;
   if (!over || !('clientY' in activatorEvent)) return 'after';
   const y = Number(activatorEvent.clientY) + delta.y - over.rect.top;
@@ -140,11 +141,15 @@ export function StudioCanvas({
   );
   if (focus) return <div className="st-dashboard">{node}</div>;
   function layers(parent: string, level: number): React.ReactNode {
-    return children.get(parent)?.map((w) => (
+    const siblings = children.get(parent);
+    if (!siblings) return null;
+    // Only the layer picker is reordered. Drag indices use the persisted order.
+    const ordered = parent ? siblings : [...siblings].sort((a, b) => Number(!!b.hero_card) - Number(!!a.hero_card));
+    return ordered.map((w) => (
       <React.Fragment key={w.id}>
         <option value={w.id}>
           {'　'.repeat(level)}
-          {isContainer(w) ? '▧ ' : ''}
+          {w.hero_card ? '页首 · ' : isContainer(w) ? '▧ ' : ''}
           {w.title || w.id}
         </option>
         {layers(w.id, level + 1)}
@@ -246,7 +251,7 @@ export function StudioCanvas({
           if (!over || active.id === over.id) return;
           const w = byId[String(active.id)],
             dest = byId[String(over.id)];
-          if (!w || !dest || cardPath(dest, byId).includes(w)) return;
+          if (!w || !dest || w.hero_card || dest.hero_card || cardPath(dest, byId).includes(w)) return;
           const point = cardPlacement(event, dest);
           if (point === 'inside') {
             void editTree(w, 'move', dest.id);

@@ -211,8 +211,8 @@ def test_cli_governance_loop_commands(saas_project, tmp_path):
     before = pm._load_page()
     r_del = run_bih("widget", "delete", "--id", "w_b")
     assert r_del["deleted"] == "w_b"
-    # The section card remains as a container around the two remaining widgets.
-    assert r_del["remaining_count"] == 3
+    # The fixed header, the section card and the two remaining widgets.
+    assert r_del["remaining_count"] == 4
     after = pm._load_page()
     control = before["section_controls"]["01"][0]
     assert after["section_controls"]["01"] == [{k: v for k, v in control.items() if k != "anchor_before_widget_id"}]
@@ -259,7 +259,7 @@ def test_subtree_delete_only_unanchors_owned_nodes(isolated_workspace):
     item = changes.get_widget(pm, "child")
     changes.tree_edit(pm, "delete", "child", item["revision"], subtree_revision=item["subtree_revision"])
     after = pm._load_page()
-    assert [w["id"] for w in after["widgets"] if not w.get("section_card")] == ["parent", "sibling"]
+    assert [w["id"] for w in after["widgets"] if not w.get("section_card")] == ["parent", "sibling", "__bih_hero"]
     assert [c.get("anchor_before_widget_id") for c in after["section_controls"]["00"]] == ["parent", None, None, "sibling"]
     changes.replay(pm)
     assert pm._load_page()["section_controls"] == before["section_controls"]

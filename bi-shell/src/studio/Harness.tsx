@@ -44,6 +44,7 @@ export type HarnessOverview = {
   sessions: Session[];
   session: Session;
   queued: Array<{ id: string; message: string; paused?: boolean }>;
+  default_send_mode?: 'steer' | 'queue';
   permission: Mode;
   permission_source: string;
   document_id: string;

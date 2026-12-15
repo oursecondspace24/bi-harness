@@ -9,8 +9,31 @@ import pytest
 from bi_harness.agent import runner
 from bi_harness.agent.job_manager import AgentJobManager
 from bi_harness.agent.sessions import Journal, current_permission, current_session
+from bi_harness.core.errors import NotFoundError
 from bi_harness.core.storage import RevisionConflict
 from bi_harness.page import documents
+from bi_harness.page.manager import PageManager
+
+
+@pytest.fixture
+def recorded_turns(monkeypatch):
+    messages = []
+
+    async def run(*args, user_message, **kw):
+        messages.append(user_message)
+        yield {"type": "done", "assistant_message": "ok"}
+
+    monkeypatch.setattr(runner, "run_agent_turn_stream", run)
+    return messages
+
+
+async def _drain(mgr, project, sid="s"):
+    async with asyncio.timeout(3):
+        while True:
+            latest = mgr.get_job(project.project_id, sid)
+            await latest.task
+            if latest is mgr.get_job(project.project_id, sid):
+                return latest
 
 
 def test_queue_has_one_durable_transition(isolated_workspace):
@@ -240,6 +263,96 @@ async def test_send_queued_now_dispatches_paused_item_when_session_is_idle(isola
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True])
+async def test_direct_send_skips_unrelated_history(isolated_workspace, recorded_turns, busy):
+    ws = isolated_workspace
+    p = ws.init_project("cold-queue")
+    mgr = AgentJobManager()
+    journal = Journal(p, "s")
+    # After restarting there can be unpaused journal entries but no live queue.
+    for qid in ("history", "missing", "selected"):
+        record = {
+            "id": qid,
+            "message": qid,
+            "permission": "strict",
+            "document_id": "a" * 32 if qid == "missing" else "",
+            "target_widget_id": None,
+            "revision": None,
+            "file_refs": [],
+            "options": {"planner": "", "effort": "default"},
+        }
+        journal.append("queued", record, qid)
+    if busy:
+        mgr.start_job(ws, p, session_id="s", message="active")
+        mgr.enqueue(ws, p, "s", "tail")
+    assert mgr.send_queued_now(ws, p, "s", "selected")["queued"] is busy
+    before = journal.view()["queued"]
+    with pytest.raises(NotFoundError):
+        mgr.send_queued_now(ws, p, "s", "missing")
+    assert journal.view()["queued"] == before
+    await _drain(mgr, p)
+    assert recorded_turns == (["active", "selected", "tail"] if busy else ["selected"])
+    assert [q["id"] for q in journal.view()["queued"]] == ["history", "missing"]
+    assert mgr.withdraw(p, "s", "missing")["message"] == "missing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True])
+async def test_multiple_paused_direct_sends_are_kept_until_dispatch_or_stop(isolated_workspace, recorded_turns, stop):
+    ws = isolated_workspace
+    p = ws.init_project("multi-direct")
+    mgr = AgentJobManager()
+    journal = Journal(p, "s")
+    previous = mgr.start_job(ws, p, session_id="s", message="previous")
+    a, b, untouched = [mgr.enqueue(ws, p, "s", msg) for msg in ("a", "b", "untouched")]
+    assert mgr.cancel_job(p.project_id, "s")["ok"]
+    await previous.task
+    mgr.start_job(ws, p, session_id="s", message="active")
+    mgr.enqueue(ws, p, "s", "tail")
+    for entry in (a, b, b):
+        assert mgr.send_queued_now(ws, p, "s", entry["id"])["queued"]
+    assert [q["message"] for q in journal.view()["queued"]] == ["b", "a", "untouched", "tail"]
+    if stop:
+        assert mgr.cancel_job(p.project_id, "s")["ok"]
+        with pytest.raises(RevisionConflict):
+            mgr.send_queued_now(ws, p, "s", untouched["id"])
+    await _drain(mgr, p)
+    if stop:
+        mgr.start_job(ws, p, session_id="s", message="independent")
+        await _drain(mgr, p)
+        assert recorded_turns == ["independent"]
+        assert [q["message"] for q in journal.view()["queued"]] == ["b", "a", "untouched", "tail"]
+        assert mgr.withdraw(p, "s", b["id"])["paused"]
+    else:
+        assert recorded_turns == ["active", "b", "a", "tail"]
+        assert journal.view()["queued"] == [{**untouched, "paused": True}]
+
+
+@pytest.mark.asyncio
+async def test_failed_direct_send_keeps_stale_card_and_tail_paused(isolated_workspace, recorded_turns):
+    ws = isolated_workspace
+    p = ws.init_project("stale-direct")
+    pm = PageManager(ws, p)
+    pm.init_page(template="explore", theme="exec_brief")
+    pm.insert_widgets([{"id": "card", "title": "Original", "type": "text"}])
+    mgr = AgentJobManager()
+    journal = Journal(p, "s")
+    mgr.start_job(ws, p, session_id="s", message="first")
+    tail = mgr.enqueue(ws, p, "s", "tail")
+    stale = mgr.enqueue(ws, p, "s", "stale", target_widget_id="card")
+    assert mgr.send_queued_now(ws, p, "s", stale["id"])["queued"]
+    pm.patch_widget(widget_id="card", patch={"title": "New revision"})
+    await _drain(mgr, p)
+    with pytest.raises(RevisionConflict):
+        mgr.send_queued_now(ws, p, "s", stale["id"])
+    mgr.start_job(ws, p, session_id="s", message="independent")
+    await _drain(mgr, p)
+    assert recorded_turns == ["first", "independent"]
+    assert journal.view()["queued"] == [{**q, "paused": True} for q in (stale, tail)]
+    assert mgr.withdraw(p, "s", stale["id"])["revision"] == stale["revision"]
+
+
+@pytest.mark.asyncio
 async def test_queue_fifo_scope_and_external_withdrawal(isolated_workspace, monkeypatch):
     ws = isolated_workspace
     p = ws.init_project("fifo")
@@ -260,12 +373,7 @@ async def test_queue_fifo_scope_and_external_withdrawal(isolated_workspace, monk
     second = mgr.enqueue(ws, doc, "s", "second", "auto_write")
     third = mgr.enqueue(ws, p, "s", "third")
     await first.task
-    async with asyncio.timeout(3):
-        while True:
-            latest = mgr.get_job("fifo", "s")
-            await latest.task
-            if latest is mgr.get_job("fifo", "s"):
-                break
+    latest = await _drain(mgr, p)
     assert latest.job_id == third["id"] and latest.status == "done"
     assert runs == [
         ("first", "", "s", "strict", 0),

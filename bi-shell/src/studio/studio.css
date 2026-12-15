@@ -59,12 +59,10 @@
 .cdx-btn-dark:hover:not(:disabled) {
   background: #174ed0;
 }
-.frame-tools details,
 .studio-frame,
 .st-explore {
   position: relative;
 }
-.st-menu,
 .frame-tools,
 .drag-label {
   background: white;
@@ -73,15 +71,6 @@
   box-shadow: 0 5px 18px #192d5318;
   color: var(--ink);
 }
-.st-menu {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  min-width: 176px;
-  z-index: 50;
-  padding: 5px;
-}
-.st-menu button,
 .frame-tools button,
 .st-segment button,
 .canvas-tools button,
@@ -96,20 +85,14 @@
   border-radius: 6px;
   white-space: nowrap;
 }
-.st-menu button {
-  display: block;
-  text-align: left;
-  width: 100%;
-  padding: 8px 10px;
-}
-.st-menu button:hover,
 .canvas-tools button:hover,
 .frame-tools button:hover,
+.frame-tools .frame-more[aria-expanded='true'],
 .st-segment button:hover,
 .prop-group button:hover {
   background: var(--paper);
 }
-.st-menu .danger,
+.ui-dropdown button.frame-delete,
 .widget-error,
 .cdx-app-root small[role='alert'] {
   color: #b42318;
@@ -291,8 +274,14 @@
 .bih-reference-hold:hover {
   color: var(--blue);
 }
-.studio-frame > .bih-widget-shell {
-  height: 100%;
+/* The shell normally fills the whole frame. Share that space with the editor row. */
+.studio-frame.chosen:has(> .bih-widget-shell) {
+  display: flex;
+  flex-direction: column;
+}
+.studio-frame.chosen > .bih-widget-shell {
+  height: auto;
+  flex: 1 0 auto;
 }
 .studio-frame:is(.chosen, .target, .destination) {
   outline: 2px solid var(--blue);
@@ -335,12 +324,14 @@
   z-index: 9;
   width: max-content;
   max-width: 100%;
+  flex: none;
   box-sizing: border-box;
+  /* Align the row, not the scrollable buttons: the grip must remain reachable. */
   margin: 0 0 8px auto;
   padding: 3px;
   gap: 2px;
-  justify-content: flex-end;
   overflow-x: auto;
+  scroll-padding-inline: 4px;
   white-space: nowrap;
   line-height: 1.2;
 }
@@ -383,13 +374,13 @@
 .card-crumbs button[aria-current='false']::after {
   content: ' ›';
 }
-.frame-tools button,
-.frame-tools summary {
+.frame-tools button {
   display: flex;
+  flex: none;
   align-items: center;
+  min-height: 28px;
   padding: 5px 7px;
   font-size: 12px;
-  list-style: none;
 }
 .frame-tools .grip {
   cursor: grab;
@@ -1037,7 +1028,6 @@ html[data-ui-theme='dark']
     .cdx-side-actions,
     .cdx-cat-card,
     .cdx-seg-tabs,
-    .st-menu,
     .frame-tools,
     .drag-label,
     .canvas-tools,

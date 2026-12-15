@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from bi_harness.agent.llm_config import ResolvedLLMConfig, output_limit
+from bi_harness.core.errors import HarnessError
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 
 
@@ -45,6 +46,8 @@ def estimate_history_tokens(history: list[dict[str, Any]] | None) -> int:
     total = 0
     for item in history or []:
         total += estimate_tokens(str(item.get("content") or ""))
+        if item.get("file_refs"):
+            total += estimate_tokens(json.dumps(item["file_refs"], ensure_ascii=False))
         tcalls = item.get("tool_calls")
         if tcalls:
             try:
@@ -95,11 +98,14 @@ def _deterministic_summary(older: list[dict[str, Any]], focus_note: str = "") ->
     user_points: list[str] = []
     tools_used: list[str] = []
     assistant_points: list[str] = []
+    previous_summary = ""
 
     for msg in older:
         role = msg.get("role")
         content = str(msg.get("content") or "").strip()
-        if role == "user" and content:
+        if msg.get("kind") == "compacted_summary":
+            previous_summary = content.removeprefix("<compacted_summary>").removesuffix("</compacted_summary>").strip()
+        elif role == "user" and content:
             first_line = content.splitlines()[0][:140]
             user_points.append(f"- {first_line}")
         elif role == "assistant":
@@ -116,6 +122,18 @@ def _deterministic_summary(older: list[dict[str, Any]], focus_note: str = "") ->
     ]
     if focus_note:
         lines.append(f"- 本次压缩重点：{focus_note}")
+    if previous_summary:
+        # Carry facts forward, not a recursively nested stack of fallback headings.
+        boilerplate = (
+            "### 历史对话压缩摘要", "- 归档消息数：", "- 本次压缩重点：",
+            "**此前已确认的内容**：", "> 注：已确认的业务口径",
+        )
+        previous_lines = (
+            line for line in previous_summary.splitlines() if line.strip() and not line.startswith(boilerplate)
+        )
+        prior = "\n".join(dict.fromkeys(previous_lines))
+        if prior:
+            lines.extend(["\n**此前已确认的内容**：", prior[-1600:]])
     if user_points:
         lines.append("\n**已讨论需求与问题**：")
         lines.extend(user_points[-6:])
@@ -211,6 +229,7 @@ async def compact_chat_history(
     persist: bool = True,
     session_id: str = "default",
     model_ref: str | None = None,
+    recent_token_budget: int | None = None,
 ) -> dict[str, Any]:
     """Archive older turns into 会话事件日志 and replace them with a structured summary."""
     model_id = llm_cfg.model if llm_cfg else ""
@@ -221,7 +240,9 @@ async def compact_chat_history(
         model_ref=model_ref,
     )
 
-    if len(history) <= 1:
+    if type(keep_recent) is not int or keep_recent < 1:
+        raise HarnessError("请至少保留一条最近消息。")
+    if not history or (len(history) == 1 and recent_token_budget is None):
         return {
             "status": "noop",
             "message": "当前对话历史较短，无需压缩。",
@@ -237,8 +258,22 @@ async def compact_chat_history(
 
     # Keep at most keep_recent messages; if history is short (2..keep_recent), still compact older portion when invoked manually
     actual_keep = keep_recent if len(history) > keep_recent else max(1, len(history) // 2)
-    older = history[:-actual_keep]
-    recent = history[-actual_keep:]
+    if history[0].get("kind") == "compacted_summary" and len(history) - actual_keep == 1:
+        # Don't repeatedly summarize just the previous summary while keeping
+        # every other message and therefore never freeing any space.
+        actual_keep = max(1, len(history) // 2)
+    if recent_token_budget is not None:
+        # During automatic pre-turn compaction the new prompt is supplied
+        # separately. Even the last *previous* reply may exceed the window.
+        remaining = recent_token_budget
+        actual_keep = min(actual_keep, len(history) - 1)
+        for index in range(1, actual_keep + 1):
+            remaining -= estimate_history_tokens([history[-index]])
+            if remaining < 0:
+                actual_keep = index - 1
+                break
+    split = len(history) - actual_keep
+    older, recent = history[:split], history[split:]
 
     summary: str | None = None
     if llm_cfg is not None:
@@ -259,7 +294,7 @@ async def compact_chat_history(
     if persist:
         from bi_harness.agent.sessions import Journal
 
-        compacted_history = Journal(project, session_id).checkpoint(summary_msg, len(older), history)
+        Journal(project, session_id).checkpoint(summary_msg, len(older), history)
 
     after_usage = estimate_context_usage(
         system_prompt,

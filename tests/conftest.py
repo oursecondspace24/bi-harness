@@ -15,10 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 @pytest.fixture()
 def isolated_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
-    # Isolate unit tests from developer's live ~/.claude/settings.json & ~/.codex/config.toml
-    from bi_harness.agent import llm_config as _llm_cfg
-
-    monkeypatch.setattr(_llm_cfg, "CLAUDE_SETTINGS_PATH", tmp_path / "no_claude_settings.json")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     for k in ("BIH_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.delenv(k, raising=False)
 

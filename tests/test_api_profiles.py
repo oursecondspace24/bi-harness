@@ -165,22 +165,20 @@ async def test_manual_compaction_uses_one_context_override_before_and_after(isol
 
 
 @pytest.mark.asyncio
-async def test_gap_skill_with_claude_api_creates_editable_draft(isolated_workspace, monkeypatch):
+async def test_gap_skill_with_saved_anthropic_api_creates_editable_draft(isolated_workspace, monkeypatch):
     ws = isolated_workspace
     p = ws.init_project("compare")
     with open_project_db(p) as db:
         db.execute("create table actual as select 9 as value")
         db.execute("create table expected as select 6 as value")
-    llm_config.CLAUDE_SETTINGS_PATH.write_text(
-        json.dumps(
-            {
-                "env": {
-                    "ANTHROPIC_BASE_URL": "http://local.test",
-                    "ANTHROPIC_MODEL": "synthetic[1m]",
-                    "ANTHROPIC_AUTH_TOKEN": "dummy",
-                }
-            }
-        )
+    llm_config.save_llm_settings(
+        ws,
+        {
+            "protocol": "anthropic",
+            "base_url": "http://local.test",
+            "model": "synthetic[1m]",
+            "api_key": "test-only-value",
+        },
     )
     assert llm_config.catalog(ws) == [{"id": "manual", "name": "默认 API", "models": ["synthetic"]}]
     spec = {
@@ -200,7 +198,7 @@ async def test_gap_skill_with_claude_api_creates_editable_draft(isolated_workspa
     }
 
     def respond(req):
-        assert req.url.path == "/v1/messages"
+        assert str(req.url) == "http://local.test/v1/messages"
         body = json.loads(req.content)
         assert "差异分析" in body["system"] and body["model"] == "synthetic"
         if len(body["messages"]) == 1:

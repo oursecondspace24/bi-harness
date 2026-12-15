@@ -173,39 +173,150 @@ def test_bihx_carries_only_referenced_component_in_document_scope(board, tmp_pat
     assert CatalogManager(ws, standalone).get_component("sales_card") is None
 
 
-@pytest.mark.asyncio
-async def test_legacy_bihx_section_heading_is_read_only_card_and_api_target(board, tmp_path):
-    """Legacy section headings get stable widget IDs without rewriting on open/read."""
-    from bi_harness.mcp_server.server import create_mcp_server
-
-    ws, project, draft = board
+@pytest.fixture
+def legacy_package(board, tmp_path):
+    """Rebuild a pre-card-tree BIHX with the original page-level heading metadata."""
+    ws, _, draft = board
     package = tmp_path / "legacy-source.bihx"
     documents.save(ws, draft, str(package))
 
-    # Convert the generated package into its pre-card-tree representation.
     legacy = tmp_path / "legacy.bihx"
     with zipfile.ZipFile(package) as source:
         members = {name: source.read(name) for name in source.namelist()}
     page = json.loads(members["dashboard.json"])
-    section = next(w for w in page["widgets"] if w.get("section_card"))
-    section_id = section["id"]
+    page.update(title="收入差异分析", subtitle="按月对比")
+    headings = {w["id"] for w in page["widgets"] if w.get("section_card") or w.get("hero_card")}
     for widget in page["widgets"]:
-        if widget.get("parent_id") == section_id:
+        if widget.get("parent_id") in headings:
             widget.pop("parent_id")
-    page["widgets"] = [w for w in page["widgets"] if w["id"] != section_id]
+    page["widgets"] = [w for w in page["widgets"] if w["id"] not in headings]
     snapshot = json.loads(members["snapshot.json"])
-    snapshot["snapshots"].pop(section_id)
+    for heading_id in headings:
+        snapshot["snapshots"].pop(heading_id)
+    manifest = json.loads(members["manifest.json"])
     for name, value in (("dashboard.json", page), ("snapshot.json", snapshot)):
         raw = json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8")
         members[name] = raw
-        manifest = json.loads(members["manifest.json"])
         manifest["sha256"][name] = fingerprint(raw)
-        members["manifest.json"] = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
-    with zipfile.ZipFile(legacy, "w", compression=zipfile.ZIP_DEFLATED) as target:
+    members["manifest.json"] = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    with zipfile.ZipFile(legacy, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as target:
         for name, raw in members.items():
             target.writestr(name, raw)
+    return legacy
 
-    opened = documents.open_file(ws, str(legacy), project)
+
+@pytest.mark.asyncio
+async def test_legacy_bihx_hero_card_patch_roundtrips_page_heading(board, legacy_package, tmp_path):
+    from bi_harness.mcp_server.server import create_mcp_server
+
+    ws, project, _ = board
+    with zipfile.ZipFile(legacy_package) as archive:
+        assert not any(w.get("hero_card") for w in json.loads(archive.read("dashboard.json"))["widgets"])
+    opened = documents.open_file(ws, legacy_package, project)
+    doc = documents.document(project, opened["document_id"])
+    before = doc.page_path.read_bytes()
+    save_global_settings({"mcp_server": True})
+    mcp = create_mcp_server(ws)
+    scope = {"project_id": project.project_id, "document_id": doc.document_id}
+
+    async def call(name, **args):
+        result = await mcp.call_tool(name, {**scope, **args})
+        data = json.loads(result.content[0].text)
+        assert not data.get("error"), data
+        return data
+
+    page = (await call("document_read"))["page"]
+    [hero] = [w for w in page["widgets"] if w.get("hero_card")]
+    assert hero["type"] == "card" and hero["id"] == "__bih_hero" and not hero.get("parent_id")
+    assert hero["title"] == page["title"] == "收入差异分析"
+    assert hero["subtitle"] == page["subtitle"] == "按月对比"
+    item = await call("widget_get", widget_id=hero["id"])
+    assert item["widget"] == hero and doc.page_path.read_bytes() == before
+    patch = {"title": "季度收入差异", "subtitle": "实际与预算", "style": {"padding": 28}}
+    changed = await call("widget_patch", widget_id=hero["id"], revision=item["revision"], patch=patch)
+    assert changed["revision"] != item["revision"]
+    with pytest.raises(RevisionConflict):
+        changes.edit(PageManager(ws, doc), hero["id"], {"title": "过期更新"}, revision=item["revision"])
+
+    current = await call("document_read")
+    assert current["title"] == current["page"]["title"] == patch["title"]
+    target = tmp_path / "hero-edited.bihx"
+    await call("document_save", revision=current["revision"], path=str(target))
+    with zipfile.ZipFile(target) as archive:
+        packaged = json.loads(archive.read("dashboard.json"))
+        assert hero["id"] in json.loads(archive.read("snapshot.json"))["snapshots"]
+
+    # Import into a separate runtime so reopening cannot satisfy the check from the edited draft.
+    reopened = documents.open_file(ws, target)
+    assert reopened["project_id"] != project.project_id and reopened["title"] == patch["title"]
+    restored = documents.document(ws.get_project(reopened["project_id"]), reopened["document_id"])
+    for page in (current["page"], packaged, PageManager(ws, restored).inspect_page()["page"]):
+        [heading] = [w for w in page["widgets"] if w.get("hero_card")]
+        assert heading["id"] == hero["id"] and heading["style"]["padding"] == 28
+        assert heading["title"] == page["title"] == patch["title"]
+        assert heading["subtitle"] == page["subtitle"] == patch["subtitle"]
+        assert next(w for w in page["widgets"] if w["id"] == "summary")["title"] == "Sales"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leaf_id", ["summary", "__bih_hero"])
+async def test_hero_targeted_agent_job_can_only_edit_the_page_heading(board, monkeypatch, leaf_id):
+    from bi_harness.agent import llm_config, runner
+    from bi_harness.agent.job_manager import AgentJobManager
+
+    ws, _, doc = board
+    if leaf_id != "summary":
+        # Old drafts could already use the preferred heading ID for an ordinary data widget.
+        legacy = json.loads(doc.page_path.read_bytes())
+        legacy["widgets"] = [w for w in legacy["widgets"] if not w.get("hero_card")]
+        next(w for w in legacy["widgets"] if w["id"] == "summary")["id"] = leaf_id
+        doc.page_path.write_text(json.dumps(legacy), encoding="utf-8")
+    pm = PageManager(ws, doc)
+    widgets = pm.inspect_page()["page"]["widgets"]
+    [hero_id] = [w["id"] for w in widgets if w.get("hero_card")]
+    assert hero_id == ("__bih_hero_1" if leaf_id == "__bih_hero" else "__bih_hero")
+    section_id = next(w["id"] for w in widgets if w.get("section_card"))
+    before = changes.get_widget(pm, hero_id)
+    llm_config.save_llm_settings(
+        ws, {"mode": "manual", "base_url": "http://synthetic.test/v1", "model": "demo", "api_key": "test-only"}
+    )
+
+    async def model_step(client, url, headers, payload):
+        if payload["messages"][-1]["role"] == "tool":
+            yield {"kind": "text_delta", "delta": "已修改标题"}
+            yield {"kind": "step_complete", "tool_calls": []}
+            return
+        calls = []
+        for wid in (hero_id, section_id, leaf_id):
+            args = {"widget_id": wid, "patch": {"title": "Revised heading"}}
+            fn = {"name": "widget_patch", "arguments": json.dumps(args)}
+            calls.append({"id": "patch-" + wid, "type": "function", "function": fn})
+        yield {"kind": "step_complete", "tool_calls": calls}
+
+    monkeypatch.setattr(runner, "_stream_openai_step", model_step)
+    job = AgentJobManager().start_job(
+        ws,
+        doc,
+        message="仅修改看板主标题",
+        target_widget_id=hero_id,
+        revision=before["revision"],
+        permission_mode="auto_write",
+    )
+    await job.task
+    assert job.status == "done", job.events[-1]
+    assert [event["ok"] for event in job.events if event["type"] == "tool_result"] == [True, False, False]
+    page = pm.inspect_page()["page"]
+    assert page["title"] == pm.find_widget(hero_id)["title"] == "Revised heading"
+    assert [w for w in page["widgets"] if w["id"] != hero_id] == [w for w in widgets if w["id"] != hero_id]
+
+
+@pytest.mark.asyncio
+async def test_legacy_bihx_section_heading_is_read_only_card_and_api_target(board, tmp_path, legacy_package):
+    """Legacy section headings get stable widget IDs without rewriting on open/read."""
+    from bi_harness.mcp_server.server import create_mcp_server
+
+    ws, project, _ = board
+    opened = documents.open_file(ws, legacy_package, project)
     doc = documents.document(project, opened["document_id"])
     pm = PageManager(ws, doc)
     original_page_bytes = doc.page_path.read_bytes()
@@ -242,8 +353,9 @@ async def test_legacy_bihx_section_heading_is_read_only_card_and_api_target(boar
     assert doc.page_path.read_bytes() == original_page_bytes
 
     # An explicit widget edit persists the adapter, preserving all original leaf IDs.
-    changes.edit(pm, section_id, {"title": "收入差异分析"}, revision=item["revision"])
+    changes.edit(pm, section_id, {"title": "分区收入差异"}, revision=item["revision"])
     saved_page = json.loads(doc.page_path.read_text("utf-8"))
     saved_section = next(w for w in saved_page["widgets"] if w["id"] == section_id)
-    assert saved_section["title"] == "收入差异分析"
+    assert saved_section["title"] == "分区收入差异"
+    assert saved_page["title"] == next(w["title"] for w in saved_page["widgets"] if w.get("hero_card")) == "收入差异分析"
     assert next(w for w in saved_page["widgets"] if w["id"] == "summary")["parent_id"] == section_id
