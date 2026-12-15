@@ -32,9 +32,7 @@ const blank: Session = {
   title: '新会话',
   pinned: false,
   archived: false,
-  orchestrate: false,
   planner: '',
-  executor: '',
   document_id: '',
   effort: 'default',
 };
@@ -57,7 +55,6 @@ function start(configured = true) {
     protocol: 'openai',
     model: configured ? 'alpha' : 'gpt-4o-mini',
     manual: { custom_models: [], has_api_key: false, base_url: '', protocol: 'openai', model: '' },
-    claude_code: { models: [], available: false, default_model: '' },
   };
   const project = { project_id: 'demo', title: '示例项目' };
   http.mockImplementation(async (url, init) => {
@@ -181,8 +178,10 @@ test('new chat model selection stays local until the first message, then uses th
   fireEvent.click(picker());
   const list = within(screen.getByRole('dialog', { name: '模型与思考强度' }));
   fireEvent.click(list.getByRole('button', { name: 'beta · Demo API' }));
-  fireEvent.click(list.getByRole('button', { name: '高' }));
-  fireEvent.keyDown(list.getByRole('slider'), { key: 'Escape' });
+  fireEvent.click(list.getByRole('button', { name: /思考强度/ }));
+  const effortMenu = within(list.getByRole('menu', { name: '选择思考强度' }));
+  fireEvent.click(effortMenu.getByRole('menuitemradio', { name: '高' }));
+  fireEvent.keyDown(effortMenu.getByRole('menuitemradio', { name: '高' }), { key: 'Escape' });
   expect(picker().textContent).toContain('beta · Demo API');
   expect(picker().textContent).toContain('高');
   fireEvent.change(editor(), { target: { value: '  ' } });

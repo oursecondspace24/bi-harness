@@ -247,6 +247,15 @@ export function StudioApp() {
   // Persisted sidebar layout
   const [uiState, setUiState] = useState<UIStateConfig>(() => loadCachedUiState());
   const uiSaveTimerRef = useRef<number | null>(null);
+  const uiMountedRef = useRef(true);
+  useEffect(() => {
+    uiMountedRef.current = true;
+    return () => {
+      uiMountedRef.current = false;
+      if (uiSaveTimerRef.current !== null) window.clearTimeout(uiSaveTimerRef.current);
+      uiSaveTimerRef.current = null;
+    };
+  }, []);
 
   // Project and file tree state
   const [recentWorkspaces, setRecentWorkspaces] = useState<RecentWorkspaceEntry[]>([]);
@@ -329,9 +338,12 @@ export function StudioApp() {
       } catch {
         // ignore quota errors
       }
-      if (uiSaveTimerRef.current) window.clearTimeout(uiSaveTimerRef.current);
+      if (uiSaveTimerRef.current !== null) window.clearTimeout(uiSaveTimerRef.current);
       uiSaveTimerRef.current = window.setTimeout(() => {
-        void request('/api/ui-state', 'POST', next).catch(() => setBgToast('布局已在本机应用，但未能同步到项目设置。'));
+        uiSaveTimerRef.current = null;
+        void request('/api/ui-state', 'POST', next).catch(() => {
+          if (uiMountedRef.current) setBgToast('布局已在本机应用，但未能同步到项目设置。');
+        });
       }, 220);
       return next;
     });

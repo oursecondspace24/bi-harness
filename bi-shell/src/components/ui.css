@@ -256,11 +256,17 @@ input.ui-mark.ui-mark {
   width: 16px;
   height: 16px;
   padding: 0;
-  vertical-align: -3px;
-  margin: 0 4px 0 0;
+  vertical-align: middle;
+  margin: 0;
   border-radius: 5px;
   border: 1.35px solid color-mix(in srgb, var(--ui-muted) 65%, var(--ui-border));
   background: var(--ui-bg);
+}
+label:has(> input.ui-checkbox),
+label:has(> input.ui-radio) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 input.ui-mark.ui-mark:checked {
   background: var(--ui-primary);

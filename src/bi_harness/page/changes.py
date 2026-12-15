@@ -311,7 +311,17 @@ def move(pm, wid, target, revision, after=False):
         w, t = by_id[wid], by_id[target]
         check_revision(w, revision)
         if w.get("parent_id") != t.get("parent_id"):
-            raise HarnessError("请通过卡片移动操作修改所属容器")
+            by_id = index(page)
+            source_parent = by_id.get(w.get("parent_id"))
+            target_parent = by_id.get(t.get("parent_id"))
+            if not (
+                source_parent
+                and target_parent
+                and source_parent.get("section_card") is True
+                and target_parent.get("section_card") is True
+            ):
+                raise HarnessError("请通过卡片移动操作修改所属容器")
+            w["parent_id"] = target_parent["id"]
         if (w.get("fold_group") or {}).get("id") != (t.get("fold_group") or {}).get("id"):
             raise HarnessError("请在同一折叠组内排序")
         if (w.get("variant") == "banner") != (t.get("variant") == "banner"):

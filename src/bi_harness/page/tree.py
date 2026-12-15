@@ -148,6 +148,9 @@ def restructure(page, action, ids, parent_id=None, index=None):
         mapping = {wid: "w_" + uuid.uuid4().hex for wid in ids}
         bundle = remap_widgets([by_id[wid] for wid in ids], mapping)
         bundle[0]["title"] += " · 副本"
+        # A section card is the unique owner of a section code. Its copy is an
+        # ordinary card subtree and must not claim the same section identity.
+        bundle[0].pop("section_card", None)
     else:
         # Sibling ordering is independent of descendant positions, so moving a
         # parent only requires moving its single entry, not rewriting children.
@@ -155,6 +158,7 @@ def restructure(page, action, ids, parent_id=None, index=None):
         page["widgets"].remove(root)
     if parent_id:
         bundle[0]["parent_id"] = parent_id
+        bundle[0].pop("section_card", None)
     else:
         bundle[0].pop("parent_id", None)
     widgets = page["widgets"]

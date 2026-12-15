@@ -5,6 +5,102 @@
   overflow: visible;
   z-index: 3;
 }
+.ui-floating.cdx-slash-menu {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  max-height: min(42vh, 360px);
+  background: var(--ui-bg);
+  border-color: var(--ui-border);
+}
+.cdx-slash-menu .cdx-slash-item {
+  justify-content: flex-start;
+  color: var(--ui-fg);
+}
+.cdx-slash-menu .cdx-slash-item span {
+  flex: 1;
+}
+.cdx-slash-menu .cdx-slash-item small {
+  flex: none;
+  color: var(--ui-muted);
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+  padding: 0 5px;
+}
+.cdx-slash-menu .cdx-slash-item code {
+  color: var(--ui-fg);
+}
+.cdx-slash-menu .cdx-slash-item:is(:hover, .active) {
+  background: var(--ui-tint);
+  color: var(--ui-fg);
+}
+.grill-dialog-body {
+  display: grid;
+  gap: 14px;
+}
+.grill-question {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.55;
+}
+.grill-context {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  color: var(--ui-muted);
+  background: var(--ui-tint);
+}
+.grill-options {
+  display: grid;
+  gap: 8px;
+}
+.grill-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: 9px;
+  cursor: pointer;
+}
+.grill-option.selected {
+  border-color: var(--ui-primary);
+  background: var(--ui-tint);
+}
+.grill-option > span {
+  flex: 1;
+}
+.grill-custom {
+  display: grid;
+  gap: 7px;
+}
+.grill-custom > span {
+  color: var(--ui-muted);
+  font-size: 12px;
+}
+.grill-custom textarea {
+  min-height: 72px;
+  resize: vertical;
+}
+.grill-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.llm-section-divider {
+  border-top: 1px solid var(--ui-border);
+  margin: 4px 0 0;
+}
+.llm-import-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.llm-import-note > div {
+  min-width: 0;
+}
 .bih-composer .cdx-composer-box {
   border: 1px solid var(--ui-border);
   background: var(--ui-bg);
@@ -16,6 +112,37 @@
   max-height: min(28vh, 220px);
   overflow: auto;
 }
+.bih-command-tokens {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 10px 0;
+}
+.bih-command-token {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 2px 7px;
+  color: var(--ui-primary);
+  background: color-mix(in srgb, var(--ui-primary) 9%, var(--ui-bg));
+  border: 1px solid color-mix(in srgb, var(--ui-primary) 24%, var(--ui-border));
+  border-radius: 7px;
+  cursor: pointer;
+}
+.bih-command-token small {
+  color: var(--ui-muted);
+  font-size: 10px;
+}
+.bih-command-token code {
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+}
+.bih-command-token:hover {
+  background: color-mix(in srgb, var(--ui-primary) 15%, var(--ui-bg));
+}
 .bih-composer .cdx-composer-left {
   flex: none;
 }
@@ -26,6 +153,19 @@
 .bih-composer .cdx-send-circle,
 .bih-composer .cdx-ctx-ring-btn {
   flex: none;
+}
+.bih-composer .cdx-ctx-ring-btn {
+  width: auto;
+  height: 28px;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 9px;
+  color: var(--ui-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.cdx-ctx-label {
+  white-space: nowrap;
 }
 .bih-composer :is(.cdx-plus-btn, .bih-permissions, .bih-model-trigger, .bih-enqueue),
 .bih-model-menu button {
@@ -160,30 +300,40 @@ html[data-ui-theme='dark'] .bih-composer .bih-permissions.bih-unrestricted {
   width: 100%;
   padding: 8px 7px;
 }
-.bih-effort {
-  padding: 4px 8px;
+.bih-effort-menu {
+  display: grid;
+  gap: 4px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--ui-border);
 }
-.bih-effort b {
+.bih-model-menu .bih-effort-trigger {
+  width: 100%;
+  justify-content: space-between;
+  padding: 7px 8px;
+}
+.bih-effort-trigger > span {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.bih-model-menu .bih-effort-trigger b {
   font-weight: 500;
 }
-.bih-effort span {
+.bih-model-menu .bih-effort-trigger small {
   color: var(--ui-muted);
 }
-.bih-effort input.ui-slider {
+.bih-effort-options {
+  display: grid;
+  gap: 2px;
+  padding: 3px 4px 0;
+}
+.bih-model-menu .bih-effort-options button {
   width: 100%;
-  display: block;
-  touch-action: none;
+  justify-content: space-between;
 }
-.bih-effort .bih-effort-ticks button {
+.bih-effort-options > small {
+  padding: 4px 8px;
   color: var(--ui-muted);
-  font-size: 11px;
-  padding: 2px;
-  justify-content: center;
-  min-width: 21px;
-}
-.bih-effort-ticks button[aria-pressed='true'] {
-  font-weight: 600;
-  color: var(--ui-primary);
 }
 .bih-composer .bih-mentions {
   background: var(--ui-bg);

@@ -4,23 +4,17 @@ import { Combobox, Select, Radio } from '../components/ui';
 import { request } from './canvasStore';
 import { ModelCenter, type Provider } from './Harness';
 
-type Preset = PublicLLMStatus['mode'];
+type Preset = 'manual';
 type Draft = {
   protocol: PublicLLMStatus['protocol'];
   model: string;
   customModelInput: string;
   remoteModels: LLMModelOption[];
 };
-const presetLabels = { claude_code: 'Claude Code 本地 API', manual: '手动配置 API' };
+const presetLabels = { manual: '自定义 API' };
 
-function savedSelection(status: PublicLLMStatus | null, mode: Preset) {
-  if (status?.active_source === mode) return { model: status.model, protocol: status.protocol };
-  const local = status?.claude_code;
-  if (mode === 'claude_code')
-    return {
-      model: local?.selected_model || local?.default_model || '',
-      protocol: local?.selected_protocol || 'anthropic',
-    };
+function savedSelection(status: PublicLLMStatus | null) {
+  if (status?.active_source === 'manual') return { model: status.model, protocol: status.protocol };
   const manual = status?.manual;
   return { model: manual?.model || manual?.custom_models[0] || '', protocol: manual?.protocol || 'openai' };
 }
@@ -38,7 +32,7 @@ export function SettingsModels({
   const [providers, setProviders] = useState<Provider[]>([]);
   // The effective provider can be a named profile even when the last saved editor was manual.
   const source = llmStatus?.active_source;
-  const activePreset = source === 'manual' || source === 'claude_code' ? source : undefined;
+  const activePreset = source === 'manual' ? source : undefined;
   const profile =
     source && !activePreset
       ? source === 'env'
@@ -50,17 +44,17 @@ export function SettingsModels({
     : providers.find((p) => p.id === source)?.name || profile?.label;
   const [editing, setEditing] = useState<Preset>();
   const showProfile = !editing && profile !== null;
-  const mode = editing ?? activePreset ?? llmStatus?.mode ?? 'manual';
+  const mode: Preset = editing ?? activePreset ?? 'manual';
   const [drafts, setDrafts] = useState<Partial<Record<Preset, Partial<Draft>>>>({});
   const [baseOverride, setBaseOverride] = useState<string>();
   const [apiKey, setApiKey] = useState('');
   const baseUrl = baseOverride ?? llmStatus?.manual.base_url ?? '';
-  const saved = savedSelection(llmStatus, mode);
+  const saved = savedSelection(llmStatus);
   const { protocol, model, customModelInput = '', remoteModels } = { ...saved, ...drafts[mode] };
   const selectedModel = customModelInput.trim() || model;
   const ready =
     showProfile ||
-    (mode === 'claude_code' ? llmStatus?.claude_code.available : !!(apiKey.trim() || llmStatus?.manual.has_api_key));
+    !!(apiKey.trim() || llmStatus?.manual.has_api_key);
 
   function change(next?: Preset) {
     setEditing(next);
@@ -76,11 +70,7 @@ export function SettingsModels({
       if (m.id && !entries.has(m.id)) entries.set(m.id, m);
     };
     for (const m of remoteModels || []) add(m);
-    if (mode === 'claude_code') {
-      for (const m of llmStatus?.claude_code.models || []) add(m);
-    } else {
-      for (const id of llmStatus?.manual.custom_models || []) add({ id, label: id });
-    }
+    for (const id of llmStatus?.manual.custom_models || []) add({ id, label: id });
     add({ id: model, label: model });
     return Array.from(entries.values());
   }, [remoteModels, llmStatus, mode, model]);
@@ -90,7 +80,8 @@ export function SettingsModels({
       mode,
       protocol,
       model: selectedModel,
-      ...(mode === 'manual' ? { base_url: baseUrl.trim(), ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) } : {}),
+      base_url: baseUrl.trim(),
+      ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
     };
   }
   function probePayload() {
@@ -98,10 +89,11 @@ export function SettingsModels({
     // A saved provider ignores connection overrides. Only send form fields for a changed connection.
     if (
       protocol !== saved.protocol ||
-      (mode === 'manual' && (apiKey.trim() || baseUrl.trim() !== llmStatus?.manual.base_url))
+      apiKey.trim() ||
+      baseUrl.trim() !== llmStatus?.manual.base_url
     )
       return formPayload();
-    return { provider_id: mode === 'claude_code' ? 'claude' : 'manual', model: selectedModel };
+    return { provider_id: 'manual', model: selectedModel };
   }
   async function perform(action: string, run: () => Promise<string>) {
     setBusy(true);
@@ -117,14 +109,12 @@ export function SettingsModels({
   async function save() {
     const next = await request<PublicLLMStatus>('/api/llm/config', 'POST', {
       ...formPayload(),
-      ...(mode === 'manual' && customModelInput.trim()
+      ...(customModelInput.trim()
         ? { custom_models: Array.from(new Set([...(llmStatus?.manual.custom_models || []), selectedModel])) }
         : {}),
     });
-    if (mode === 'manual') {
-      setBaseOverride(undefined);
-      setApiKey('');
-    }
+    setBaseOverride(undefined);
+    setApiKey('');
     setDrafts((prev) => ({ ...prev, [mode]: { remoteModels } }));
     setEditing(undefined);
     onLlmSaved(next);
@@ -154,11 +144,11 @@ export function SettingsModels({
   return (
     <>
       <section className="pref-card">
-        <h3>默认模型</h3>
+        <h3>默认接口与模型</h3>
         <div className="pref-notice">
           {source
             ? `当前默认：${activeLabel} · ${llmStatus?.model} · ${llmStatus?.protocol}`
-            : '尚未配置默认模型。可在此设置接口，或在下方添加服务商。'}
+            : '尚未配置默认接口。可在此填写 API，或在下方添加服务商。'}
         </div>
         <div className="pref-choices">
           {profile && (
@@ -167,60 +157,50 @@ export function SettingsModels({
               {profile.label}
             </label>
           )}
-          {(['claude_code', 'manual'] as const).map((id) => (
-            <label key={id}>
-              <Radio
-                name="model-source"
-                checked={!showProfile && mode === id}
-                disabled={busy}
-                onChange={() => change(id)}
-              />{' '}
-              {presetLabels[id]}
-            </label>
-          ))}
+          <label>
+            <Radio
+              name="model-source"
+              checked={!showProfile}
+              disabled={busy}
+              onChange={() => change('manual')}
+            />{' '}
+            {presetLabels.manual}
+          </label>
         </div>
         {showProfile ? (
-          <small>当前接口已可用，无需填写手动配置。在下方「模型管理」中刷新模型或批量测速。</small>
+          <small>当前接口已可用，无需填写 API 地址。在下方「服务商与可用模型」中刷新模型或批量测速。</small>
         ) : (
           <>
             {profile && <small>保存后，此接口将成为默认接口。{source !== 'env' && '原服务商仍可在会话中选择。'}</small>}
-            {mode === 'claude_code' ? (
-              <small>
-                {llmStatus?.claude_code.available
-                  ? `已读取本地接口 · ${llmStatus.claude_code.base_url}`
-                  : '未检测到 Claude Code 本地接口，可切换至手动配置。'}
-              </small>
-            ) : (
-              <div className="pref-stack">
-                <label>
-                  Base URL
-                  <input
-                    type="url"
-                    value={baseUrl}
-                    disabled={busy}
-                    onChange={(e) => {
-                      setBaseOverride(e.target.value);
-                      update({ remoteModels: [] });
-                    }}
-                    placeholder="https://api.example.org/v1"
-                  />
-                </label>
-                <label>
-                  API Key / Auth Token
-                  <input
-                    type="password"
-                    value={apiKey}
-                    disabled={busy}
-                    autoComplete="off"
-                    onChange={(e) => {
-                      setApiKey(e.target.value);
-                      update({ remoteModels: [] });
-                    }}
-                    placeholder={llmStatus?.manual.has_api_key ? '本地已有凭证，留空不修改' : '仅保存到本机'}
-                  />
-                </label>
-              </div>
-            )}
+            <div className="pref-stack">
+              <label>
+                Base URL
+                <input
+                  type="url"
+                  value={baseUrl}
+                  disabled={busy}
+                  onChange={(e) => {
+                    setBaseOverride(e.target.value);
+                    update({ remoteModels: [] });
+                  }}
+                  placeholder="https://api.example.org/v1"
+                />
+              </label>
+              <label>
+                API Key / Auth Token
+                <input
+                  type="password"
+                  value={apiKey}
+                  disabled={busy}
+                  autoComplete="off"
+                  onChange={(e) => {
+                    setApiKey(e.target.value);
+                    update({ remoteModels: [] });
+                  }}
+                  placeholder={llmStatus?.manual.has_api_key ? '本地已有凭证，留空不修改' : '仅保存到本机'}
+                />
+              </label>
+            </div>
             <label className="pref-row">
               接口协议
               <Select
@@ -282,8 +262,7 @@ export function SettingsModels({
           )}
         </div>
         {msg && <small role="status">{msg}</small>}
-      </section>
-      <section className="pref-card">
+        <div className="llm-section-divider" />
         <ModelCenter revision={revision} onProvidersChanged={reloadStatus} onProvidersLoaded={setProviders} />
       </section>
     </>

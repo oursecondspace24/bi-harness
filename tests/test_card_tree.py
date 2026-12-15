@@ -10,6 +10,7 @@ from bi_harness.core.errors import HarnessError
 from bi_harness.page import changes, tree
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import BLOCK_EXAMPLES, validate_widget_spec
+from bi_harness.page.sections import adapt_section_cards, section_card_id
 from bi_harness.server.app import create_app
 
 
@@ -60,6 +61,44 @@ def test_nested_copy_remaps_only_links_and_undo_is_atomic(cards):
     assert not pm.find_widget("outer") and pm.find_widget(ids["outer"])
 
 
+def test_container_padding_keeps_reference_hit_area(cards):
+    pm = cards
+    # The fixture asked for zero padding; the API-facing view must reserve a
+    # stable hit area so raw-view holds can target the parent container.
+    assert pm.find_widget("outer")["style"]["padding"] == 8
+    assert validate_widget_spec(
+        {**BLOCK_EXAMPLES["card"], "id": "zero_padding", "style": {"padding": 0}}
+    )["style"]["padding"] == 8
+    leaf = validate_widget_spec(
+        {
+            **BLOCK_EXAMPLES["text"],
+            "id": "leaf_zero_padding",
+            "style": {"padding": 0},
+        }
+    )
+    assert leaf["style"]["padding"] == 0
+
+
+def test_user_supplied_section_marker_cannot_leave_root_leaves_uncontained():
+    marker_id = section_card_id("00")
+    page = {
+        "widgets": [
+            {
+                "id": marker_id,
+                "type": "card",
+                "title": "Imported marker",
+                "section": "00",
+                "section_card": True,
+            },
+            {"id": "legacy_leaf", "type": "text", "title": "Legacy", "section": "00"},
+        ]
+    }
+    adapted = adapt_section_cards(page)
+    by_id = {widget["id"]: widget for widget in adapted["widgets"]}
+    assert by_id["legacy_leaf"]["parent_id"] == marker_id
+    assert by_id[marker_id]["type"] == "card"
+
+
 def test_move_and_invalid_structure_no_partial_writes(cards):
     pm = cards
     before = pm.project.page_path.read_bytes()
@@ -79,7 +118,18 @@ def test_move_and_invalid_structure_no_partial_writes(cards):
     operate(pm, "inner", "move", parent_id=None, index=1)
     assert tree.subtree_ids(pm._load_page(), "outer") == ["outer", "link"]
     assert tree.subtree_ids(pm._load_page(), "inner") == ["inner", "data"]
-    assert [w["id"] for w in pm._load_page()["widgets"] if not w.get("parent_id")] == ["outer", "inner", "aside", "end"]
+    moved_page = pm._load_page()
+    section = next(w for w in moved_page["widgets"] if w.get("section_card"))
+    assert [w["id"] for w in moved_page["widgets"] if w.get("parent_id") == section["id"]] == [
+        "outer",
+        "aside",
+        "end",
+    ]
+    assert [
+        w["id"]
+        for w in moved_page["widgets"]
+        if not w.get("parent_id")
+    ] == [section["id"], "inner"]
     changes.replay(pm)
     assert pm.find_widget("inner")["parent_id"] == "outer"
 
@@ -101,7 +151,7 @@ def test_http_subtree_revision_and_local_display_update(cards, monkeypatch):
         ).is_success
         (event,) = changes.feed(pm.project, cursor)["events"]
         assert event["refresh"] == "display" and event["widget_id"] == "data"
-        assert pm.find_widget("outer")["style"] == {"padding": 0}
+        assert pm.find_widget("outer")["style"] == {"padding": 8}
         new = api.get(base + "outer").json()
         assert old["revision"] == new["revision"] and old["subtree_revision"] != new["subtree_revision"]
         body = dict(
@@ -149,6 +199,28 @@ def test_presets_and_bad_trees():
                 ]
             }
         )
+
+
+def test_section_card_title_uses_later_specific_title_after_generated_name():
+    from bi_harness.page.sections import adapt_section_cards
+
+    page = adapt_section_cards(
+        {
+            "widgets": [
+                {"id": "generic", "type": "text", "title": "Generic", "section": "02"},
+                {
+                    "id": "specific",
+                    "type": "text",
+                    "title": "Specific",
+                    "section": "02",
+                    "section_title": "收入差异分析",
+                },
+            ]
+        }
+    )
+    section = next(w for w in page["widgets"] if w.get("section_card"))
+    assert section["title"] == "收入差异分析"
+    assert [w["id"] for w in page["widgets"] if w.get("parent_id") == section["id"]] == ["generic", "specific"]
 
 
 def test_runner_scope_rechecks_live_tree_and_prevents_parent_escape(cards):

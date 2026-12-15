@@ -1,8 +1,9 @@
-"""Short-lived, loopback-only capabilities for a single enabled Skill."""
+"""Short-lived, loopback-only capabilities for sharing one enabled Skill."""
 
 from __future__ import annotations
 
 import io
+import re
 import secrets
 import time
 import zipfile
@@ -20,6 +21,72 @@ from bi_harness.core.workspace import ProjectPaths, Workspace
 from bi_harness.skills import registry
 
 TTL = 600
+_SECRET_SUFFIXES = {
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".p8",
+    ".ppk",
+    ".jks",
+    ".jceks",
+    ".keystore",
+    ".kdbx",
+    ".env",
+    ".log",
+    ".sqlite",
+    ".duckdb",
+    ".secret",
+    ".secrets",
+    ".token",
+    ".tokens",
+    ".credential",
+    ".credentials",
+}
+_SECRET_STEMS = {
+    "credential",
+    "credentials",
+    "secret",
+    "secrets",
+    "token",
+    "tokens",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "bearer_token",
+    "client_secret",
+    "private_key",
+    "service_account",
+    "serviceaccount",
+}
+_SECRET_NAMES = {
+    "credentials.json",
+    "secrets.json",
+    "mcp.json",
+    "settings.json",
+    "auth.json",
+    "oauth.json",
+    "token.json",
+    "tokens.json",
+    "api_key.json",
+    "apikey.json",
+    "api_token.json",
+    "client_secret.json",
+    "service-account.json",
+    "id_rsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "id_dsa",
+}
+_SECRET_DIRECTORIES = {"credential", "credentials", "secret", "secrets", "private_keys"}
+_SECRET_NAME_PATTERN = re.compile(
+    r"(?:^|[._-])(?:secret|secrets|credential|credentials|token|tokens|api[_-]?key|apikey|"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|"
+    r"private[_-]?key|password|passwd|id[_-](?:rsa|ecdsa|ed25519|dsa))(?:[._-]|$)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -34,6 +101,19 @@ class Link:
 
 
 _links: dict[str, Link] = {}
+
+
+def _exclude_from_share(relative: Path) -> bool:
+    """Keep files whose names or directories identify likely credentials out of shares."""
+    name = relative.name.casefold()
+    stem = relative.stem.casefold().replace("-", "_").replace(" ", "_")
+    return (
+        any(part.casefold() in _SECRET_DIRECTORIES for part in relative.parts[:-1])
+        or relative.suffix.casefold() in _SECRET_SUFFIXES
+        or name in _SECRET_NAMES
+        or stem in _SECRET_STEMS
+        or _SECRET_NAME_PATTERN.search(name) is not None
+    )
 
 
 class Selection(BaseModel):
@@ -58,30 +138,11 @@ def _archive(ws, project, skill_id):
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as z:
         for relative in registry._files(root):
-            if any(part.startswith(".") for part in relative.parts) or relative.suffix.lower() in (
-                ".pem",
-                ".key",
-                ".p12",
-                ".pfx",
-                ".env",
-                ".log",
-                ".sqlite",
-                ".duckdb",
-            ):
-                continue
-            if relative.name.lower() in (
-                "credentials.json",
-                "secrets.json",
-                "mcp.json",
-                "settings.json",
-                "id_rsa",
-                "id_ed25519",
-            ):
+            if any(part.startswith(".") for part in relative.parts) or _exclude_from_share(relative):
                 continue
             source = root / relative
             if not source.resolve().is_relative_to(root.resolve()) or "\\" in relative.as_posix():
                 raise HarnessError("技能目录包含异常路径")
-            # Stable bytes; never include install metadata or filesystem paths/timestamps.
             member = zipfile.ZipInfo(f"{item['name']}/{relative.as_posix()}")
             z.writestr(member, source.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     if archive.tell() > registry._LIMIT:
@@ -90,7 +151,7 @@ def _archive(ws, project, skill_id):
 
 
 def local_archive(ws: Workspace, url: str) -> bytes:
-    # The local installer resolves a capability directly. Never fetch arbitrary HTTP URLs.
+    """Resolve an issued capability without fetching arbitrary HTTP URLs."""
     with registry._LOCK, registry._errors():
         revoke()
         key = url.rsplit("/", 1)[-1].removesuffix(".zip")
@@ -116,7 +177,7 @@ def _port(request: Request) -> int:
     raise NotFoundError("仅限本机")
 
 
-def router(ws):
+def router(ws: Workspace):
     api = APIRouter()
 
     @api.post("/api/skills/link")
@@ -136,7 +197,8 @@ def router(ws):
             return {"url": url, "text": f"下载并安装此Skill {url}", "expires_in": TTL}
 
     @api.post("/api/skills/revoke")
-    def invalidate(body: Selection):
+    def invalidate(body: Selection, request: Request):
+        _port(request)
         revoke(body.id)
         return {"ok": True}
 

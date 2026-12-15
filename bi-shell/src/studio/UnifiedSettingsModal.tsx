@@ -5,7 +5,6 @@ import {
   IconCode,
   IconFolder,
   IconGlobe,
-  IconLayers,
   IconLayoutGrid,
   IconSettings,
   IconSparkles,
@@ -19,7 +18,6 @@ import { modes, UpdatePanel, type Mode } from './Harness';
 import { request } from './canvasStore';
 import { SettingsSkills } from './SettingsSkills';
 import { SettingsModels } from './SettingsModels';
-import { SkillLink } from './SkillLink';
 import { SettingsMcp } from './SettingsMcp';
 import './settings.css';
 
@@ -28,9 +26,8 @@ const pages = {
   llm: ['模型与服务商', IconBrain],
   general: ['权限与执行', IconCheckCircle],
   projects: ['项目与目录', IconFolder],
-  skills_mcp: ['技能', IconSparkles],
+  skills: ['技能管理', IconSparkles],
   mcp: ['MCP', IconCode],
-  agents: ['多 Agent', IconLayers],
   about: ['关于', IconGlobe],
 } as const;
 type Page = keyof typeof pages;
@@ -50,8 +47,7 @@ interface Settings {
   bihx_warning_mb: number;
   mcp_client: boolean;
   mcp_server: boolean;
-  swarm_concurrency: number;
-  swarm_limit: number;
+  default_send_mode: 'steer' | 'queue';
   default_permission_mode: Mode;
   default_editor: string;
   shared_knowledge_dir: string;
@@ -230,6 +226,13 @@ function SettingsPage({
         if (current) {
           setSettings(d.settings);
           setSaved(d.settings);
+          const sendMode = d.settings.default_send_mode === 'queue' ? 'queue' : 'steer';
+          try {
+            localStorage.setItem('bih:default-send-mode', sendMode);
+          } catch {
+            // The server setting remains authoritative if browser storage is unavailable.
+          }
+          window.dispatchEvent(new CustomEvent('bih:send-mode-changed', { detail: sendMode }));
         }
       })
       .catch((e) => {
@@ -264,9 +267,8 @@ function SettingsPage({
     if (!settings || busy) return;
     const {
       default_permission_mode,
+      default_send_mode,
       default_editor,
-      swarm_concurrency,
-      swarm_limit,
       bihx_warning_mb,
       mcp_client,
       mcp_server,
@@ -280,17 +282,6 @@ function SettingsPage({
     )
       return;
     if (
-      section === 'agents' &&
-      ![swarm_concurrency, swarm_limit].every((v) => Number.isInteger(v) && v >= 1 && v <= 32)
-    ) {
-      report('请填写 1 至 32 之间的整数。');
-      return;
-    }
-    if (section === 'agents' && swarm_limit < swarm_concurrency) {
-      report('任务总量上限不能低于最大并发数。');
-      return;
-    }
-    if (
       section === 'projects' &&
       (!Number.isInteger(bihx_warning_mb) || bihx_warning_mb < 1 || bihx_warning_mb > 4096)
     ) {
@@ -299,17 +290,23 @@ function SettingsPage({
     }
     const patch =
       section === 'general'
-        ? { default_permission_mode, default_editor }
-        : section === 'agents'
-          ? { swarm_concurrency, swarm_limit }
-          : section === 'mcp'
-            ? { mcp_client, mcp_server }
-            : { shared_knowledge_dir, bihx_warning_mb };
+        ? { default_permission_mode, default_editor, default_send_mode }
+        : section === 'mcp'
+          ? { mcp_client, mcp_server }
+          : { shared_knowledge_dir, bihx_warning_mb };
     toggle(true);
     report('');
     try {
       const d = await request<{ settings: Settings }>('/api/settings/global', 'POST', patch);
       setSaved(d.settings);
+      if (section === 'general') {
+        try {
+          localStorage.setItem('bih:default-send-mode', default_send_mode);
+        } catch {
+          // The server setting remains authoritative if browser storage is unavailable.
+        }
+        window.dispatchEvent(new CustomEvent('bih:send-mode-changed', { detail: default_send_mode }));
+      }
       report('已保存');
       onGlobalSaved?.();
     } catch (e) {
@@ -362,8 +359,9 @@ function SettingsPage({
           )}
           {section === 'layout' && <AppearancePage layout={layout} updateLayout={updateLayout} />}
           {section === 'llm' && <SettingsModels llmStatus={llmStatus} onLlmSaved={onLlmSaved} />}
-          {section === 'skills_mcp' && <SettingsSkills key={projectId} projectId={projectId} onSaved={onGlobalSaved} />}
+          {section === 'skills' && <SettingsSkills key={projectId} projectId={projectId} onSaved={onGlobalSaved} />}
           {settings && section === 'general' && (
+            <>
             <section className="pref-card">
               <h3>全局默认权限</h3>
               <small>本次会话的选择优先，其次为项目设置，最后使用全局设置。</small>
@@ -390,6 +388,30 @@ function SettingsPage({
               </label>
               {saveButton}
             </section>
+            <section className="pref-card">
+              <h3>助手工作时如何处理新消息</h3>
+              <small>Enter 使用默认方式；Cmd/Alt+Enter 临时切换一次。</small>
+              {(
+                [
+                  ['steer', '引导当前任务', '把补充要求交给当前任务，在下一轮模型交互中应用。'],
+                  ['queue', '加入发送队列', '当前任务结束后再作为独立消息发送。'],
+                ] as const
+              ).map(([key, title, description]) => (
+                <label key={key} className="pref-permission">
+                  <Radio
+                    name="default-send-mode"
+                    checked={(settings.default_send_mode || 'steer') === key}
+                    onChange={() => change({ default_send_mode: key })}
+                  />
+                  <span>
+                    {title}
+                    <small>{description}</small>
+                  </span>
+                </label>
+              ))}
+              {saveButton}
+            </section>
+            </>
           )}
           {section === 'projects' && (
             <>
@@ -443,53 +465,28 @@ function SettingsPage({
               )}
             </>
           )}
-          {settings && section === 'agents' && (
-            <section className="pref-card">
-              <h3>多 Agent 分工</h3>
-              <small>输入 /swarm 后确认分工。子任务只读，主模型负责应用更改。模型和强度在会话中分别指定。</small>
-              <label className="pref-row">
-                最大并发数
-                <input
-                  type="number"
-                  min={1}
-                  max={32}
-                  value={settings.swarm_concurrency}
-                  onChange={(e) => change({ swarm_concurrency: +e.target.value })}
-                />
-              </label>
-              <label className="pref-row">
-                任务总量上限
-                <input
-                  type="number"
-                  min={1}
-                  max={32}
-                  value={settings.swarm_limit}
-                  onChange={(e) => change({ swarm_limit: +e.target.value })}
-                />
-              </label>
-              <small>每项 1 至 32。并发会增加 API 调用次数与费用。</small>
-              {saveButton}
-            </section>
-          )}
           {settings && section === 'mcp' && (
             <>
               <section className="pref-card">
                 <label className="pref-row">
                   <span>
-                    客户端<small>允许 Harness 调用外部工具。</small>
+                    外部 MCP 客户端<small>允许 Harness 调用本页已添加并启用的外部 MCP 服务工具。</small>
                   </span>
                   <Switch checked={settings.mcp_client} onChange={(e) => change({ mcp_client: e.target.checked })} />
                 </label>
                 <label className="pref-row">
                   <span>
-                    服务端<small>允许外部客户端通过 bih mcp 操作项目。需单独启动服务。</small>
+                    BI Harness MCP 服务端<small>允许其他 Agent 连接本机 BI Harness 并操作项目；这是入站连接。</small>
                   </span>
                   <Switch checked={settings.mcp_server} onChange={(e) => change({ mcp_server: e.target.checked })} />
                 </label>
                 {saveButton}
               </section>
-              <SkillLink key={projectId} projectId={projectId} />
-              <SettingsMcp key={String(saved?.mcp_client)} enabled={!!saved?.mcp_client} />
+              <SettingsMcp
+                key={`${String(saved?.mcp_client)}:${projectId || 'user'}`}
+                enabled={!!saved?.mcp_client}
+                projectId={projectId}
+              />
             </>
           )}
           {section === 'about' && (

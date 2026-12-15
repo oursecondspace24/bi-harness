@@ -210,7 +210,10 @@ def capture(d, meta, ids):
 
 def _original(d, meta, entry):
     sid = entry["source_id"]
-    return _cache(d, sid, meta["originals"][sid], Path(entry["filename"]).suffix.lower())
+    digest = meta.get("originals", {}).get(sid)
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise HarnessError(f"{entry['filename']} 的原文件副本不可用，请重新导入")
+    return _cache(d, sid, digest, Path(entry["filename"]).suffix.lower())
 
 
 def import_spec(d, meta, row):
@@ -307,6 +310,8 @@ def read_package(d, meta, previous, read, extract):
             if order in rows:
                 raise HarnessError("外部表重复绑定")
             rows[order] = {"source": path, "filename": filename, "source_id": sid, **{k: spec.get(k) for k in _FIELDS}}
+    if any(set(rows) != set(range(len(rows))) for rows in files.values()):
+        raise HarnessError("外部表追加顺序必须从 0 连续排列")
     meta.update(
         files={n: [rows[i] for i in range(len(rows))] for n, rows in files.items()},
         modes=modes,
@@ -341,8 +346,14 @@ def status(ws, d):
         entry["available"] = tables <= set(meta.get("dataset_hashes", {}))
         entry["snapshot_bytes"] = sum(sizes.get(n, 0) for n in tables)
         if entry["mode"] == "file":
-            original = _original(d, meta, entry)
-            entry["original_bytes"] = original.stat().st_size if original.exists() else 0
+            try:
+                original = _original(d, meta, entry)
+            except HarnessError:
+                entry["original_bytes"] = 0
+                entry["original_available"] = False
+            else:
+                entry["original_bytes"] = original.stat().st_size if original.is_file() else 0
+                entry["original_available"] = original.is_file()
             estimate += entry["original_bytes"]
     return {
         "sources": list(sources.values()),

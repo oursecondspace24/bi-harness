@@ -41,7 +41,8 @@ def test_default_project_only_when_needed_and_clean_restart(studio, isolated_wor
     assert Path(initial["default_root"]) == folder and folder.is_dir()
     assert initial["ui_state"]["left_open"] and not initial["ui_state"]["right_open"]
     assert not initial["ui_state"]["preview_open"]
-    assert not any(load_global_settings()[key] for key in ("mcp_client", "mcp_server"))
+    settings = load_global_settings()
+    assert not settings["mcp_client"] and not settings["mcp_server"]
     for _ in range(2):
         start = client.get(base + "/overview?session_id=new").json()
         assert not start["sessions"] and not start["documents"] and not start["relations"]
@@ -133,7 +134,7 @@ def test_user_owned_database_reads_only_selected_file(studio):
     assert not (root / ".bih").exists()
 
 
-def test_claude_preset_and_manual_selected_independently(studio, isolated_workspace):
+def test_claude_api_is_imported_into_local_config(studio, isolated_workspace):
     client, _ = studio
     assert client.get("/api/llm/providers").json()["providers"] == []
     assert not client.get("/api/llm/config").json()["configured"]
@@ -148,7 +149,14 @@ def test_claude_preset_and_manual_selected_independently(studio, isolated_worksp
             }
         )
     )
-    assert client.get("/api/llm/config").json()["model"] == "claude-sonnet-4-6"
+    status = client.get("/api/llm/config").json()
+    assert status["model"] == "claude-sonnet-4-6" and status["mode"] == "manual"
+    assert status["active_source"] == "manual" and "claude_code" not in status
+    saved = llm_config.load_saved_llm_settings(isolated_workspace)
+    assert saved["base_url"] == "http://local.test"
+    assert saved["api_key"] == "synthetic-local"
+    assert saved["model"] == "claude-sonnet-4-6"
+    assert [p["id"] for p in client.get("/api/llm/providers").json()["providers"]] == ["manual"]
     manual = {
         "mode": "manual",
         "model": "gpt-5.4",
@@ -156,25 +164,26 @@ def test_claude_preset_and_manual_selected_independently(studio, isolated_worksp
         "api_key": "synthetic-manual",
         "protocol": "openai",
     }
-    client.post("/api/llm/config", json=manual)
-    settings = client.post("/api/llm/config", json={"mode": "claude_code", "model": "claude-opus-4-6"})
-    assert "synthetic-" not in settings.text
-    assert settings.json()["manual"]["model"] == "gpt-5.4"
-    assert settings.json()["claude_code"]["selected_protocol"] == "anthropic"
-    assert settings.json()["model"] == "claude-opus-4-6"
-    assert client.post("/api/llm/config", json={"mode": "manual"}).json()["model"] == "gpt-5.4"
-    local = llm_config.resolve_effective_llm_config(isolated_workspace, {"provider_id": "claude"})
-    assert local.model == "claude-opus-4-6" and local.protocol == "anthropic"
-    prefs = client.post(
-        "/api/llm/config", json={"mode": "claude_code", "protocol": "openai", "model": "gpt-5.2"}
-    ).json()
-    assert prefs["manual"]["model"] == "gpt-5.4" and prefs["model"] == "gpt-5.2"
-    providers = client.get("/api/llm/providers").json()["providers"]
-    assert providers[0]["id"] == "claude" and providers[0]["protocol"] == "openai"
-    assert providers[0]["efforts"]["gpt-5.2"][-1] == "xhigh"
-    assert llm_config.resolve_effective_llm_config(isolated_workspace, {"provider_id": "claude"}).protocol == "openai"
+    updated = client.post("/api/llm/config", json=manual).json()
+    assert updated["model"] == "gpt-5.4"
+    assert "synthetic-local" not in str(updated)
+    assert llm_config.resolve_effective_llm_config(isolated_workspace, {"provider_id": "manual"}).model == "gpt-5.4"
+    assert client.post("/api/llm/config/import-claude-code").status_code in (404, 405)
+    assert llm_config.load_saved_llm_settings(isolated_workspace)["base_url"] == "http://manual.test/v1"
     llm_config.CLAUDE_SETTINGS_PATH.unlink()
-    assert not llm_config.resolve_effective_llm_config(isolated_workspace, {"provider_id": "claude"})
+    assert llm_config.resolve_effective_llm_config(isolated_workspace, {"provider_id": "manual"}).model == "gpt-5.4"
+
+
+def test_mcp_connection_config_is_copyable_but_disabled_by_default(studio, isolated_workspace):
+    client, _ = studio
+    response = client.get("/api/mcp/connection-config")
+    assert response.is_success
+    config = response.json()
+    assert not config["enabled"]
+    assert config["command"] and config["args"] and config["env"]["BIH_WORKSPACE"] == str(isolated_workspace.root)
+    assert set(config["env"]) == {"BIH_WORKSPACE", "BIH_DATA_DIR", "BIH_HOME"}
+    assert client.post("/api/settings/global", json={"mcp_server": True}).is_success
+    assert client.get("/api/mcp/connection-config").json()["enabled"]
 
 
 def test_failed_implicit_draft_is_not_published(studio, isolated_workspace):
@@ -269,7 +278,11 @@ async def test_gap_starts_unbound_and_reuses_one_draft(studio, isolated_workspac
     assert board["title"] == "差异分析" and board["dirty"] and not board["path"]
     assert Journal(p, "first").view()["meta"]["document_id"] == did
     assert not Journal(p, "second").view()["meta"]["document_id"]
-    [widget] = PageManager(ws, documents.document(p, did)).inspect_page()["page"]["widgets"]
+    widget = next(
+        w
+        for w in PageManager(ws, documents.document(p, did)).inspect_page()["page"]["widgets"]
+        if w["type"] == "data_table"
+    )
     assert widget["id"].startswith("w_") and widget["query"]["view"] == "mart_gap"
     assert not p.duckdb_path.exists() and not list(p.root.glob("*.bihx"))
 

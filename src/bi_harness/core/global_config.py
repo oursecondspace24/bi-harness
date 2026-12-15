@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -16,14 +17,15 @@ DEFAULT_GLOBAL_SETTINGS: dict[str, Any] = {
     "shared_knowledge_dir": "",
     "default_project_dir": "",
     "default_permission_mode": "strict",
+    "default_send_mode": "steer",
     "mcp_client": False,
     "mcp_server": False,
     "external_skills": True,
     "bihx_warning_mb": 200,
-    "swarm_concurrency": 3,
-    "swarm_limit": 8,
     "default_editor": "code",  # code | cursor | system
 }
+
+_CONTEXT_WINDOWS_LOCK = threading.RLock()
 
 
 def get_bih_home() -> Path:
@@ -80,11 +82,10 @@ def save_global_settings(patch: dict[str, Any]) -> dict[str, Any]:
     for name in ("mcp_client", "mcp_server", "external_skills"):
         if isinstance(patch.get(name), bool):
             cur[name] = patch[name]
+    if patch.get("default_send_mode") in ("steer", "queue"):
+        cur["default_send_mode"] = patch["default_send_mode"]
     if type(patch.get("bihx_warning_mb")) is int:
         cur["bihx_warning_mb"] = min(4096, max(1, patch["bihx_warning_mb"]))
-    for name in ("swarm_concurrency", "swarm_limit"):
-        if isinstance(patch.get(name), int):
-            cur[name] = min(32, max(1, patch[name]))
     if "default_permission_mode" in patch:
         mode = str(patch["default_permission_mode"] or "").strip()
         if mode in ("strict", "auto_write", "full"):
@@ -232,7 +233,7 @@ def load_mcp_servers(*, mask_secrets: bool = False) -> dict[str, dict[str, Any]]
             "command": str(cfg.get("command") or "").strip(),
             "args": [str(a) for a in (cfg.get("args") or [])],
             "env": _mask_env(cfg.get("env")) if mask_secrets else dict(cfg.get("env") or {}),
-            "enabled": bool(cfg.get("enabled", True)),
+            "enabled": bool(cfg.get("enabled", False)),
             "source": str(cfg.get("source") or "manual"),
         }
         if entry["command"]:
@@ -263,7 +264,7 @@ def save_mcp_servers(servers: dict[str, dict[str, Any]]) -> dict[str, dict[str, 
             "command": cmd,
             "args": [str(a) for a in (cfg.get("args") or [])],
             "env": merged_env,
-            "enabled": bool(cfg.get("enabled", True)),
+            "enabled": bool(cfg.get("enabled", False)),
             "source": str(cfg.get("source") or existing.get(name, {}).get("source") or "manual"),
         }
     fp = _mcp_file()
@@ -275,51 +276,51 @@ def save_mcp_servers(servers: dict[str, dict[str, Any]]) -> dict[str, dict[str, 
     return load_mcp_servers(mask_secrets=True)
 
 
-def import_local_cli_mcp_servers() -> dict[str, Any]:
-    """Import stdio MCP servers from ~/.claude.json and ~/.codex/config.toml into ~/.bi-harness/mcp.json."""
-    current = load_mcp_servers(mask_secrets=False)
-    imported: list[str] = []
+def _model_context_windows_file() -> Path:
+    return get_bih_home() / "model_context_windows.json"
 
-    # 1. Claude Code (~/.claude.json -> mcpServers)
-    claude_json = Path.home() / ".claude.json"
-    if claude_json.exists():
+
+def load_model_context_windows() -> dict[str, int]:
+    """Load provider::model context window overrides from user-local config."""
+    fp = _model_context_windows_file()
+    if not fp.is_file():
+        return {}
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    overrides = raw.get("overrides", {}) if isinstance(raw, dict) else {}
+    if not isinstance(overrides, dict):
+        return {}
+    clean: dict[str, int] = {}
+    for ref, tokens in overrides.items():
+        if (
+            isinstance(ref, str)
+            and "::" in ref
+            and ref.partition("::")[0].strip()
+            and ref.partition("::")[2].strip()
+            and type(tokens) is int
+            and tokens > 0
+        ):
+            clean[ref] = tokens
+    return clean
+
+
+def save_model_context_window(ref: str, tokens: int | None) -> dict[str, int]:
+    """Persist one provider::model override, or remove it when tokens is None."""
+    with _CONTEXT_WINDOWS_LOCK:
+        overrides = load_model_context_windows()
+        if tokens is None:
+            overrides.pop(ref, None)
+        else:
+            overrides[ref] = tokens
+        fp = _model_context_windows_file()
+        replace_json(fp, {"overrides": overrides})
         try:
-            raw = json.loads(claude_json.read_text(encoding="utf-8"))
-            for name, cfg in (raw.get("mcpServers") or {}).items():
-                if isinstance(cfg, dict) and cfg.get("command") and name not in current:
-                    current[str(name)] = {
-                        "command": str(cfg["command"]),
-                        "args": [str(a) for a in (cfg.get("args") or [])],
-                        "env": {str(k): str(v) for k, v in (cfg.get("env") or {}).items()},
-                        "enabled": True,
-                        "source": "claude_code",
-                    }
-                    imported.append(str(name))
-        except Exception:
+            os.chmod(fp, 0o600)
+        except OSError:
             pass
-
-    # 2. Codex (~/.codex/config.toml -> mcp_servers)
-    codex_toml = Path.home() / ".codex" / "config.toml"
-    if codex_toml.exists():
-        try:
-            import tomllib
-
-            cx = tomllib.loads(codex_toml.read_text(encoding="utf-8"))
-            for name, cfg in (cx.get("mcp_servers") or {}).items():
-                if isinstance(cfg, dict) and cfg.get("command") and name not in current:
-                    current[str(name)] = {
-                        "command": str(cfg["command"]),
-                        "args": [str(a) for a in (cfg.get("args") or [])],
-                        "env": {str(k): str(v) for k, v in (cfg.get("env") or {}).items()},
-                        "enabled": True,
-                        "source": "codex",
-                    }
-                    imported.append(str(name))
-        except Exception:
-            pass
-
-    saved = save_mcp_servers(current)
-    return {"imported": imported, "count": len(saved), "servers": saved}
+        return overrides
 
 
 # --- Persistent IDE Layout State (~/.bi-harness/ui_state.json) ---

@@ -134,7 +134,13 @@ test('409 keeps existing board and exposes the rejected draft', async () => {
   expect(get().conflict?.draft).toMatchObject({ patch: { title: '草稿' } });
 });
 
-test('IME enter never submits; mention persists and a failed launch keeps the draft', async () => {
+test('IME enter never submits; a file mention persists after a failed launch', async () => {
+  http.mockImplementation(async (url) => {
+    if (url.startsWith('/api/projects/p/mentions?'))
+      return ok({ paths: [{ kind: 'file', name: '收入.csv', path: 'data/收入.csv' }] });
+    if (url === '/api/projects/p/agent/start') return ok({ message: '无法启动' }, 400);
+    throw new Error(`Unexpected request: ${url}`);
+  });
   const noop = () => {};
   render(
     <StreamingChatPanel
@@ -156,18 +162,22 @@ test('IME enter never submits; mention persists and a failed launch keeps the dr
   fireEvent.change(input, { target: { value: '@收' } });
   fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
   expect(get().target).toBeNull();
+  const suggestion = await screen.findByRole('option', { name: /收入\.csv/ });
+  expect(suggestion).toBeTruthy();
+  expect(http.mock.calls.some(([url]) => url === '/api/projects/p/agent/start')).toBe(false);
   fireEvent.keyDown(input, { key: 'Enter' });
-  expect(get().target).toBe('a');
+  expect(get().target).toBeNull();
   expect(input.value).toBe('');
+  expect(screen.getByLabelText('移除引用 data/收入.csv')).toBeTruthy();
   fireEvent.change(input, { target: { value: '换标题' } });
   fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
-  expect(http).not.toHaveBeenCalled();
-  http.mockResolvedValueOnce(ok({ message: '无法启动' }, 400));
   fireEvent.keyDown(input, { key: 'Enter' });
   await screen.findByText('无法启动');
   expect(input.value).toBe('换标题');
-  expect(JSON.parse(String(http.mock.calls[0][1]?.body))).toMatchObject({ target_widget_id: 'a', revision: '1' });
-  fireEvent.click(screen.getByTitle('解除引用'));
+  expect(screen.getByLabelText('移除引用 data/收入.csv')).toBeTruthy();
+  expect(
+    JSON.parse(String(http.mock.calls.find(([url]) => url === '/api/projects/p/agent/start')?.[1]?.body)),
+  ).toMatchObject({ file_refs: ['data/收入.csv'], message: '换标题' });
   expect(get().target).toBeNull();
 });
 

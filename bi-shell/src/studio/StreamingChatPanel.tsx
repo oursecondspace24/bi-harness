@@ -12,8 +12,8 @@ import {
   IconLayoutGrid,
   IconFilePlus,
 } from '../components/Icons';
-import { Combobox, Dropdown } from '../components/ui';
-import { ComposerPicker, EffortSlider, modelLabel, type ModelChoice } from './ComposerPicker';
+import { AnchoredPanel, Checkbox, Dialog, Dropdown, Radio } from '../components/ui';
+import { ComposerPicker, modelLabel, type ModelChoice } from './ComposerPicker';
 import './composer.css';
 import { authorizePreview, runPreview, endPreview, usePreviewChat, type Attachment } from './PreviewBridge';
 
@@ -94,7 +94,10 @@ type WithdrawnContext = {
 };
 const withdrawing = new Set<string>();
 const withdrawalEvent = 'bih:queue-withdrawal';
-const modelNotice = '尚未配置模型。请先添加 API 服务商或选择本地 API，草稿已保留。';
+const sendModeChangedEvent = 'bih:send-mode-changed';
+const contextWindowChangedEvent = 'bih:context-window-updated';
+type SendMode = 'steer' | 'queue';
+const modelNotice = '尚未配置模型。请先填写默认 API 或添加服务商，草稿已保留。';
 function priorContexts(key: string): WithdrawnContext[] {
   try {
     const data = JSON.parse(sessionStorage.getItem(key + ':withdrawn') || '[]');
@@ -128,35 +131,41 @@ function changedContext(
     const old = record.options;
     if (!old) continue;
     if (old.planner && old.planner !== model) changed.add('主模型');
-    if (old.orchestrate !== undefined && old.orchestrate !== !!session?.orchestrate) changed.add('编排');
-    if ((old.executor || '') !== (session?.executor || '') || (old.worker || '') !== (session?.worker || ''))
-      changed.add('执行或子任务模型');
-    if (
-      (['effort', 'executor_effort', 'worker_effort'] as const).some(
-        (field) => (old[field] || 'default') !== (session?.[field] || 'default'),
-      )
-    )
-      changed.add('思考强度');
+    if ((old.effort || 'default') !== (session?.effort || 'default')) changed.add('思考强度');
   }
   return [...changed].join('、');
 }
 
 const SLASH_COMMANDS = [
-  ...Object.entries({
-    swarm: '确认分工后并行执行',
-    skills: '已安装技能',
-    models: '模型与服务商',
-    tasks: '查看任务',
-  }).map(([cmd, desc]) => ({ cmd: '/' + cmd, label: '/' + cmd, desc })),
-  { cmd: '/plan', label: '/plan', desc: '只读分析并生成实施计划卡，批准后再修改' },
-  { cmd: '/grill-me', label: '/grill-me', desc: '逐题点选交互式对齐口径与设计决策' },
-  { cmd: '/goal', label: '/goal', desc: '高步数（25 步）自主闭环执行并自我核验' },
-  { cmd: '/btw', label: '/btw', desc: '不污染主上下文、不中断任务的旁路快问' },
-  { cmd: '/compact', label: '/compact', desc: '摘要压缩早期对话并归档原文释放上下文' },
+  { cmd: '/plan', label: '/plan', desc: '先生成实施计划，批准后再修改', origin: '内置' },
+  { cmd: '/grill-me', label: '/grill-me', desc: '逐题确认需求和设计选择', origin: '内置' },
+  { cmd: '/goal', label: '/goal', desc: '自主执行并检查结果', origin: '内置' },
+  { cmd: '/btw', label: '/btw', desc: '不中断当前任务的旁路快问', origin: '内置' },
+  { cmd: '/compact', label: '/compact', desc: '摘要早期对话，释放上下文', origin: '内置' },
+  { cmd: '/skills', label: '/skills', desc: '列出当前可用技能', origin: '内置' },
+  { cmd: '/models', label: '/models', desc: '打开模型与服务商设置', origin: '内置' },
+  { cmd: '/tasks', label: '/tasks', desc: '查看后台任务', origin: '内置' },
 ];
+const INLINE_SLASH_COMMANDS = new Set(['/plan', '/grill-me', '/goal']);
+
+function followsUriScheme(prefix: string) {
+  return /(?:^|\b)(?:https?|ftp|file|mailto):$/i.test(prefix);
+}
+
+function slashRangeAt(input: string, cursor: number) {
+  const caret = Math.max(0, Math.min(cursor, input.length));
+  const before = input.slice(0, caret);
+  const match = /(^|[\s([{,，:：;；!?！？])\/([a-z\d_-]*)$/i.exec(before);
+  if (!match) return null;
+  const start = caret - match[2].length - 1;
+  if (followsUriScheme(input.slice(0, start))) return null;
+  let end = caret;
+  while (end < input.length && /[a-z\d_-]/i.test(input[end])) end++;
+  return { start, end, query: input.slice(start + 1, end).toLowerCase() };
+}
 
 interface StreamingChatPanelProps {
-  skills?: { name: string; title?: string; description?: string }[];
+  skills?: { name: string; title?: string; description?: string; scope?: string }[];
   contextBar?: ReactNode;
   onOpenFiles?: () => void;
   onOpenBoard?: () => void;
@@ -199,12 +208,17 @@ function ContextRing({
   onCompactClick: () => void;
 }) {
   const pct = Math.max(0, Math.min(100, usage?.usage_pct ?? 4));
+  const compactTokens = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n.toLocaleString());
+  const estimated = usage?.max_tokens_source !== 'override';
+  const visibleUsage = usage
+    ? `${Math.round(pct)}% · ${estimated ? '≈' : ''}${compactTokens(usage.used_tokens)}/${compactTokens(usage.max_tokens)}`
+    : '上下文';
   const r = 7;
   const c = 2 * Math.PI * r;
   const dash = c - (pct / 100) * c;
   const strokeColor = pct >= 75 ? '#c2410c' : pct >= 50 ? '#b45309' : '#52525b';
   const titleText = usage
-    ? `上下文占用 ${pct.toFixed(1)}%（约 ${usage.used_tokens.toLocaleString()} / ${usage.max_tokens.toLocaleString()} tokens · 满 ${usage.auto_compact_threshold}% 自动压缩）。点击立即 /compact`
+    ? `上下文占用约 ${pct.toFixed(1)}%（${usage.used_tokens.toLocaleString()} / ${usage.max_tokens.toLocaleString()} tokens；${estimated ? '窗口容量按模型名称估算' : '窗口容量为手动配置'}，使用量为估算 · 满 ${usage.auto_compact_threshold}% 自动压缩）。点击立即 /compact`
     : '上下文窗口占比（点击手动 /compact 压缩）';
 
   return (
@@ -212,7 +226,11 @@ function ContextRing({
       type="button"
       className="cdx-ctx-ring-btn"
       title={titleText}
-      aria-label={`上下文占比 ${pct.toFixed(0)}%，点击压缩`}
+      aria-label={
+        usage
+          ? `上下文窗口：约占用 ${pct.toFixed(0)}%，${usage.used_tokens.toLocaleString()} / ${usage.max_tokens.toLocaleString()} tokens，${estimated ? '窗口容量估算' : '窗口容量已配置'}；点击压缩`
+          : '上下文窗口占比尚未计算；点击压缩'
+      }
       disabled={busy}
       onClick={onCompactClick}
     >
@@ -231,6 +249,7 @@ function ContextRing({
           transform="rotate(-90 9 9)"
         />
       </svg>
+      <span className="cdx-ctx-label">{visibleUsage}</span>
     </button>
   );
 }
@@ -273,6 +292,30 @@ export function StreamingChatPanel({
   const draftKey = `bih:draft:${projectId}:${sid}`;
   const previousDraft = useRef(draftKey);
   const [input, setInput] = useState(() => sessionStorage.getItem(draftKey) || '');
+  const [sendMode, setSendMode] = useState<SendMode>(() => {
+    try {
+      return localStorage.getItem('bih:default-send-mode') === 'queue' ? 'queue' : 'steer';
+    } catch {
+      return 'steer';
+    }
+  });
+  const [busyQueueActions, setBusyQueueActions] = useState(() => new Set<string>());
+  useEffect(() => {
+    const onModeChanged = (event: Event) => {
+      const mode = (event as CustomEvent).detail === 'queue' ? 'queue' : 'steer';
+      setSendMode(mode);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === 'bih:default-send-mode')
+        setSendMode(event.newValue === 'queue' ? 'queue' : 'steer');
+    };
+    window.addEventListener(sendModeChangedEvent, onModeChanged);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(sendModeChangedEvent, onModeChanged);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
   useEffect(() => {
     if (previousDraft.current !== draftKey) {
       if (previousDraft.current.endsWith(':new')) {
@@ -284,15 +327,6 @@ export function StreamingChatPanel({
     if (input) sessionStorage.setItem(draftKey, input);
     else sessionStorage.removeItem(draftKey);
   }, [draftKey, input]);
-  const [swarm, setSwarm] = useState<{
-    prompt_id: string;
-    tasks: { role: string; model: string; task: string; effort?: string }[];
-    models: string[];
-    parallel: number;
-  }>();
-  const [workers, setWorkers] = useState<
-    Record<string, { worker: string; state: string; model: string; message?: string }>
-  >({});
   const [starting, setStarting] = useState(false);
   const [withdrawn, setWithdrawn] = useState(() => priorContexts(draftKey));
   const [busyWithdrawals, setBusyWithdrawals] = useState(() => new Set(withdrawing));
@@ -300,12 +334,13 @@ export function StreamingChatPanel({
   const needsModel = llmStatus?.configured === false && availableModels.length === 0;
   const live = useRef({ session, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished });
   live.current = { session, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished };
-  const { widgets, target, editor, moveCursor, key, popup, fileRefs, setFileRefs } = useMentions(
+  const { target, editor, cursor, moveCursor, key, popup, fileRefs, setFileRefs } = useMentions(
     projectId,
     input,
     setInput,
     draftKey,
   );
+  const widgets = useCanvas((state) => state.page?.widgets);
   const alive = useRef(false);
   const ended = useRef<string | null>(null);
   const seq = useRef(0);
@@ -329,11 +364,34 @@ export function StreamingChatPanel({
   const [pendingGrill, setPendingGrill] = useState<GrillPromptView | null>(null);
   const [grillCustomText, setGrillCustomText] = useState('');
   const [grillMultiSel, setGrillMultiSel] = useState<string[]>([]);
+  const [grillSubmitting, setGrillSubmitting] = useState(false);
   const [pendingPlan, setPendingPlan] = useState<PlanPromptView | null>(null);
   const [planFeedback, setPlanFeedback] = useState('');
   const [goalItems, setGoalItems] = useState<GoalChecklistItem[]>([]);
   const [btwCards, setBtwCards] = useState<BtwCardView[]>([]);
   const [liveUsage, setLiveUsage] = useState<ContextUsage | null>(contextUsage);
+  useEffect(() => {
+    let controller: AbortController | undefined;
+    const onChanged = () => {
+      controller?.abort();
+      controller = new AbortController();
+      void request<{ usage: ContextUsage }>(
+        path(projectId) + '/chat/usage?' + sessionQuery,
+        'GET',
+        undefined,
+        controller.signal,
+      )
+        .then((data) => {
+          if (alive.current && data.usage) setLiveUsage(data.usage);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener(contextWindowChangedEvent, onChanged);
+    return () => {
+      controller?.abort();
+      window.removeEventListener(contextWindowChangedEvent, onChanged);
+    };
+  }, [projectId, sessionQuery]);
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
   const [compacting, setCompacting] = useState(false);
   const [liveCanvasBadge, setLiveCanvasBadge] = useState<string | null>(null);
@@ -354,6 +412,8 @@ export function StreamingChatPanel({
   usePreviewChat(projectId, sid, documentId, attachImage);
   useEffect(() => setAttachments((prev) => prev.filter((img) => !img.card)), [documentId]);
   const [slashIdx, setSlashIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const composerRef = useRef<HTMLDivElement>(null);
 
   // A withdrawal can finish after the composer unmounts. Commit it to the
   // original session's draft, then notify only the matching mounted composer.
@@ -400,6 +460,29 @@ export function StreamingChatPanel({
     } finally {
       withdrawing.delete(token);
       window.dispatchEvent(new CustomEvent(withdrawalEvent, { detail: { key: draftKey, id: q.id, error } }));
+    }
+  }
+
+  async function sendQueuedNow(q: HarnessOverview['queued'][number]) {
+    const token = draftKey + ':' + q.id;
+    if (withdrawing.has(token) || busyQueueActions.has(q.id)) return;
+    setBusyQueueActions((prev) => new Set(prev).add(q.id));
+    try {
+      await request(
+        path(projectId) + '/sessions/' + sid + '/queue/' + q.id + '/send-now',
+        'POST',
+        {},
+      );
+      setCompactNotice('已将这条消息设为优先发送。');
+      onTurnFinished();
+    } catch (e) {
+      setCompactNotice(`直接发送失败：${String(e)}`);
+    } finally {
+      setBusyQueueActions((prev) => {
+        const next = new Set(prev);
+        next.delete(q.id);
+        return next;
+      });
     }
   }
 
@@ -483,7 +566,6 @@ export function StreamingChatPanel({
       if (lastJob.current !== jobId) {
         lastJob.current = jobId;
         seq.current = 0;
-        setSwarm(undefined);
         setLiveAssistantText('');
         setLiveTools([]);
         setPendingApproval(null);
@@ -544,14 +626,6 @@ export function StreamingChatPanel({
               if (ev.adopted !== false) live.current.onBoard?.(String(ev.document_id));
               continue;
             }
-            if (et === 'swarm_plan') {
-              setSwarm(ev as unknown as NonNullable<typeof swarm>);
-              continue;
-            }
-            if (et === 'worker') {
-              setWorkers((w) => ({ ...w, [String(ev.child_id)]: ev as unknown as (typeof w)[string] }));
-              continue;
-            }
             if (et === 'status') {
               setStatusLine(String(ev.message || ''));
             } else if (et === 'effort_fallback') {
@@ -605,10 +679,13 @@ export function StreamingChatPanel({
               setPlanFeedback('');
               setStatusLine('计划已生成，等待你批准执行 (/plan)...');
             } else if (et === 'user_prompt_resolved') {
-              setSwarm(undefined);
               setPendingGrill(null);
               setPendingPlan(null);
               setStatusLine('收到回复，继续执行...');
+            } else if (et === 'steering_applied') {
+              setStatusLine('已应用补充要求，继续执行…');
+            } else if (et === 'steering_deferred') {
+              setStatusLine('补充要求已保存到会话，将在下一次发送时带上。');
             } else if (et === 'goal_checklist') {
               setGoalItems((ev.items as GoalChecklistItem[]) || []);
             } else if (et === 'tool_result') {
@@ -635,7 +712,6 @@ export function StreamingChatPanel({
               endPreview(jobId);
               setStatusLine(null);
               ended.current = jobId;
-              setSwarm(undefined);
               setStreaming(false);
               setPendingApproval(null);
               setPendingGrill(null);
@@ -684,17 +760,88 @@ export function StreamingChatPanel({
       void attachToJobStream(projectId, lastJob.current);
   }, [activeJob?.job_id, activeJob?.status, projectId, attempt, sid]);
 
-  const slashSuggestions = useMemo(() => {
-    const t = input.trimStart();
-    if (!t.startsWith('/') || t.includes(' ')) return [];
-    const q = t.toLowerCase();
+  const slashChoices = useMemo(() => {
     const extras = skills
-      .map((s) => ({ cmd: '/' + s.name, label: '/' + s.name, desc: s.title || s.description || '项目技能' }))
+      .map((s) => ({
+        cmd: '/' + s.name,
+        label: '/' + s.name,
+        desc: s.title || s.description || '技能',
+        origin: s.scope === 'builtin' ? '内置' : '本地',
+      }))
       .filter((s) => !SLASH_COMMANDS.some((c) => c.cmd === s.cmd));
-    return [...SLASH_COMMANDS, ...extras].filter(
-      (c) => c.cmd.toLowerCase().startsWith(q) || c.desc.toLowerCase().includes(q.slice(1)),
-    );
-  }, [input, skills]);
+    return [...SLASH_COMMANDS, ...extras];
+  }, [skills]);
+  const slashRange = slashRangeAt(input, cursor);
+  const inlineSlashChoices = useMemo(
+    () => slashChoices.filter((choice) => INLINE_SLASH_COMMANDS.has(choice.cmd)),
+    [slashChoices],
+  );
+  const slashAtPromptStart = !!slashRange && !input.slice(0, slashRange.start).trim();
+  const visibleSlashChoices = slashAtPromptStart ? slashChoices : inlineSlashChoices;
+  const slashSuggestions = useMemo(
+    () =>
+      slashRange
+        ? visibleSlashChoices.filter(
+            (choice) =>
+              choice.cmd.toLowerCase().startsWith('/' + slashRange.query) ||
+              choice.desc.toLowerCase().includes(slashRange.query),
+          )
+        : [],
+    [visibleSlashChoices, slashRange?.query],
+  );
+  const slashMenuOpen = !popup && !slashDismissed && !!slashRange && slashSuggestions.length > 0;
+  const knownSlashCommands = useMemo(
+    () => new Set(slashChoices.map((choice) => choice.cmd.toLowerCase())),
+    [slashChoices],
+  );
+  const isSlashCommandAllowedAt = useCallback((cmd: string, start: number) => {
+    const normalized = cmd.toLowerCase();
+    if (!knownSlashCommands.has(normalized) || followsUriScheme(input.slice(0, start))) return false;
+    if (INLINE_SLASH_COMMANDS.has(normalized)) return true;
+    return !input.slice(0, start).trim();
+  }, [input, knownSlashCommands]);
+  const commandTokens = useMemo(() => {
+    const tokens: Array<{ cmd: string; start: number }> = [];
+    const pattern = /(^|[\s([{,，:：;；!?！？])(\/[a-z\d_-]+)(?=$|[\s)\]},.!?:：;；!?！？])/gi;
+    for (const match of input.matchAll(pattern)) {
+      const cmd = match[2].toLowerCase();
+      const start = match.index! + match[1].length;
+      if (isSlashCommandAllowedAt(cmd, start)) tokens.push({ cmd: match[2], start });
+    }
+    return tokens;
+  }, [input, isSlashCommandAllowedAt]);
+  function chooseSlashCommand(cmd: string) {
+    if (!slashRange) return;
+    const next = input.slice(0, slashRange.start) + cmd + ' ' + input.slice(slashRange.end);
+    const caret = slashRange.start + cmd.length + 1;
+    setInput(next);
+    moveCursor(caret);
+    setSlashIdx(0);
+    setSlashDismissed(true);
+    editor.current?.focus();
+    requestAnimationFrame(() => editor.current?.setSelectionRange(caret, caret));
+  }
+
+  function deleteSlashCommandAtCaret(textarea: HTMLTextAreaElement) {
+    const caret = textarea.selectionStart;
+    if (caret !== textarea.selectionEnd) return false;
+    const hasTrailingSpace = input[caret - 1] === ' ';
+    const tokenEnd = hasTrailingSpace ? caret - 1 : caret;
+    const before = input.slice(0, tokenEnd);
+    const match = /(^|[\s([{,，:：;；!?！？])(\/[a-z\d_-]+)$/i.exec(before);
+    if (!match) return false;
+    const start = tokenEnd - match[2].length;
+    if (!isSlashCommandAllowedAt(match[2], start)) return false;
+    const next = input.slice(0, start) + input.slice(caret);
+    setInput(next);
+    moveCursor(start);
+    setSlashDismissed(false);
+    requestAnimationFrame(() => {
+      textarea.focus();
+      textarea.setSelectionRange(start, start);
+    });
+    return true;
+  }
 
   const handleUploadImageFile = async (file: File) => {
     const fd = new FormData();
@@ -787,7 +934,7 @@ export function StreamingChatPanel({
   };
 
   const waitingForSettings = useRef(false);
-  const handleSend = async () => {
+  const handleSend = async (requestedMode: SendMode = sendMode) => {
     const text = input.trim();
     if (!text || starting || waitingForSettings.current) return;
     if (!['/models', '/skills', '/tasks'].includes(text) && requireModel()) return;
@@ -848,7 +995,7 @@ export function StreamingChatPanel({
       return;
     }
     if (/(^|\s)@[^@\n]*$/u.test(text)) {
-      setCompactNotice('请从 @ 列表选择组件、文件或目录，或删除未完成的引用。');
+      setCompactNotice('请从 @ 列表选择文件或目录，或删除未完成的引用。');
       return;
     }
     const latest = live.current;
@@ -883,8 +1030,6 @@ export function StreamingChatPanel({
       target_widget_id: target?.id,
       revision: target ? useCanvas.getState().revisions[target.id] : undefined,
       effort: latest.session?.effort,
-      executor_effort: latest.session?.executor_effort,
-      worker_effort: latest.session?.worker_effort,
     };
     const clearSent = () => {
       if (withdrawn.length) clearWithdrawal();
@@ -893,8 +1038,35 @@ export function StreamingChatPanel({
       if (target && useCanvas.getState().target === target.id) setCanvas({ target: null });
     };
     if (streaming && !starting) {
-      if (attachedImageIds.length) {
-        setCompactNotice('排队暂不支持图片，请移除附件或等待当前任务结束');
+      if (requestedMode === 'steer' && attachedImageIds.length) {
+        setCompactNotice('引导当前任务暂不支持图片附件，请移除图片后再引导。');
+        return;
+      }
+      const modeToken = commandTokens.find(({ cmd }) =>
+        ['/plan', '/grill-me', '/goal'].includes(cmd.toLowerCase()),
+      );
+      const needsIsolatedTurn = !!target || fileRefs.length > 0 || !!modeToken;
+      const deliveryMode = requestedMode === 'steer' && needsIsolatedTurn ? 'queue' : requestedMode;
+      if (requestedMode === 'steer' && needsIsolatedTurn)
+        setCompactNotice(
+          modeToken
+            ? `包含 ${modeToken.cmd} 指令，已加入队列；该指令会作为独立任务执行。`
+            : '包含卡片或文件引用，已加入队列；引用内容会在当前任务结束后发送。',
+        );
+      if (deliveryMode === 'queue' && attachedImageIds.length) {
+        setCompactNotice('排队暂不支持图片附件，请移除图片后再发送。');
+        return;
+      }
+      if (deliveryMode === 'steer') {
+        await submit(
+          path(projectId) + '/sessions/' + sid + '/steer',
+          { message: text, file_refs: fileRefs, document_id: latest.documentId },
+          () => {
+            clearSent();
+            setCompactNotice('已引导当前任务，补充要求会在下一轮模型交互中应用。');
+            onTurnFinished();
+          },
+        );
         return;
       }
       await submit(
@@ -908,7 +1080,6 @@ export function StreamingChatPanel({
       return;
     }
     if (streaming || starting) return;
-    setWorkers({});
     setStarting(true);
     setCompactNotice(null);
     setLiveCanvasBadge(null);
@@ -949,14 +1120,16 @@ export function StreamingChatPanel({
   };
 
   const posting = useRef(false);
-  async function submit(url: string, body: unknown, done: () => void) {
-    if (posting.current) return;
+  async function submit(url: string, body: unknown, done: () => void): Promise<boolean> {
+    if (posting.current) return false;
     posting.current = true;
     try {
       await request(url, 'POST', body);
       done();
+      return true;
     } catch (e) {
       setCompactNotice(`提交失败，已保留内容：${String(e)}`);
+      return false;
     } finally {
       posting.current = false;
     }
@@ -997,13 +1170,24 @@ export function StreamingChatPanel({
     });
   };
   const handleSubmitGrill = (selected: string | string[]) => {
-    if (!pendingGrill) return;
+    if (!pendingGrill || grillSubmitting) return;
     const prompt_id = pendingGrill.prompt_id;
+    setGrillSubmitting(true);
     return submit(
       root + '/answer?' + sessionQuery,
       { prompt_id, answer: { selected, custom: grillCustomText.trim() || undefined } },
       () => setPendingGrill((p) => (p?.prompt_id === prompt_id ? null : p)),
-    );
+    ).finally(() => setGrillSubmitting(false));
+  };
+  const handleCancelGrill = () => {
+    if (!pendingGrill || grillSubmitting) return;
+    const prompt_id = pendingGrill.prompt_id;
+    setGrillSubmitting(true);
+    return submit(
+      root + '/answer?' + sessionQuery,
+      { prompt_id, answer: { cancelled: true, text: '用户取消了需求确认。' } },
+      () => setPendingGrill((p) => (p?.prompt_id === prompt_id ? null : p)),
+    ).finally(() => setGrillSubmitting(false));
   };
   const handleSubmitPlan = (approved: boolean) => {
     if (!pendingPlan) return;
@@ -1015,9 +1199,8 @@ export function StreamingChatPanel({
     );
   };
 
-  async function chooseModel(id: string, role: 'planner' | 'executor' | 'worker') {
-    const inherited = role === 'worker' && session?.orchestrate ? session.executor || planner : planner;
-    const previous = session?.[role] || inherited;
+  async function chooseModel(id: string) {
+    const previous = planner;
     if (id && id.split('::')[0] !== previous.split('::')[0]) {
       const label = modelLabel(
         availableModels.find((m) => m.id === id),
@@ -1026,11 +1209,10 @@ export function StreamingChatPanel({
       if (!(await confirmAction(`切换模型服务商后，必要的会话上下文和项目数据将发送至 ${label}。继续？`))) return;
     }
     if (!alive.current) return;
-    const selected = availableModels.find((m) => m.id === (id || inherited));
-    const field = role === 'planner' ? 'effort' : role === 'worker' ? 'worker_effort' : 'executor_effort';
-    const level = session?.[field] || 'default';
-    const patch = { [field]: selected?.efforts?.includes(level) ? level : 'default' };
-    if (onSession) onSession({ [role]: id, ...patch });
+    const selected = availableModels.find((m) => m.id === id);
+    const level = session?.effort || 'default';
+    const patch = { effort: selected?.efforts?.includes(level) ? level : 'default' };
+    if (onSession) onSession({ planner: id, ...patch });
     else onQuickSwitchModel(id);
   }
 
@@ -1038,98 +1220,91 @@ export function StreamingChatPanel({
 
   return (
     <div className="cdx-agent-panel" aria-label="会话与任务">
-      {swarm && (
-        <section className="hs-stack hs-plan">
-          <b>蜂群分工 · 最多并行 {swarm.parallel} 项</b>
-          <small>所选服务商将收到任务与必要项目上下文。子任务只读，由主模型应用变更。</small>
-          {swarm.tasks.map((t, i) => (
-            <div key={i}>
-              <b>{t.role}</b>
-              <input
-                className="cdx-input"
-                value={t.task}
-                onChange={(e) =>
-                  setSwarm({
-                    ...swarm,
-                    tasks: swarm.tasks.map((v, j) => (j === i ? { ...v, task: e.target.value } : v)),
-                  })
-                }
-              />
-              <Combobox
-                aria-label={`子任务 ${i + 1} 模型`}
-                className="cdx-select"
-                value={t.model}
-                onChange={(e) =>
-                  setSwarm({
-                    ...swarm,
-                    tasks: swarm.tasks.map((v, j) =>
-                      j === i ? { ...v, model: e.target.value, effort: 'default' } : v,
-                    ),
-                  })
-                }
-              >
-                <option value="">请选择模型</option>
-                {swarm.models.map((m) => (
-                  <option key={m} value={m}>
-                    {availableModels.find((a) => a.id === m)?.label || m}
-                  </option>
-                ))}
-              </Combobox>
-              <EffortSlider
-                model={availableModels.find((m) => m.id === t.model)}
-                caption={`子任务 ${i + 1} 思考强度`}
-                value={t.effort}
-                set={(effort) =>
-                  setSwarm({ ...swarm, tasks: swarm.tasks.map((v, j) => (j === i ? { ...v, effort } : v)) })
-                }
-              />
-            </div>
-          ))}
-          <div className="hs-row">
-            {[false, true].map((approved) => (
+      <Dialog
+        open={!!pendingGrill}
+        title="/grill-me · 需求确认"
+        onClose={handleCancelGrill}
+        busy={grillSubmitting}
+        footer={
+          pendingGrill && (
+            <div className="grill-dialog-actions">
+              <button type="button" className="cdx-btn" disabled={grillSubmitting} onClick={handleCancelGrill}>
+                取消本轮
+              </button>
               <button
-                key={String(approved)}
-                disabled={approved && swarm.tasks.some((t) => !t.model || !t.task)}
-                className="cdx-btn"
+                type="button"
+                className="cdx-btn cdx-btn-dark"
+                disabled={
+                  grillSubmitting ||
+                  (!grillCustomText.trim() && grillMultiSel.length === 0)
+                }
                 onClick={() =>
-                  void submit(
-                    root + '/answer?' + sessionQuery,
-                    { prompt_id: swarm.prompt_id, answer: { approved, tasks: swarm.tasks } },
-                    () => setSwarm(undefined),
+                  void handleSubmitGrill(
+                    pendingGrill.allow_multi ? grillMultiSel : grillMultiSel[0] || grillCustomText.trim(),
                   )
                 }
               >
-                {approved ? '确认分工' : '取消'}
+                {grillSubmitting ? '提交中…' : '提交并继续'}
               </button>
-            ))}
-          </div>
-        </section>
-      )}
-      {!!Object.keys(workers).length && (
-        <details className="hs-plan" open={streaming}>
-          <summary>并行任务 · {Object.keys(workers).length}</summary>
-          {Object.entries(workers).map(([id, w]) => (
-            <div className="hs-row" key={id}>
-              <span title={w.message || w.model}>
-                {w.worker} · {w.state}
-              </span>
-              {w.state === 'running' && (
-                <button
-                  onClick={() =>
-                    void submit(
-                      path(projectId) + '/sessions/' + sid + '/workers/' + id + '/cancel',
-                      { job_id: lastJob.current },
-                      () => {},
-                    )
-                  }
-                >
-                  停止
-                </button>
-              )}
             </div>
-          ))}
-        </details>
-      )}
+          )
+        }
+      >
+        {pendingGrill && (
+          <div className="grill-dialog-body">
+            {pendingGrill.context_note && <p className="grill-context">{pendingGrill.context_note}</p>}
+            <p className="grill-question">{pendingGrill.question}</p>
+            <div className="grill-options">
+              {pendingGrill.options.map((option, index) => {
+                const checked = grillMultiSel.includes(option);
+                return (
+                  <label className={`grill-option ${checked ? 'selected' : ''}`} key={`${index}:${option}`}>
+                    {pendingGrill.allow_multi ? (
+                      <Checkbox
+                        checked={checked}
+                        disabled={grillSubmitting}
+                        onChange={(e) =>
+                          setGrillMultiSel((prev) =>
+                            e.target.checked ? [...prev, option] : prev.filter((item) => item !== option),
+                          )
+                        }
+                      />
+                    ) : (
+                      <Radio
+                        name={`grill-${pendingGrill.prompt_id}`}
+                        checked={checked}
+                        disabled={grillSubmitting}
+                        onChange={() => setGrillMultiSel([option])}
+                      />
+                    )}
+                    <span>{option}</span>
+                  </label>
+                );
+              })}
+            </div>
+            <label className="grill-custom">
+              <span>补充说明（可选）</span>
+              <textarea
+                className="cdx-input"
+                rows={3}
+                disabled={grillSubmitting}
+                placeholder="补充你的口径或选择其他答案"
+                value={grillCustomText}
+                onChange={(e) => setGrillCustomText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    void handleSubmitGrill(
+                      pendingGrill.allow_multi ? grillMultiSel : grillMultiSel[0] || grillCustomText.trim(),
+                    );
+                  }
+                }}
+              />
+            </label>
+          </div>
+        )}
+      </Dialog>
       {liveCanvasBadge && <div className="cdx-sync-banner">{liveCanvasBadge}</div>}
       {compactNotice && (
         <div className="cdx-sync-banner" style={{ justifyContent: 'space-between' }}>
@@ -1398,67 +1573,6 @@ export function StreamingChatPanel({
               </div>
             )}
 
-            {/* Interactive /grill-me Clickable Option Card */}
-            {pendingGrill && (
-              <div className="cdx-interactive-card">
-                <div className="cdx-btw-tag">/grill-me 口径确认</div>
-                <div style={{ fontWeight: 600, fontSize: '12.5px', color: '#18181b' }}>{pendingGrill.question}</div>
-                {pendingGrill.context_note && (
-                  <div style={{ fontSize: '11.5px', color: '#71717a' }}>{pendingGrill.context_note}</div>
-                )}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
-                  {pendingGrill.options.map((opt) => {
-                    const selected = grillMultiSel.includes(opt);
-                    return (
-                      <button
-                        key={opt}
-                        type="button"
-                        className={`cdx-choice-btn ${selected ? 'selected' : ''}`}
-                        onClick={() => {
-                          if (pendingGrill.allow_multi) {
-                            setGrillMultiSel((prev) =>
-                              prev.includes(opt) ? prev.filter((x) => x !== opt) : [...prev, opt],
-                            );
-                          } else {
-                            void handleSubmitGrill(opt);
-                          }
-                        }}
-                      >
-                        {opt}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div style={{ display: 'flex', gap: '6px' }}>
-                  <input
-                    type="text"
-                    className="cdx-input"
-                    style={{ flex: 1, fontSize: '11.5px', padding: '5px 8px' }}
-                    placeholder="或输入自定义补充..."
-                    value={grillCustomText}
-                    onChange={(e) => setGrillCustomText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      if (e.key === 'Enter' && (grillCustomText.trim() || grillMultiSel.length > 0)) {
-                        e.preventDefault();
-                        void handleSubmitGrill(pendingGrill.allow_multi ? grillMultiSel : grillCustomText.trim());
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="cdx-btn cdx-btn-dark cdx-btn-sm"
-                    disabled={!grillCustomText.trim() && grillMultiSel.length === 0}
-                    onClick={() =>
-                      void handleSubmitGrill(pendingGrill.allow_multi ? grillMultiSel : grillCustomText.trim())
-                    }
-                  >
-                    提交
-                  </button>
-                </div>
-              </div>
-            )}
-
             {/* Interactive /plan Approval Gate Card */}
             {pendingPlan && (
               <div className="cdx-interactive-card">
@@ -1511,11 +1625,19 @@ export function StreamingChatPanel({
         .map((q) => (
           <div key={q.id} className="hs-row hs-queue">
             <span>
-              {q.paused ? '已暂停 · 撤回后可重发' : '排队'} · {q.message}
+              {q.paused ? '已暂停' : '排队'} · {q.message}
             </span>
             <button
               type="button"
-              disabled={busyWithdrawals.has(draftKey + ':' + q.id)}
+              disabled={busyQueueActions.has(q.id) || busyWithdrawals.has(draftKey + ':' + q.id)}
+              onClick={() => void sendQueuedNow(q)}
+              title="当前任务结束后优先发送；会话空闲时立即启动"
+            >
+              {busyQueueActions.has(q.id) ? '发送中…' : '直接发送'}
+            </button>
+            <button
+              type="button"
+              disabled={busyWithdrawals.has(draftKey + ':' + q.id) || busyQueueActions.has(q.id)}
               onClick={() => void withdraw(q)}
             >
               {busyWithdrawals.has(draftKey + ':' + q.id) ? '撤回中…' : '撤回'}
@@ -1532,31 +1654,37 @@ export function StreamingChatPanel({
       )}
       {needsModel && !chatHistory.length && !compactNotice && (
         <div className="cdx-sync-banner" role="status">
-          尚未配置模型，添加 API 服务商后即可开始对话。
+          尚未配置模型，填写默认 API 或添加服务商后即可开始对话。
           <button className="cdx-link-btn" onClick={onOpenLlmSettings}>
             打开设置
           </button>
         </div>
       )}
-      <div className="cdx-composer-wrap bih-composer">
+      <div className="cdx-composer-wrap bih-composer" ref={composerRef}>
         {popup}
-        {!popup && slashSuggestions.length > 0 && (
-          <div className="cdx-slash-menu" role="listbox" aria-label="Harness 快捷指令">
+        {slashMenuOpen && (
+          <AnchoredPanel
+            anchor={composerRef}
+            close={() => setSlashDismissed(true)}
+            placement="top"
+            className="cdx-slash-menu"
+            role="listbox"
+            ariaLabel="Harness 快捷指令"
+          >
             {slashSuggestions.map((item, idx) => (
               <button
                 key={item.cmd}
                 type="button"
                 className={`cdx-slash-item ${idx === slashIdx ? 'active' : ''}`}
-                onClick={() => {
-                  setInput(`${item.cmd} `);
-                  setSlashIdx(0);
-                }}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => chooseSlashCommand(item.cmd)}
               >
                 <code>{item.label}</code>
                 <span>{item.desc}</span>
+                <small>{'origin' in item ? item.origin : ''}</small>
               </button>
             ))}
-          </div>
+          </AnchoredPanel>
         )}
 
         {attachedImageIds.length > 0 && (
@@ -1606,6 +1734,28 @@ export function StreamingChatPanel({
               ))}
             </div>
           )}
+          {!!commandTokens.length && (
+            <div className="bih-command-tokens" aria-label="已识别的快捷指令">
+              {commandTokens.map(({ cmd, start }) => (
+                <button
+                  type="button"
+                  className="bih-command-token"
+                  key={`${start}:${cmd}`}
+                  title={`已插入快捷指令 ${cmd}；将光标放在其后并按 Backspace 可整段删除`}
+                  onClick={() => {
+                    const end = start + cmd.length;
+                    const nextEnd = input[end] === ' ' ? end + 1 : end;
+                    setInput(input.slice(0, start) + input.slice(nextEnd));
+                    moveCursor(start);
+                  }}
+                >
+                  <small>指令</small>
+                  <code>{cmd}</code>
+                  <IconClose size={12} />
+                </button>
+              ))}
+            </div>
+          )}
           {target && (
             <button className="mention-tag" onClick={() => setCanvas({ target: null })} title="解除引用">
               @ {target.title}　×
@@ -1621,13 +1771,18 @@ export function StreamingChatPanel({
             onChange={(e) => {
               moveCursor(e.target.selectionStart);
               setInput(e.target.value);
+              setSlashDismissed(false);
               if (!e.target.value && withdrawn.length) clearWithdrawal();
               setSlashIdx(0);
             }}
             onPaste={(e) => void handlePasteImage(e)}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229 || key(e)) return;
-              if (slashSuggestions.length > 0) {
+              if (e.key === 'Backspace' && deleteSlashCommandAtCaret(e.currentTarget)) {
+                e.preventDefault();
+                return;
+              }
+              if (slashMenuOpen) {
                 if (e.key === 'ArrowDown') {
                   e.preventDefault();
                   setSlashIdx((i) => (i + 1) % slashSuggestions.length);
@@ -1638,15 +1793,21 @@ export function StreamingChatPanel({
                   setSlashIdx((i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length);
                   return;
                 }
-                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                if (
+                  e.key === 'Tab' ||
+                  (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.altKey && !e.ctrlKey)
+                ) {
                   e.preventDefault();
-                  setInput(`${(slashSuggestions[slashIdx] || slashSuggestions[0]).cmd} `);
+                  chooseSlashCommand((slashSuggestions[slashIdx] || slashSuggestions[0]).cmd);
                   return;
                 }
               }
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
-                void handleSend();
+                const modified = e.metaKey || e.altKey || e.ctrlKey;
+                const mode =
+                  modified && streaming ? (sendMode === 'steer' ? 'queue' : 'steer') : sendMode;
+                void handleSend(mode);
               }
             }}
           />
@@ -1677,7 +1838,7 @@ export function StreamingChatPanel({
                   }}
                 >
                   <IconFile />
-                  引用文件或组件
+                  引用文件或目录
                 </button>
                 {onOpenFiles && (
                   <button type="button" onClick={onOpenFiles}>
@@ -1781,8 +1942,12 @@ export function StreamingChatPanel({
                 settings={onOpenLlmSettings}
               />
               {streaming && input.trim() && !/^\/(btw|compact)/i.test(input.trim()) && (
-                <button className="bih-enqueue" onClick={() => void handleSend()}>
-                  排队
+                <button
+                  className="bih-enqueue"
+                  title="Cmd/Alt+Enter 可临时切换发送方式"
+                  onClick={() => void handleSend(sendMode)}
+                >
+                  {sendMode === 'steer' ? '引导' : '排队'}
                 </button>
               )}
               {streaming && !/^\/(btw|compact)/i.test(input.trim()) ? (

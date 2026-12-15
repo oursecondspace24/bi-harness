@@ -238,8 +238,29 @@ def test_background_concurrent_agent_jobs_replay_and_interactive_prompts(
     assert parse_slash_command("/plan 重建营收视图") == ("plan", "重建营收视图")
     assert parse_slash_command("/grill-me 对齐留存口径") == ("grill", "对齐留存口径")
     assert parse_slash_command("/goal 完成对账并生成看板") == ("goal", "完成对账并生成看板")
+    assert parse_slash_command("先分析差异，再用 /plan 制定实现步骤") == (
+        "plan",
+        "先分析差异，再用 制定实现步骤",
+    )
+    assert parse_slash_command("请和我一起 /grill-me 确认业务口径") == (
+        "grill",
+        "请和我一起 确认业务口径",
+    )
+    assert parse_slash_command("目标：/goal 两个表的差异核对") == ("goal", "目标：两个表的差异核对")
+    assert parse_slash_command("URL https://example.test/plan remains a URL") == (
+        "normal",
+        "URL https://example.test/plan remains a URL",
+    )
+    for url in ("https:/plan", "HTTPS:/goal", "ftp:/grill-me", "file:/plan", "mailto:/goal"):
+        assert parse_slash_command(url) == ("normal", url)
+    assert parse_slash_command("提到 /btw 和 /compact 的文档") == (
+        "normal",
+        "提到 /btw 和 /compact 的文档",
+    )
     assert parse_slash_command("/btw 什么是 ARPU") == ("btw", "什么是 ARPU")
     assert parse_slash_command("/compact 保留口径") == ("compact", "保留口径")
+    with pytest.raises(HarnessError, match="一条消息只能使用一个模式指令"):
+        parse_slash_command("先 /plan，再 /goal")
 
     async def _run_scenario() -> None:
         mgr = AgentJobManager()

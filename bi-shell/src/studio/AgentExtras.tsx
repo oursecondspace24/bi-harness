@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { renderSafeMarkdownInto } from '../runtime/sanitize';
 import { path, request, setCanvas, useCanvas } from './canvasStore';
-import { IconFile, IconFolder, IconLayoutGrid } from '../components/Icons';
+import { IconFile, IconFolder } from '../components/Icons';
 
 export function Message({ value }: { value: string }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -33,7 +33,6 @@ export function draftRefs(key: string): string[] {
   }
 }
 export function useMentions(projectId: string, input: string, setInput: (s: string) => void, draftKey: string) {
-  const widgets = useCanvas((s) => s.page?.widgets);
   const target = useCanvas((s) =>
     s.target ? s.byId[s.target] || s.page?.widgets.find((w) => w.id === s.target) : undefined,
   );
@@ -80,27 +79,13 @@ export function useMentions(projectId: string, input: string, setInput: (s: stri
       controller.abort();
     };
   }, [projectId, query]);
-  const components: Suggestion[] = mention
-    ? (widgets || [])
-        .filter((w) =>
-          `${w.title} ${w.id} ${w.section_title || ''} ${w.section}`.toLowerCase().includes(mention[1].toLowerCase()),
-        )
-        .slice(0, 6)
-        .map((w) => ({
-          kind: 'widget',
-          name: w.title || w.id,
-          path: w.id,
-          note: [w.section_title || w.section, w.id].filter(Boolean).join(' · '),
-        }))
-    : [];
-  const suggestions = [...components, ...paths.filter((item) => !fileRefs.includes(item.path))];
+  const suggestions = paths.filter((item) => !fileRefs.includes(item.path));
   useEffect(() => {
     list.current?.querySelector('.active')?.scrollIntoView?.({ block: 'nearest' });
   }, [index]);
   function pick(item: Suggestion) {
     if (!mention) return;
-    if (item.kind === 'widget') setCanvas({ target: item.path, selected: item.path });
-    else if (fileRefs.length >= 32) {
+    if (fileRefs.length >= 32) {
       setError('最多引用 32 个文件或目录');
       return;
     } else setFileRefs((prev) => [...new Set([...prev, item.path])]);
@@ -112,7 +97,7 @@ export function useMentions(projectId: string, input: string, setInput: (s: stri
     requestAnimationFrame(() => editor.current?.setSelectionRange(pos, pos));
   }
   const popup = mention && (
-    <div ref={list} className="cdx-slash-menu bih-mentions" role="listbox" aria-label="引用组件、文件或目录">
+    <div ref={list} className="cdx-slash-menu bih-mentions" role="listbox" aria-label="引用文件或目录">
       {suggestions.map((item, i) => (
         <button
           key={item.kind + ':' + item.path}
@@ -123,13 +108,13 @@ export function useMentions(projectId: string, input: string, setInput: (s: stri
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => pick(item)}
         >
-          {item.kind === 'widget' ? <IconLayoutGrid /> : item.kind === 'dir' ? <IconFolder /> : <IconFile />}
+          {item.kind === 'dir' ? <IconFolder /> : <IconFile />}
           <b>{item.name}</b>
           <span>{item.note || item.path}</span>
         </button>
       ))}
       {error && <small role="alert">{error}</small>}
-      {!suggestions.length && !error && <small>{loading ? '搜索文件和目录…' : '没有匹配的组件或路径'}</small>}
+      {!suggestions.length && !error && <small>{loading ? '搜索项目文件和目录…' : '没有匹配的项目路径'}</small>}
     </div>
   );
   function key(e: React.KeyboardEvent) {
@@ -152,5 +137,5 @@ export function useMentions(projectId: string, input: string, setInput: (s: stri
     }
     return false;
   }
-  return { widgets, target, editor, moveCursor, key, popup, fileRefs, setFileRefs };
+  return { target, editor, cursor, moveCursor, key, popup, fileRefs, setFileRefs };
 }

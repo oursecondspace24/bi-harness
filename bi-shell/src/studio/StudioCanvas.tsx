@@ -16,6 +16,7 @@ import { Select } from '../components/ui';
 import { PageCanvas } from '../components/PageCanvas';
 import type { WidgetSpec, CustomComponentSpec, MetricTreeData } from '../types';
 import { WidgetFrame } from './WidgetFrame';
+import { RawCardFrame } from './RawCardFrame';
 import { NativeDialog } from './NativeDialog';
 import { AddWidget } from './WidgetInspector';
 import { useCanvas, applyFilters, moveWidget, editTree, setCanvas, mutate } from './canvasStore';
@@ -114,16 +115,18 @@ export function StudioCanvas({
       metricTree={tree}
       customComponents={custom}
       loadingWidgetIds={!focus && editing ? loading : undefined}
-      frame={
-        focus || !editing
-          ? undefined
-          : (w, child) => (
+      frame={(w, child) =>
+        focus ? (
+          <RawCardFrame widget={w} reference={reference}>
+            {child}
+          </RawCardFrame>
+        ) : (
               <WidgetFrame
                 widget={w}
                 inspect={inspect}
                 reference={reference}
                 placement={placement}
-                inSelection={!!current && current.id !== w.id && cardPath(w, byId).includes(current)}
+                inSelection={editing && !!current && current.id !== w.id && cardPath(w, byId).includes(current)}
                 addChild={() => {
                   setInsertInto(w.id);
                   setAdd(true);
@@ -131,7 +134,7 @@ export function StudioCanvas({
               >
                 {child}
               </WidgetFrame>
-            )
+        )
       }
     />
   );

@@ -3,7 +3,7 @@ alias: "BI Harness"
 display_name: "BI Harness"
 status: active
 owners: []
-updated_at: "2026-12-15T22:22:36+08:00"
+updated_at: "2026-12-16T05:29:09+08:00"
 policies: []
 ---
 
@@ -30,7 +30,7 @@ policies: []
 
 ## 3. 使用方案与接入说明
 
-- [开源仓库](https://github.com/oursecondspace24/bi-harness)，Apache-2.0。按根目录 `README.md` 构建，`.venv/bin/bih serve --port 8765` 启动 Web。模型使用独立 API，Claude Code 仅提供本地 API 预设，不调用外部 CLI Agent。MCP 客户端和服务端分别默认关闭，启用服务端后才可运行 `bih mcp`。
+- [开源仓库](https://github.com/oursecondspace24/bi-harness)，Apache-2.0。按根目录 `README.md` 构建，`.venv/bin/bih serve --port 8765` 启动 Web。模型使用独立 API；首次设置时可将 Claude Code 当前 API 地址写入 BI Harness 本地配置，不调用外部 CLI Agent。MCP 客户端和服务端默认关闭，启用客户端后仍需逐项开启外部服务。
 - 普通目录运行时为 `.bih/`，旧项目沿用原目录布局。会话日志 `sessions/<sid>/events.jsonl` 仅追加，SQLite 索引可重建。排队消息可以撤回；运行中停止保留已完成的结果，不自动回滚或重试。
 - 旧 `page.json` 可复制为草稿。每份看板草稿单独保存页面、数据快照和组件变更日志。MCP 使用 `document_read`、`widget_get`、`widget_patch` 和 `document_save`，按文档 ID 和组件 ID 定向编辑，区分组件与文档 revision，不再依赖外部工单。
 - [BIHX v3](../BIHX.md) 采用 ZIP 封装 HTML、CSS、JS、WASM、页面及所需资源。外部数据默认仅引用；可逐源选择所用表的完整快照或整个原文件。依赖未附带数据的结果不自动分享，发布前仍须检查手工内容。刷新只更改草稿，正式文件须显式保存。`examples/actual-vs-budget.bihx` 是本地合成示例，未发布到仓库。
@@ -42,7 +42,7 @@ policies: []
 - Studio 3.0.0：会话优先界面、多服务商模型中心、权限分级、规划与并行只读子任务、BI 技能、多看板本地编辑、组件增量更新和分组撤销。干净副本通过 80 项 Python 测试、26 项前端测试、前端构建与 Rust 检查。浏览器在禁用外网时通过双表看板筛选重算验证。
 
 ### 当前迭代项
-- Studio 3.1.0 已完成项目/会话导航、统一自绘控件、API 服务商/模型/思考强度选择、设置页、路径索引、MCP 默认关闭、BIHX v2、追加式会话日志及撤回处理。项目可含多个会话和 BIHX 文档，资源树默认收起。CLI/MCP 项目发现包含已知项目、最近文件夹和 standalone BIHX。
+- Studio 3.1.0 已完成项目/会话导航、统一自绘控件、API 服务商/模型/思考强度选择、设置页、路径索引、MCP 服务端默认关闭、BIHX v2、追加式会话日志及撤回处理。项目可含多个会话和 BIHX 文档，资源树默认收起。CLI/MCP 项目发现包含已知项目、最近文件夹和 standalone BIHX。
 - macOS arm64 本地非发布构建包含独立后端，已用空用户目录验证 Python、DuckDB、BIHX 保存/打开/组件查询。更新签名仅做临时签名测试。GitHub 检查与桌面构建仅允许手动触发，当前未运行；未发布 Release 或标签。
 
 ### Studio 3.2.0 迭代
@@ -51,8 +51,16 @@ policies: []
 - 扁平卡片树 `parent_id`、稳定 ID、父子选择规则、原始看板视图、受信任 HTML 双层隔离、离线 WASM 临时修改、卡片 PNG/浏览器预览和模型视觉能力检查。
 - 外部 Skill 短时本机 ZIP 下载文本、独立 MCP 页面和单服务缓存失效；macOS arm64 本地打包脚本写入 `./releases` 并安装到 `~/Applications`，不自动启动。
 
+### Studio 3.2.1 迭代
+
+- 统一为单一原生 API Harness；移除多 Agent 编排和独立 Claude API 模式，保留本地 API 地址导入、MCP 接入文本和可撤销 Skill 分享。
+- 支持任意位置插入 `/plan`、`/grill-me`、`/goal`，长任务自动压缩上下文并持续运行；可配置默认引导或排队发送、快捷键临时切换和队列直接发送。
+- BIHX 旧版 section 标题可按稳定卡片 ID 引用；修复外部原文件副本丢失时的状态检查，并限制关键 JSON 元数据读取大小。
+- 复审修复：异常结束时将已接收但未应用的补充指令留在追加式会话记录并明确提示；定向卡片任务可读取运行中补充引用的安全路径；技能分享包过滤凭据文件；BIHX 导入校验 section 卡片标记并确保根组件仍被容器包裹；卡片/布局内边距最低为 8px，保留引用命中区域。
+
 ### 验证与下一步
 - 2026-12-15，3.2.0：隔离 HOME、启用真实 Chrome 的 Python 回归 188 通过，前端 68 项通过；TypeScript、生产构建、Rust 检查通过。macOS arm64 DMG 写入 `./releases`，镜像与安装副本均通过后端冒烟测试，已本地安装、未启动桌面应用。PNG 原生保存对话框和 WKWebView 仍需手动验证。
+- 2026-12-16，3.2.1：最终回归 203 通过、3 跳过；前端 82 项通过；TypeScript、生产构建和 Rust 编译通过。macOS arm64 DMG 经镜像验证，DMG 与安装副本的后端冒烟检查均通过，已安装到 `~/Applications/BI Harness Studio.app`，未启动桌面应用。产物：`releases/BI-Harness-Studio_3.2.1_arm64.dmg`。
 - 多服务商真实编排、Finder 文件关联、多窗口退出、Intel macOS / Windows / Linux 安装与回归验证。正式更新需要配置生产签名，另做安装到升级的全链路测试。
 
 ## 5. 当前卡点与跨项目依赖

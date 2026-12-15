@@ -8,7 +8,6 @@ import pytest
 
 from bi_harness.agent import runner
 from bi_harness.agent.job_manager import AgentJobManager
-from bi_harness.agent.llm_config import save_llm_settings
 from bi_harness.agent.sessions import Journal, current_permission, current_session
 from bi_harness.core.storage import RevisionConflict
 from bi_harness.page import documents
@@ -41,6 +40,158 @@ def test_queue_has_one_durable_transition(isolated_workspace):
         Journal(p).consume_queued("q")
     j.update({"pinned": True})
     assert [e["seq"] for e in j.events()] == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_steer_after_final_empty_drain_is_rejected_and_not_lost(isolated_workspace):
+    ws = isolated_workspace
+    p = ws.init_project("late-steer")
+    mgr = AgentJobManager()
+    final_empty_drained = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def run(*args, on_steering, **kwargs):
+        assert await on_steering(final=True) == []
+        final_empty_drained.set()
+        await finish.wait()
+        yield {"type": "done", "status": "ok", "assistant_message": "finished"}
+
+    job = mgr.start_job(ws, p, session_id="s", message="first", runner_fn=run)
+    await asyncio.wait_for(final_empty_drained.wait(), timeout=3)
+    with pytest.raises(RevisionConflict, match="当前任务已结束"):
+        mgr.steer(ws, p, "s", "instruction after final response")
+    finish.set()
+    await asyncio.wait_for(job.task, timeout=3)
+
+    assert job.status == "done"
+    assert not job.pending_steering
+    assert not any(event["type"] == "steering_received" for event in job.events)
+    assert all(
+        event["data"].get("content") != "instruction after final response"
+        for event in Journal(p, "s").events()
+        if event["type"] == "message"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resolution", ["answer", "cancel"])
+async def test_interactive_prompt_waits_without_fixed_timeout(isolated_workspace, monkeypatch, resolution):
+    from bi_harness.agent import job_manager as job_manager_module
+
+    def reject_timeout(*args, **kwargs):
+        raise AssertionError("interactive prompts must not have a fixed timeout")
+
+    monkeypatch.setattr(job_manager_module.asyncio, "wait_for", reject_timeout)
+    ws = isolated_workspace
+    p = ws.init_project("prompt-waits")
+    mgr = AgentJobManager()
+
+    async def run(*args, on_user_prompt, **kwargs):
+        answer = await on_user_prompt("grill_question", {"question": "继续吗？", "options": ["继续"]})
+        yield {"type": "done", "status": "ok", "assistant_message": str(answer)}
+
+    job = mgr.start_job(ws, p, session_id="s", message="begin", runner_fn=run)
+    for _ in range(100):
+        if job.pending_prompt:
+            break
+        await asyncio.sleep(0.001)
+    assert job.status == "waiting_user"
+    prompt_id = job.pending_prompt.prompt_id
+
+    await asyncio.sleep(0.02)
+    assert not job.task.done()
+    if resolution == "answer":
+        assert mgr.submit_user_answer(
+            p.project_id,
+            session_id="s",
+            prompt_id=prompt_id,
+            answer={"selected": "继续"},
+        )["ok"]
+        await job.task
+        assert job.status == "done"
+    else:
+        assert mgr.cancel_job(p.project_id, session_id="s", job_id=job.job_id)["ok"]
+        await job.task
+        assert job.status == "cancelled"
+    assert job.pending_prompt is None
+
+
+@pytest.mark.asyncio
+async def test_send_queued_now_promotes_next_after_active_turn(isolated_workspace, monkeypatch):
+    ws = isolated_workspace
+    p = ws.init_project("priority-send")
+    mgr = AgentJobManager()
+    messages = []
+    started = {name: asyncio.Event() for name in ("first", "later", "priority")}
+    release = {name: asyncio.Event() for name in ("first", "later", "priority")}
+
+    async def run(workspace, project, *, user_message, **kwargs):
+        messages.append(user_message)
+        started[user_message].set()
+        await release[user_message].wait()
+        yield {"type": "done", "assistant_message": f"finished {user_message}"}
+
+    monkeypatch.setattr(runner, "run_agent_turn_stream", run)
+    first = mgr.start_job(ws, p, session_id="s", message="first")
+    await asyncio.wait_for(started["first"].wait(), timeout=3)
+    later = mgr.enqueue(ws, p, "s", "later")
+    priority = mgr.enqueue(ws, p, "s", "priority")
+
+    response = mgr.send_queued_now(ws, p, "s", priority["id"])
+    assert response["queued"] is True
+    assert [q["id"] for q in Journal(p, "s").view()["queued"]] == [priority["id"], later["id"]]
+
+    release["first"].set()
+    await asyncio.wait_for(first.task, timeout=3)
+    await asyncio.wait_for(started["priority"].wait(), timeout=3)
+    assert messages == ["first", "priority"]
+    release["priority"].set()
+    priority_job = mgr.get_job(p.project_id, "s")
+    await asyncio.wait_for(priority_job.task, timeout=3)
+    await asyncio.wait_for(started["later"].wait(), timeout=3)
+    release["later"].set()
+    later_job = mgr.get_job(p.project_id, "s")
+    await asyncio.wait_for(later_job.task, timeout=3)
+    assert messages == ["first", "priority", "later"]
+    assert not Journal(p, "s").view()["queued"]
+
+
+@pytest.mark.asyncio
+async def test_send_queued_now_dispatches_paused_item_when_session_is_idle(isolated_workspace, monkeypatch):
+    ws = isolated_workspace
+    p = ws.init_project("idle-priority")
+    mgr = AgentJobManager()
+    started = asyncio.Event()
+
+    async def run(workspace, project, *, user_message, **kwargs):
+        assert user_message == "paused message"
+        started.set()
+        yield {"type": "done", "assistant_message": "sent"}
+
+    monkeypatch.setattr(runner, "run_agent_turn_stream", run)
+    journal = Journal(p, "s")
+    record = {
+        "id": "q-paused",
+        "message": "paused message",
+        "permission": "strict",
+        "document_id": "",
+        "target_widget_id": None,
+        "revision": None,
+        "subtree_revision": None,
+        "file_refs": [],
+        "options": {"planner": "", "effort": "default"},
+    }
+    journal.append("queued", record, record["id"])
+    journal.append("queue_paused", {"ids": [record["id"]]}, record["id"])
+
+    response = mgr.send_queued_now(ws, p, "s", record["id"])
+    assert response["queued"] is False
+    assert response["job"]["job_id"] == record["id"]
+    assert not journal.view()["queued"]
+    await asyncio.wait_for(started.wait(), timeout=3)
+    job = mgr.get_job(p.project_id, "s")
+    await asyncio.wait_for(job.task, timeout=3)
+    assert job.status == "done"
 
 
 @pytest.mark.asyncio
@@ -128,76 +279,30 @@ async def test_pause_does_not_restart_or_leak_into_context(isolated_workspace, r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["corrected", "rejected", "interrupted"])
-async def test_orchestration_does_not_replay_successful_write(isolated_workspace, monkeypatch, outcome):
+async def test_legacy_swarm_command_runs_as_one_normal_agent_turn(isolated_workspace):
     ws = isolated_workspace
-    p = ws.init_project("retry")
-    save_llm_settings(ws, {"mode": "manual", "model": "sample", "base_url": "http://localhost", "api_key": "test-only"})
-    Journal(p).update({"orchestrate": True, "planner": "manual::sample"})
+    p = ws.init_project("legacy")
+    journal = Journal(p)
+    journal.update(
+        {
+            "planner": "claude::legacy-model",
+            "orchestrate": True,
+            "executor": "manual::other",
+            "worker": "manual::other",
+            "executor_effort": "high",
+            "worker_effort": "low",
+        }
+    )
+    assert journal.view()["meta"]["planner"] == "manual::legacy-model"
+    assert not any(k in journal.view()["meta"] for k in ("orchestrate", "executor", "worker"))
     calls = []
 
     async def run(*args, **kw):
-        if runner.worker_mode.get():
-            yield {"type": "done", "status": "ok", "assistant_message": "plan"}
-            return
-        calls.append(kw["user_message"])
-        error = {"tool": "mock", "error": True}
-        ok = {"tool": "mock", "error": False}
-        trace = (
-            [error, ok]
-            if outcome == "corrected"
-            else [ok, {**error, "result_preview": "USER_REJECTED"}]
-            if outcome == "rejected"
-            else [ok]
-        )
-        yield {
-            "type": "done",
-            "status": "error" if outcome == "interrupted" else "ok",
-            "tool_calls": trace,
-            "assistant_message": "end",
-        }
+        calls.append((kw["user_message"], kw["command_mode"]))
+        yield {"type": "done", "status": "ok", "assistant_message": "one turn"}
 
-    monkeypatch.setattr(runner, "run_agent_turn_stream", run)
-    job = AgentJobManager().start_job(ws, p, message="execute")
+    job = AgentJobManager().start_job(ws, p, message="/swarm check", runner_fn=run)
     await job.task
-    assert len(calls) == 1
-    assert job.status == ("done" if outcome == "corrected" else "error")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["cancelled", "failed"])
-async def test_no_parent_publish_if_no_worker_completed(isolated_workspace, monkeypatch, outcome):
-    ws = isolated_workspace
-    p = ws.init_project("swarmcancel")
-    save_llm_settings(ws, {"mode": "manual", "model": "sample", "base_url": "http://localhost", "api_key": "test-only"})
-    mgr = AgentJobManager()
-    started = asyncio.Event()
-
-    async def run(*args, **kw):
-        if not runner.worker_mode.get():
-            pytest.fail("cancelled proposal was sent to publishing stage")
-        if "JSON 数组" in kw["user_message"]:
-            yield {"type": "done", "status": "ok", "assistant_message": '[{"task":"only","model":"manual::sample"}]'}
-        else:
-            started.set()
-            if outcome == "failed":
-                raise RuntimeError("worker failed")
-            await asyncio.Event().wait()
-
-    monkeypatch.setattr(runner, "run_agent_turn_stream", run)
-    job = mgr.start_job(ws, p, message="/swarm check")
-    async with asyncio.timeout(3):
-        while not job.pending_prompt:
-            await asyncio.sleep(0)
-        mgr.submit_user_answer("swarmcancel", answer={"approved": True})
-        await started.wait()
-        if outcome == "cancelled":
-            job.workers["0"].cancel()
-        else:
-            while not job.pending_prompt:
-                await asyncio.sleep(0)
-            assert job.pending_prompt.kind == "plan_approval"
-            mgr.submit_user_answer("swarmcancel", answer={"approved": False})
-        await job.task
-    assert job.status == ("cancelled" if outcome == "cancelled" else "error")
-    assert not job.workers
+    assert job.status == "done"
+    assert calls == [("/swarm check", "normal")]
+    assert not any(ev["type"] in ("swarm_plan", "worker") for ev in job.events)

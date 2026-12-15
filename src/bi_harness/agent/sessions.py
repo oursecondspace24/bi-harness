@@ -26,14 +26,9 @@ DEFAULT = {
     "title": "新会话",
     "pinned": False,
     "archived": False,
-    "orchestrate": False,
     "planner": "",
-    "executor": "",
-    "worker": "",
     "document_id": "",
     "effort": "default",
-    "executor_effort": "default",
-    "worker_effort": "default",
 }
 
 
@@ -124,7 +119,7 @@ class Journal:
         with self._lock() as write:
             return write(kind, data, turn_id)
 
-    def consume_queued(self, qid: str, message: dict | None = None):
+    def consume_queued(self, qid: str, message: dict | None = None, *, allow_paused: bool = False):
         """A queue item has exactly one durable transition: withdrawn OR started."""
         with self._lock() as write:
             pending = next((q for q in self._projection()["queued"] if q["id"] == qid), None)
@@ -133,9 +128,18 @@ class Journal:
             if message is None:
                 write("withdrawn", {}, qid)
             else:
-                if pending.get("paused"):
+                if pending.get("paused") and not allow_paused:
                     raise RevisionConflict("队列已暂停，请撤回后重新发送")
                 write("message", message, qid)
+            return pending
+
+    def promote_queued(self, qid: str):
+        """Append a durable queue-order update and resume this item for direct dispatch."""
+        with self._lock() as write:
+            pending = next((q for q in self._projection()["queued"] if q["id"] == qid), None)
+            if pending is None:
+                raise QueueConsumed("消息已执行或已撤回")
+            write("queue_promoted", {}, qid)
             return pending
 
     def events(self, after=0):
@@ -190,6 +194,11 @@ class Journal:
                 for qid in d["ids"]:
                     if qid in pending:
                         pending[qid]["paused"] = True
+            elif kind == "queue_promoted":
+                record = pending.pop(tid, None)
+                if record is not None:
+                    record.pop("paused", None)
+                    pending = {tid: record, **pending}
             elif kind == "message":
                 pending.pop(tid, None)
                 messages.append(d)
@@ -206,6 +215,11 @@ class Journal:
                             record["paused"] = True
             elif kind == "checkpoint":
                 history = [d["summary"], *history[d["count"] :]]
+        # Drop retired multi-agent session controls from old append-only journals.
+        for key in ("orchestrate", "executor", "worker", "executor_effort", "worker_effort"):
+            meta.pop(key, None)
+        if str(meta.get("planner") or "").startswith("claude::"):
+            meta["planner"] = "manual::" + str(meta["planner"])[len("claude::") :]
         view = {
             "meta": meta,
             "messages": messages,
@@ -261,9 +275,8 @@ class Journal:
 
     def update(self, patch: dict[str, Any]):
         patch = {k: v for k, v in patch.items() if k in DEFAULT and isinstance(v, type(DEFAULT[k]))}
-        for field in ("effort", "executor_effort", "worker_effort"):
-            if field in patch:
-                check_effort(patch[field])
+        if "effort" in patch:
+            check_effort(patch["effort"])
         if patch.get("document_id"):
             from bi_harness.page.documents import document
 

@@ -2,91 +2,138 @@ import { useEffect, useState } from 'react';
 import { Select } from '../components/ui';
 import { request } from './canvasStore';
 
-type Entry = { name: string; id: string; enabled: boolean; shadowed: boolean; title: string };
+type Skill = {
+  name: string;
+  id: string;
+  enabled: boolean;
+  shadowed: boolean;
+  title: string;
+};
 type Link = { text: string; expires_in: number };
+
 export function SkillLink({ projectId }: { projectId?: string }) {
-  const [items, setItems] = useState<Entry[]>([]);
-  const [id, choose] = useState('');
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [skillId, setSkillId] = useState('');
   const [link, setLink] = useState<Link>();
-  const [message, report] = useState('');
+  const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+
   useEffect(() => {
-    let live = true;
-    request<{ skills: Entry[] }>(
-      '/api/skills/manage' + (projectId ? '?project_id=' + encodeURIComponent(projectId) : ''),
-    )
-      .then(({ skills }) => {
-        if (!live) return;
-        const active = skills.filter((s) => s.enabled && !s.shadowed);
-        setItems(active);
-        choose(active[0]?.id || '');
+    let current = true;
+    const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    request<{ skills: Skill[] }>('/api/skills/manage' + query)
+      .then(({ skills: available }) => {
+        if (!current) return;
+        const active = available.filter((skill) => skill.enabled && !skill.shadowed);
+        setSkills(active);
+        setSkillId(active[0]?.id || '');
       })
-      .catch((e) => report(String(e)));
+      .catch((error) => {
+        if (current) setMessage(String(error));
+      });
     return () => {
-      live = false;
+      current = false;
     };
   }, [projectId]);
+
   useEffect(() => {
     if (!link) return;
-    const handle = setTimeout(() => {
+    const timer = window.setTimeout(() => {
       setLink(undefined);
-      report('链接已过期，可重新生成。');
-    }, link.expires_in * 1000);
-    return () => clearTimeout(handle);
+      setMessage('链接已过期，可重新生成。');
+    }, Math.max(0, link.expires_in) * 1000);
+    return () => window.clearTimeout(timer);
   }, [link]);
-  async function change(revoke = false) {
+
+  async function issueLink() {
+    if (!skillId || busy) return;
     setBusy(true);
-    report('');
+    setMessage('');
     try {
-      const value = await request<Link>('/api/skills/' + (revoke ? 'revoke' : 'link'), 'POST', {
-        id,
+      const next = await request<Link>('/api/skills/link', 'POST', {
+        id: skillId,
         project_id: projectId,
       });
-      setLink(revoke ? undefined : value);
-      if (revoke) report('已撤销链接');
-    } catch (e) {
-      report(String(e));
+      setLink(next);
+    } catch (error) {
+      setMessage(String(error));
     } finally {
       setBusy(false);
     }
   }
+
+  async function revokeLink() {
+    if (!skillId || busy) return;
+    setBusy(true);
+    setMessage('');
+    try {
+      await request('/api/skills/revoke', 'POST', { id: skillId, project_id: projectId });
+      setLink(undefined);
+      setMessage('已撤销安装链接');
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function selectSkill(nextId: string) {
+    if (busy || nextId === skillId) return;
+    setMessage('');
+    if (!link || !skillId) {
+      setSkillId(nextId);
+      setLink(undefined);
+      return;
+    }
+    setBusy(true);
+    try {
+      await request('/api/skills/revoke', 'POST', { id: skillId, project_id: projectId });
+      setSkillId(nextId);
+      setLink(undefined);
+    } catch (error) {
+      setMessage(`撤销旧链接失败：${String(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <section className="pref-card">
-      <h3>在其他助手中安装技能</h3>
-      <small>生成的链接仅限本机，10 分钟内有效。分享前请检查该技能目录中的脚本和资料。无需开启 MCP。</small>
-      <div className="pref-row">
-        <Select
-          aria-label="分享技能"
-          value={id}
-          disabled={busy || !items.length}
-          onChange={(e) => {
-            choose(e.target.value);
-            setLink(undefined);
-            report('');
-          }}
-        >
-          {items.map((s) => (
-            <option key={s.id} value={s.id}>
-              /{s.name} · {s.title}
-            </option>
-          ))}
-        </Select>
-        <button className="cdx-btn" disabled={!id || busy} onClick={() => void change()}>
-          {link ? '重新生成' : '生成安装文本'}
-        </button>
-      </div>
+      <h3>在其他 Agent 中安装 Skill</h3>
+      <small>为已启用的技能生成限时本机安装文本。链接 10 分钟后失效，也可提前撤销。此功能不需要开启 MCP。</small>
+      {skills.length ? (
+        <div className="pref-row">
+          <Select
+            aria-label="选择要分享的 Skill"
+            value={skillId}
+            disabled={busy}
+            onChange={(event) => void selectSkill(event.target.value)}
+          >
+            {skills.map((skill) => (
+              <option key={skill.id} value={skill.id}>
+                /{skill.name} · {skill.title}
+              </option>
+            ))}
+          </Select>
+          <button className="cdx-btn" disabled={!skillId || busy} onClick={() => void issueLink()}>
+            {link ? '重新生成' : '生成安装文本'}
+          </button>
+        </div>
+      ) : (
+        <small>{message || '当前没有可分享的已启用 Skill。'}</small>
+      )}
       {link && (
         <>
           <textarea
             className="pref-skill-link"
-            aria-label="安装文本"
+            aria-label="Skill 安装文本"
             readOnly
-            onFocus={(e) => e.target.select()}
+            onFocus={(event) => event.currentTarget.select()}
             value={link.text}
             rows={3}
           />
           <div className="pref-actions">
-            <button className="cdx-btn" disabled={busy} onClick={() => void change(true)}>
+            <button className="cdx-btn" disabled={busy} onClick={() => void revokeLink()}>
               撤销链接
             </button>
             <button
@@ -95,9 +142,9 @@ export function SkillLink({ projectId }: { projectId?: string }) {
               onClick={async () => {
                 try {
                   await navigator.clipboard.writeText(link.text);
-                  report('已复制安装文本');
+                  setMessage('已复制安装文本');
                 } catch {
-                  report('请选中上面的安装文本，手动复制。');
+                  setMessage('请选中上面的安装文本并手动复制。');
                 }
               }}
             >
@@ -106,7 +153,7 @@ export function SkillLink({ projectId }: { projectId?: string }) {
           </div>
         </>
       )}
-      {message && <small role="status">{message}</small>}
+      {message && skills.length > 0 && <small role="status">{message}</small>}
     </section>
   );
 }

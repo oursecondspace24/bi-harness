@@ -10,14 +10,9 @@ export type Session = {
   title: string;
   pinned: boolean;
   archived: boolean;
-  orchestrate: boolean;
   planner: string;
-  executor: string;
-  worker?: string;
   document_id?: string;
   effort?: string;
-  executor_effort?: string;
-  worker_effort?: string;
   updated_at?: string;
 };
 export type Board = {
@@ -41,6 +36,8 @@ export type Provider = {
   protocol?: 'openai' | 'anthropic';
   efforts?: Record<string, string[]>;
   effort_overrides?: Record<string, string[]>;
+  context_windows?: Record<string, number>;
+  context_window_overrides?: Record<string, number>;
   display_names?: Record<string, string>;
 };
 export type HarnessOverview = {
@@ -53,8 +50,8 @@ export type HarnessOverview = {
   documents: Board[];
 };
 export const modes = [
-  ['strict', '默认权限'],
-  ['auto_write', '自动审批'],
+  ['strict', '请求审批'],
+  ['auto_write', '自动'],
   ['full', '完全访问'],
 ];
 export const models = (providers: Provider[]) =>
@@ -63,6 +60,8 @@ export const models = (providers: Provider[]) =>
       id: p.id + '::' + m,
       label: `${p.name} / ${p.display_names?.[m] || m}`,
       efforts: p.efforts?.[m] || [],
+      contextWindow: p.context_windows?.[m] ?? 128_000,
+      contextWindowConfigured: p.context_window_overrides?.[m] !== undefined,
     })),
   );
 export function BoardDialog({
@@ -231,6 +230,13 @@ const levels = [
   ['max', '最高'],
 ];
 type EffortDraft = { ref: string; label: string; levels: string[]; auto: boolean };
+type ContextWindowDraft = {
+  ref: string;
+  label: string;
+  tokens: string;
+  effectiveTokens: number;
+  configured: boolean;
+};
 export function ModelCenter({
   onProvidersChanged,
   onProvidersLoaded,
@@ -243,6 +249,9 @@ export function ModelCenter({
   const [editing, edit] = useState<EffortDraft>();
   const [effortError, fail] = useState('');
   const [saving, save] = useState(false);
+  const [windowEditing, editWindow] = useState<ContextWindowDraft>();
+  const [windowError, failWindow] = useState('');
+  const [windowSaving, saveWindow] = useState(false);
   const [providers, set] = useState<Provider[]>([]),
     [q, search] = useState(''),
     [chosen, choose] = useState<string[]>([]),
@@ -303,10 +312,11 @@ export function ModelCenter({
     .sort((a, b) => Number(fav.includes(b.id)) - Number(fav.includes(a.id)));
   return (
     <div className="provider-center">
-      <h3>模型管理 · {models(providers).length} 个模型</h3>
+      <h3>服务商与可用模型 · {models(providers).length} 个模型</h3>
+      <small>在此添加其他 API 服务商、刷新模型、配置思考强度并测速。</small>
       <div className="hs-stack">
         <details>
-          <summary>添加 API 服务商</summary>
+          <summary>添加服务商</summary>
           <form
             className="hs-stack provider-add"
             onSubmit={async (e) => {
@@ -330,7 +340,7 @@ export function ModelCenter({
             </Select>
             <input type="password" name="api_key" autoComplete="off" placeholder="API Key" required />
             <input name="model" placeholder="默认模型 ID" required />
-            <button className="cdx-btn">添加服务商</button>
+            <button className="cdx-btn">保存服务商</button>
           </form>
         </details>
         {providers.map((p) => (
@@ -424,6 +434,30 @@ export function ModelCenter({
               >
                 思考强度
               </button>
+              <button
+                className="cdx-btn"
+                aria-label={`设置上下文窗口 ${m.label}`}
+                onClick={() => {
+                  const [pid, ...parts] = m.id.split('::');
+                  const modelId = parts.join('::');
+                  const found = providers.find((p) => p.id === pid);
+                  const configuredTokens = found?.context_window_overrides?.[modelId];
+                  const effectiveTokens = found?.context_windows?.[modelId] || 128_000;
+                  failWindow('');
+                  editWindow({
+                    ref: m.id,
+                    label: m.label,
+                    tokens: configuredTokens === undefined ? '' : String(configuredTokens),
+                    effectiveTokens,
+                    configured: configuredTokens !== undefined,
+                  });
+                }}
+              >
+                上下文窗口
+              </button>
+              <small>
+                {m.contextWindowConfigured ? '窗口' : '估算'} · {m.contextWindow.toLocaleString()} tokens
+              </small>
               {results[m.id] && <small>{results[m.id]}</small>}
             </div>
           ))}
@@ -492,6 +526,67 @@ export function ModelCenter({
           </div>
           <small>取消自动识别后，请仅勾选服务商支持的档位。全部留空表示不发送强度参数。会话仍可使用模型默认值。</small>
           {effortError && <p role="alert">{effortError}</p>}
+        </NativeDialog>
+      )}
+      {windowEditing && (
+        <NativeDialog
+          open
+          title="模型上下文窗口"
+          onClose={() => editWindow(undefined)}
+          busy={windowSaving}
+          footer={
+            <button
+              className="cdx-btn cdx-btn-dark"
+              disabled={windowSaving}
+              onClick={async () => {
+                const value = windowEditing.tokens.trim();
+                const tokens = value ? Number(value) : null;
+                if (tokens !== null && (!Number.isSafeInteger(tokens) || tokens < 1024 || tokens > 2_000_000)) {
+                  failWindow('请输入 1,024 至 2,000,000 之间的整数 token 数，或留空使用估算值。');
+                  return;
+                }
+                saveWindow(true);
+                failWindow('');
+                try {
+                  await request('/api/llm/context-windows', 'POST', {
+                    ref: windowEditing.ref,
+                    tokens,
+                  });
+                  await load();
+                  editWindow(undefined);
+                  window.dispatchEvent(new Event('bih:context-window-updated'));
+                  say(tokens === null ? '已恢复模型上下文窗口估算' : '已保存模型上下文窗口');
+                } catch (e) {
+                  failWindow(String(e));
+                } finally {
+                  saveWindow(false);
+                }
+              }}
+            >
+              保存窗口
+            </button>
+          }
+        >
+          <b>{windowEditing.label}</b>
+          <p>
+            当前用于占用比例和自动压缩的窗口：{windowEditing.effectiveTokens.toLocaleString()} tokens
+            {windowEditing.configured ? ' · 已配置' : ' · 按模型名称估算'}
+          </p>
+          <label>
+            上下文窗口容量（tokens）
+            <input
+              type="number"
+              min={1024}
+              max={2_000_000}
+              step={1024}
+              value={windowEditing.tokens}
+              placeholder={String(windowEditing.effectiveTokens)}
+              onChange={(event) => editWindow({ ...windowEditing, tokens: event.target.value })}
+              aria-label="上下文窗口容量（tokens）"
+            />
+          </label>
+          <small>窗口容量会影响占用比例和自动摘要阈值。留空后恢复按模型名称估算；当前使用量仍为估算值。</small>
+          {windowError && <p role="alert">{windowError}</p>}
         </NativeDialog>
       )}
     </div>

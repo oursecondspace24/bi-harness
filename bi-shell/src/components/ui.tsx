@@ -25,7 +25,9 @@ function Floating({
   className = '',
   id,
   role,
+  ariaLabel,
   align = 'start',
+  placement = 'auto',
 }: {
   anchor: RefObject<HTMLElement | null>;
   children: ReactNode;
@@ -33,7 +35,9 @@ function Floating({
   className?: string;
   id?: string;
   role?: string;
+  ariaLabel?: string;
   align?: 'start' | 'end';
+  placement?: 'auto' | 'top' | 'bottom';
 }) {
   const panel = useRef<HTMLDivElement>(null);
   const dismiss = useRef(close);
@@ -55,8 +59,10 @@ function Floating({
       el.style.left = `${Math.max(8, Math.min(left, window.innerWidth - el.offsetWidth - 8))}px`;
       const below = window.innerHeight - r.bottom - 12;
       const above = r.top - 12;
-      const flip = below < Math.min(el.scrollHeight + 2, 320) && above > below;
-      el.style.maxHeight = `${Math.max(48, Math.min(flip ? above : below, 360))}px`;
+      const flip =
+        placement === 'top' || (placement === 'auto' && below < Math.min(el.scrollHeight + 2, 320) && above > below);
+      const space = flip ? above : below;
+      el.style.maxHeight = `${Math.max(48, Math.min(space, 360))}px`;
       el.style.top = `${Math.max(6, flip ? r.top - el.offsetHeight - 5 : r.bottom + 5)}px`;
     };
     position();
@@ -86,13 +92,54 @@ function Floating({
       document.removeEventListener('focusin', outside, true);
       document.removeEventListener('keydown', key, true);
     };
-  }, [trigger, role, align]);
+  }, [trigger, role, align, placement]);
   if (!trigger) return null;
   return createPortal(
-    <div id={id} ref={panel} role={role} className={`ui-floating ${className}`} onClick={(e) => e.stopPropagation()}>
+    <div
+      id={id}
+      ref={panel}
+      role={role}
+      aria-label={ariaLabel}
+      className={`ui-floating ${className}`}
+      onClick={(e) => e.stopPropagation()}
+    >
       {children}
     </div>,
     trigger.closest('dialog[open]') || document.body,
+  );
+}
+
+export function AnchoredPanel({
+  anchor,
+  children,
+  close,
+  className = '',
+  id,
+  role,
+  ariaLabel,
+  placement = 'auto',
+}: {
+  anchor: RefObject<HTMLElement | null>;
+  children: ReactNode;
+  close: () => void;
+  className?: string;
+  id?: string;
+  role?: string;
+  ariaLabel?: string;
+  placement?: 'auto' | 'top' | 'bottom';
+}) {
+  return (
+    <Floating
+      anchor={anchor}
+      close={close}
+      className={className}
+      id={id}
+      role={role}
+      ariaLabel={ariaLabel}
+      placement={placement}
+    >
+      {children}
+    </Floating>
   );
 }
 

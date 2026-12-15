@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
+from itertools import count
 
 import httpx
 
@@ -19,6 +20,7 @@ from bi_harness.agent.approvals import GLOBAL_APPROVAL_BROKER, classify_tool_cat
 from bi_harness.agent.compactor import compact_chat_history, estimate_context_usage
 from bi_harness.agent.llm_config import (
     ResolvedLLMConfig,
+    context_window_ref,
     effort_parameters,
     output_limit,
     resolve_effective_llm_config,
@@ -51,7 +53,6 @@ from bi_harness.sources.manager import SourceManager
 from bi_harness.views.manager import list_views
 
 turn_scope = ContextVar("turn_scope", default=None)
-worker_mode = ContextVar("worker_mode", default=False)
 file_versions = ContextVar("file_versions", default=None)
 widget_versions = ContextVar("widget_versions", default=None)
 
@@ -84,8 +85,6 @@ class LLMConfig:
 
 def _all_openai_tools() -> list[dict[str, Any]]:
     tools = [*OPENAI_TOOL_SCHEMAS, *external_tools.TOOL_SCHEMAS]
-    if worker_mode.get():
-        return [t for t in tools if t["function"]["name"] in WORKER_TOOLS]
     tools.extend(preview_tools.TOOL_SCHEMAS)
     for _srv, mcp_tools in get_cached_mcp_tools().items():
         for mt in mcp_tools:
@@ -781,22 +780,6 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
-WORKER_TOOLS = {
-    "external_status",
-    "schema_list",
-    "schema_block",
-    "skill_list",
-    "skill_load",
-    "fs_tree",
-    "fs_glob",
-    "page_inspect",
-    "widget_get",
-    "source_list",
-    "memory_read",
-    "catalog_list",
-    "dataset_schema",
-    "aggregate",
-}
 for name, desc, props in [
     (
         "data_ingest",
@@ -1419,6 +1402,73 @@ def _with_paths(text, refs):
     return text + "\n用户引用的文件或目录（仅路径，按需使用读取工具）：" + json.dumps(refs, ensure_ascii=False)
 
 
+def _compactable_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten provider-specific messages into a bounded, readable compaction transcript."""
+    history = []
+    for message in messages:
+        role = str(message.get("role") or "")
+        if role == "system":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            parts = []
+            for block in content:
+                if not isinstance(block, dict):
+                    parts.append(str(block))
+                    continue
+                kind = block.get("type")
+                if kind == "text":
+                    parts.append(str(block.get("text") or ""))
+                elif kind == "tool_use":
+                    parts.append(
+                        f"[调用工具 {block.get('name')}] "
+                        + json.dumps(block.get("input") or {}, ensure_ascii=False, default=str)
+                    )
+                elif kind == "tool_result":
+                    result = block.get("content")
+                    if isinstance(result, list):
+                        result = " ".join(str(item.get("text") or "") for item in result if isinstance(item, dict))
+                    parts.append("[工具结果] " + str(result or "")[:6000])
+                elif kind in ("image", "image_url"):
+                    parts.append("[用户附带的图片已由模型查看]")
+            text = "\n".join(part for part in parts if part)
+        elif isinstance(content, dict):
+            text = json.dumps(content, ensure_ascii=False, default=str)
+        else:
+            text = str(content or "")
+
+        calls = []
+        for call in message.get("tool_calls") or []:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if isinstance(fn, dict) and fn.get("name"):
+                calls.append({"tool": fn["name"], "args": fn.get("arguments", "")})
+        if calls:
+            text = (text + "\n" if text else "") + "[工具调用] " + json.dumps(calls, ensure_ascii=False, default=str)
+        if role == "tool":
+            role = "assistant"
+            text = f"[工具执行结果] {text}"
+        history.append({"role": role if role in ("user", "assistant") else "assistant", "content": text[:8000]})
+    return history
+
+
+def _messages_from_compaction(system_prompt: str, history: list[dict[str, Any]], *, anthropic: bool):
+    summary = next(
+        (str(item.get("content") or "") for item in history if item.get("kind") == "compacted_summary"),
+        "",
+    )
+    recent = [item for item in history if item.get("kind") != "compacted_summary"]
+    recent_text = "\n".join(
+        f"[{item.get('role', 'assistant')}] {str(item.get('content') or '')[:4000]}" for item in recent
+    )
+    content = (
+        "[Harness 自动压缩的当前任务上下文。请从最近进展继续执行原任务。]\n"
+        + summary
+        + ("\n\n最近交互：\n" + recent_text if recent_text else "")
+    )
+    compacted = [{"role": "user", "content": content}]
+    return compacted if anthropic else [{"role": "system", "content": system_prompt}, *compacted]
+
+
 def _model_image(manager: AssetManager, asset_id: str, anthropic: bool) -> dict:
     mime, data, _ = manager.get_asset_base64(asset_id)
     if anthropic:
@@ -1439,9 +1489,10 @@ async def run_agent_turn_stream(
     permission_mode: str = "strict",
     mode: str = "full",
     command_mode: str = "normal",
-    max_steps: int = 12,
+    max_turns: int | None = None,
     auto_compact_threshold: int = 75,
     on_user_prompt: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    on_steering: Callable[..., Awaitable[list[str]]] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Streaming multi-step Agent turn with HITL approvals, Harness slash modes, auto-compaction & live GUI refresh."""
     cfg = LLMConfig.from_env_or_override(llm_override, workspace=workspace)
@@ -1457,12 +1508,11 @@ async def run_agent_turn_stream(
         }
         return
 
+    context_ref = context_window_ref(cfg)
     system_prompt = build_system_prompt(workspace, project, mode=mode, command_mode=command_mode)
     file_versions.set({})
     widget_versions.set(changes.revisions(PageManager(workspace, project)._load_page_or_none()))
     scope = turn_scope.get() if mode == "patch_widget" else None
-    if worker_mode.get():
-        system_prompt += "\nYou are a read-only worker. Return findings and proposed changes only; do not attempt to execute changes."
     if user_message.startswith("/"):
         skill = user_message.split()[0][1:]
         sm = SkillManager(workspace, project)
@@ -1494,7 +1544,11 @@ async def run_agent_turn_stream(
         "emit_plan",
         "goal_checklist_update",
     }
-    if file_refs:
+    # A scoped dashboard task may receive file references through a steering
+    # message after this turn starts. Keep the safe read-only file tools in its
+    # tool list so those references remain usable; writes are still restricted
+    # by the widget scope and every path is checked by DirectorySandbox.
+    if file_refs or scope:
         allowed.update(("fs_tree", "fs_glob", "fs_read", "data_preview_path"))
     allowed.update(preview_tools.TOOLS)
     preview_turn = None
@@ -1512,10 +1566,11 @@ async def run_agent_turn_stream(
         system_prompt,
         working_history,
         model_id=cfg.model,
+        model_ref=context_ref,
         auto_compact_threshold=auto_compact_threshold,
     )
     yield {"type": "context_usage", "usage": usage}
-    if usage["should_auto_compact"] and len(working_history) >= 6:
+    if usage["should_auto_compact"] and len(working_history) >= 2:
         yield {
             "type": "status",
             "step": 0,
@@ -1532,12 +1587,12 @@ async def run_agent_turn_stream(
             keep_recent=4,
             system_prompt=system_prompt,
             persist=False,
+            model_ref=context_ref,
         )
         working_history = comp["compacted_history"]
-        if not worker_mode.get():
-            Journal(project, current_session.get()).append(
-                "checkpoint", {"summary": working_history[0], "count": comp["archived_count"]}
-            )
+        Journal(project, current_session.get()).append(
+            "checkpoint", {"summary": working_history[0], "count": comp["archived_count"]}
+        )
         usage = comp["usage"]
         yield {
             "type": "context_compacted",
@@ -1600,13 +1655,72 @@ async def run_agent_turn_stream(
     )
 
     async with httpx.AsyncClient(timeout=180.0) as client:
-        for step_idx in range(max_steps):
+        for step_idx in count():
+            if max_turns is not None and step_idx >= max_turns:
+                break
+            if on_steering is not None:
+                for instruction in await on_steering():
+                    messages.append({"role": "user", "content": instruction})
+                    working_history.append({"role": "user", "content": instruction})
             mode_badge = {"plan": "规划", "grill": "对齐", "goal": "目标闭环"}.get(command_mode, "思考")
+            context_history = _compactable_messages(messages)
+            usage = estimate_context_usage(
+                system_prompt,
+                context_history,
+                model_id=cfg.model,
+                model_ref=context_ref,
+                auto_compact_threshold=auto_compact_threshold,
+            )
+            yield {"type": "context_usage", "usage": usage}
+            if usage["should_auto_compact"] and len(context_history) >= 2:
+                yield {
+                    "type": "status",
+                    "step": step_idx + 1,
+                    "model": cfg.model,
+                    "message": f"上下文已达 {usage['usage_pct']}%，正在自动摘要压缩当前任务...",
+                }
+                comp = await compact_chat_history(
+                    workspace,
+                    project,
+                    context_history,
+                    llm_cfg=resolve_effective_llm_config(workspace=workspace, override=llm_override),
+                    focus_note="长任务运行中自动压缩上下文",
+                    keep_recent=4,
+                    system_prompt=system_prompt,
+                    persist=False,
+                    model_ref=context_ref,
+                )
+                working_history = comp["compacted_history"]
+                messages = _messages_from_compaction(system_prompt, working_history, anthropic=is_anthropic)
+                compacted_usage = estimate_context_usage(
+                    system_prompt,
+                    _compactable_messages(messages),
+                    model_id=cfg.model,
+                    model_ref=context_ref,
+                    auto_compact_threshold=auto_compact_threshold,
+                )
+                yield {
+                    "type": "context_compacted",
+                    "auto": True,
+                    "during_job": True,
+                    "archived_count": comp["archived_count"],
+                    "before_tokens": comp["before_tokens"],
+                    "after_tokens": compacted_usage["used_tokens"],
+                    "saved_pct": round(
+                        max(0, comp["before_tokens"] - compacted_usage["used_tokens"])
+                        / max(1, comp["before_tokens"])
+                        * 100.0,
+                        1,
+                    ),
+                    "summary": comp["summary"],
+                }
+                yield {"type": "context_usage", "usage": compacted_usage}
+            turn_label = f"{step_idx + 1}/{max_turns}" if max_turns is not None else str(step_idx + 1)
             yield {
                 "type": "status",
                 "step": step_idx + 1,
                 "model": cfg.model,
-                "message": f"{mode_badge}中（第 {step_idx + 1}/{max_steps} 步 · {cfg.model}）...",
+                "message": f"{mode_badge}中（模型交互第 {turn_label} 轮 · {cfg.model}）...",
             }
             step_text = ""
             pending_tool_calls: list[dict[str, Any]] = []
@@ -1698,6 +1812,14 @@ async def run_agent_turn_stream(
                 full_assistant_parts.append(step_text.strip())
 
             if not pending_tool_calls:
+                incoming = await on_steering(final=True) if on_steering is not None else []
+                if incoming:
+                    if step_text.strip():
+                        messages.append({"role": "assistant", "content": step_text.strip()})
+                    for instruction in incoming:
+                        messages.append({"role": "user", "content": instruction})
+                        working_history.append({"role": "user", "content": instruction})
+                    continue
                 final_msg = "\n\n".join(full_assistant_parts).strip()
                 post_usage = estimate_context_usage(
                     system_prompt,
@@ -1707,6 +1829,7 @@ async def run_agent_turn_stream(
                         {"role": "assistant", "content": final_msg, "tool_calls": tool_trace},
                     ],
                     model_id=cfg.model,
+                    model_ref=context_ref,
                     auto_compact_threshold=auto_compact_threshold,
                 )
                 yield {"type": "context_usage", "usage": post_usage}
@@ -1744,11 +1867,7 @@ async def run_agent_turn_stream(
                 }
 
                 # Special Harness Interactive Tools
-                if worker_mode.get() and fn not in WORKER_TOOLS:
-                    approved = True
-                    is_err = True
-                    result = {"error": True, "message": "子任务仅允许只读工具"}
-                elif scope and (
+                if scope and (
                     fn not in allowed or (fn in card_tools.WRITES and not card_tools.in_scope(scope, fn, fn_args))
                 ):
                     result = {
@@ -2053,11 +2172,17 @@ async def run_agent_turn_stream(
                 # Complete the entire tool-call group before sending a user multimodal message.
                 messages.append({"role": "user", "content": openai_images})
 
-    max_msg = "本轮工具调用已达步骤上限，已保留中间进度。请继续指示下一步。"
+    if max_turns is None:
+        return
+
+    max_msg = (
+        f"已达到本次模型交互上限（{max_turns} 轮）。"
+        "每轮是一次模型请求，其中可以包含多个工具调用；已完成的操作和结果已保留。你可以继续发送下一条指令。"
+    )
     yield {"type": "assistant_delta", "delta": "\n\n" + max_msg}
     yield {
         "type": "done",
-        "status": "max_steps",
+        "status": "max_turns",
         "assistant_message": max_msg,
         "tool_calls": tool_trace,
         "model": cfg.model,

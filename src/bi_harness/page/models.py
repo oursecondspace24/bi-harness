@@ -28,6 +28,7 @@ from bi_harness.data.ingest import ingest_data
 from bi_harness.data import external as adapter
 from bi_harness.page import changes, documents, external, provenance
 from bi_harness.page.manager import PageManager
+from bi_harness.page.sections import adapt_section_cards
 from bi_harness.sources.manager import SourceManager, _suggest_table_name
 from bi_harness.views.manager import (
     extract_sql_dependencies,
@@ -436,7 +437,7 @@ def _mutate(
                         if page_override or query.get("sql_query") or not set(touched).isdisjoint(changed):
                             pm.query_widget_data(widget["id"], con=con, candidate=widget, snapshot=page)
                 if page_override:
-                    changes.log_page(d, documents._json(d.page_path), page)
+                    changes.log_page(d, adapt_section_cards(documents._json(d.page_path)), page)
                 documents._publish(d, staged, meta, page=page_override)
                 changes._record(db, {"kind": "datasets", "names": changed})
         except HarnessError as exc:

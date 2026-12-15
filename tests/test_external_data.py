@@ -187,6 +187,59 @@ def test_full_file_is_one_generation_even_if_author_edits_before_save(board, tmp
         assert z.read(source["embedded_path"]) == b"amount\n2\n"
 
 
+def test_missing_full_file_cache_is_reported_without_breaking_status(board, tmp_path):
+    from bi_harness.core.storage import replace_json
+
+    ws, d = board
+    (d.root / "sales.csv").write_text("amount\n2\n")
+    models.ingest(ws, d, "sales.csv", "sales")
+    external.pack(ws, d, "file")
+    meta = models._local(d)
+    meta.pop("originals")
+    replace_json(d.document_dir / "local.json", meta)
+
+    status = external.status(ws, d)
+    assert status["sources"][0]["original_available"] is False
+    assert status["sources"][0]["original_bytes"] == 0
+    with pytest.raises(HarnessError, match="原文件副本不可用"):
+        documents.save(ws, d, tmp_path / "missing-original.bihx")
+
+
+def test_package_rejects_gapped_append_order(board):
+    ws, d = board
+    meta = {"datasets": ["orders"], "views": {}}
+    package_sources = {
+        "sources": [
+            {
+                "source_id": "src_1",
+                "filename": "orders.csv",
+                "mode": "reference",
+                "tables": [{"table_name": "orders", "order": 1}],
+            }
+        ]
+    }
+    with pytest.raises(HarnessError, match="追加顺序"):
+        external.read_package(
+            d,
+            meta,
+            None,
+            lambda name: json.dumps(package_sources).encode("utf-8"),
+            lambda _name, _dest: "",
+        )
+
+
+def test_open_rejects_oversized_json_metadata_before_reading_manifest(board, tmp_path, monkeypatch):
+    ws, d = board
+    monkeypatch.setattr(documents, "_MAX_JSON_MEMBER_BYTES", 16)
+    package = tmp_path / "oversized-metadata.bihx"
+    with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", "{}")
+        archive.writestr("dashboard.json", " " * 17)
+
+    with pytest.raises(HarnessError, match="JSON 元数据成员"):
+        documents.open_file(ws, package, ws.get_project(d.project_id))
+
+
 def test_append_requires_all_sources_and_relinks_one_at_a_time(board, tmp_path):
     ws, d = board
     for name, n in [("first.csv", 1), ("second.csv", 2)]:

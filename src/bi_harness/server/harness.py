@@ -84,8 +84,6 @@ def router(ws):
             body.get("permission_mode"),
             file_refs=body.get("file_refs", []),
             effort=body.get("effort"),
-            executor_effort=body.get("executor_effort"),
-            worker_effort=body.get("worker_effort"),
             target_widget_id=body.get("target_widget_id"),
             revision=body.get("revision"),
         )
@@ -94,13 +92,20 @@ def router(ws):
     async def withdraw(pid: str, sid: str, qid: str):
         return jobs.withdraw(ws.get_project(pid), sid, qid)
 
-    @api.post("/projects/{pid}/sessions/{sid}/workers/{worker}/cancel")
-    async def cancel_worker(pid: str, sid: str, worker: str, body: dict):
-        job = jobs.get_job(pid, sid)
-        if not job or job.job_id != body.get("job_id") or worker not in job.workers:
-            raise HarnessError("任务已结束")
-        job.workers[worker].cancel()
-        return {"ok": True}
+    @api.post("/projects/{pid}/sessions/{sid}/queue/{qid}/send-now")
+    async def send_queued_now(pid: str, sid: str, qid: str):
+        return jobs.send_queued_now(ws, ws.get_project(pid), sid, qid)
+
+    @api.post("/projects/{pid}/sessions/{sid}/steer")
+    async def steer(pid: str, sid: str, body: dict):
+        return jobs.steer(
+            ws,
+            ws.get_project(pid),
+            sid,
+            body.get("message", ""),
+            file_refs=body.get("file_refs", []),
+            document_id=body.get("document_id"),
+        )
 
     @api.get("/projects/{pid}/documents")
     def listing(pid: str):

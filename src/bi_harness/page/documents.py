@@ -36,6 +36,9 @@ from bi_harness.page.schemas import BUILTIN_THEMES, validate_widget_spec
 
 selected = ContextVar("selected_document", default=(None, None))
 _MAX_UNPACKED_BYTES = 4 * 1024**3
+_MAX_JSON_MEMBER_BYTES = 64 * 1024**2
+_MAX_JSON_METADATA_BYTES = 128 * 1024**2
+_EAGER_JSON_MEMBERS = {"manifest.json", "dashboard.json", "snapshot.json", "sources.json", "model.json"}
 _RUNTIME_FILES = {
     "index.html",
     "runtime/dashboard.js",
@@ -43,6 +46,35 @@ _RUNTIME_FILES = {
     "runtime/duckdb.wasm",
     "runtime/duckdb.worker.js",
 }
+
+
+def _check_json_metadata_sizes(archive):
+    """Bound eager JSON parsing separately from the larger binary package limit."""
+    sizes = {entry.filename: entry.file_size for entry in archive.infolist()}
+    total = 0
+    for name in _EAGER_JSON_MEMBERS:
+        size = sizes.get(name)
+        if size is None:
+            continue
+        if size > _MAX_JSON_MEMBER_BYTES:
+            raise HarnessError(f"看板 JSON 元数据成员超过 64 MiB：{name}")
+        total += size
+    if total > _MAX_JSON_METADATA_BYTES:
+        raise HarnessError("看板 JSON 元数据总量超过 128 MiB")
+
+
+def _read_json_member(archive, name):
+    """Read JSON metadata with a bounded stream, even if ZIP size fields are forged."""
+    if name not in _EAGER_JSON_MEMBERS:
+        raise HarnessError("无法读取未知看板 JSON 元数据")
+    limit = _MAX_JSON_MEMBER_BYTES
+    if archive.getinfo(name).file_size > limit:
+        raise HarnessError(f"看板 JSON 元数据成员超过 64 MiB：{name}")
+    with archive.open(name) as source:
+        raw = source.read(limit + 1)
+    if len(raw) > limit:
+        raise HarnessError(f"看板 JSON 元数据成员超过 64 MiB：{name}")
+    return raw
 
 
 def schema(p):
@@ -336,6 +368,9 @@ def save(ws, d, path=None, revision=None, datasets=None):
         rev = _revision(page, meta)
         if revision is not None and revision != rev:
             raise RevisionConflict("文档已更新，请检查最新草稿再保存")
+        # Explicitly saving an old BIHX publishes the read-time section card
+        # adapter while leaving the local draft untouched until the user edits.
+        page = PageManager(ws, d)._load_page()
         names = meta.get("selected_datasets", meta["datasets"]) if datasets is None else datasets
         if not isinstance(names, list) or not all(isinstance(n, str) and n in meta["datasets"] for n in names):
             raise HarnessError("保存范围只能包含本看板的数据集")
@@ -475,7 +510,8 @@ def open_file(ws, path, p=None):
                 or sum(f.file_size for f in z.infolist()) > _MAX_UNPACKED_BYTES
             ):
                 raise HarnessError("文件重复或超出 4 GiB 上限")
-            m = json.loads(z.read("manifest.json"))
+            _check_json_metadata_sizes(z)
+            m = json.loads(_read_json_member(z, "manifest.json"))
             did = m["document_id"]
             if (
                 m.get("format") != "BIHX"
@@ -493,7 +529,7 @@ def open_file(ws, path, p=None):
                         raise HarnessError("看板运行时校验失败")
 
             def read(name):
-                raw = z.read(name)
+                raw = _read_json_member(z, name) if name in _EAGER_JSON_MEMBERS else z.read(name)
                 if fingerprint(raw) != m["sha256"][name]:
                     raise HarnessError("看板内容校验失败")
                 return raw

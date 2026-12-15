@@ -1108,7 +1108,7 @@ function Inspector({
       <div className="st-inline">
         <b>{w.title}</b>
         <button className="cdx-btn" onClick={() => reference(w)}>
-          @ 引用
+          引用卡片
         </button>
       </div>
       <code>{w.id}</code>
@@ -1203,10 +1203,23 @@ function Inspector({
                 {label}
                 <Text
                   number
-                  min={['mobile_span', 'max_width'].includes(k) ? 1 : 0}
+                  min={
+                    k === 'padding' && isContainer(w)
+                      ? 8
+                      : ['mobile_span', 'max_width'].includes(k)
+                        ? 1
+                        : 0
+                  }
                   max={k === 'mobile_span' ? 12 : undefined}
                   value={w.style?.[k as keyof typeof box]}
-                  save={(v) => change('style', { [k]: v })}
+                  save={(v) =>
+                    change('style', {
+                      [k]:
+                        k === 'padding' && isContainer(w) && v != null
+                          ? Math.max(8, Number(v))
+                          : v,
+                    })
+                  }
                 />
               </label>
             ))}

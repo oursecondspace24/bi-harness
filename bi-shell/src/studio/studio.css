@@ -270,6 +270,27 @@
   border-radius: 10px;
   transition: outline-color 0.15s;
 }
+.bih-preview-hold-frame,
+.bih-raw-hold-frame {
+  position: relative;
+}
+.bih-reference-hold {
+  position: absolute;
+  z-index: 8;
+  top: 8px;
+  right: 8px;
+  padding: 6px 10px;
+  color: var(--bih-text, var(--ink));
+  background: var(--bih-surface, white);
+  border: 1px solid var(--bih-border, var(--line));
+  border-radius: 8px;
+  box-shadow: 0 4px 14px #192d5326;
+  font-size: 12px;
+  font-weight: 600;
+}
+.bih-reference-hold:hover {
+  color: var(--blue);
+}
 .studio-frame > .bih-widget-shell {
   height: 100%;
 }
@@ -329,7 +350,7 @@
 .studio-frame.chosen {
   z-index: 5;
 }
-.studio-frame.bih-node-html iframe {
+.studio-frame.editing-frame.bih-node-html iframe {
   pointer-events: none;
 }
 .card-crumbs {

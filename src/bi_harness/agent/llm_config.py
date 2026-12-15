@@ -1,4 +1,4 @@
-"""LLM provider configuration manager supporting Claude Code local proxy (~/.claude/settings.json),
+"""LLM provider configuration manager supporting imported local API settings,
 persisted manual configuration (.bih_llm.json, gitignored), and environment variables.
 
 Security invariants:
@@ -151,6 +151,39 @@ def load_saved_llm_settings(workspace: Workspace | None) -> dict[str, Any]:
         return {}
 
 
+def import_claude_code_settings(workspace: Workspace, *, force: bool = False) -> dict[str, Any]:
+    """Copy Claude Code's current endpoint and credential into BI Harness's local config."""
+    saved = load_saved_llm_settings(workspace)
+    if not force and saved.get("api_key") and saved.get("base_url"):
+        return get_public_llm_status(workspace)
+    preset = read_claude_code_preset()
+    if not preset["available"]:
+        raise HarnessError("未检测到 Claude Code 的 API 地址与凭证配置。")
+    return save_llm_settings(
+        workspace,
+        {
+            "mode": "manual",
+            "protocol": "anthropic",
+            "base_url": preset["base_url"],
+            "api_key": preset["api_key"],
+            "model": preset["default_model"],
+            "custom_models": [m["id"] for m in preset["models"]],
+        },
+    )
+
+
+def _ensure_local_api_import(workspace: Workspace | None) -> dict[str, Any]:
+    saved = load_saved_llm_settings(workspace)
+    if saved.get("api_key") and saved.get("base_url"):
+        return saved
+    if saved and saved.get("mode") not in (None, "claude_code"):
+        return saved
+    if workspace is not None and read_claude_code_preset()["available"]:
+        import_claude_code_settings(workspace, force=True)
+        return load_saved_llm_settings(workspace)
+    return saved
+
+
 def _selection(saved: dict[str, Any], mode: str) -> tuple[str, str]:
     """Read a per-source preference, falling back to 3.0's active selection only for its owner."""
     active = saved.get("mode", "manual") == mode
@@ -164,14 +197,12 @@ def _selection(saved: dict[str, Any], mode: str) -> tuple[str, str]:
 def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str, Any]:
     """Persist user LLM preference to gitignored .bih_llm.json (preserving existing key if omitted)."""
     existing = load_saved_llm_settings(workspace)
-    mode = str(payload.get("mode") or existing.get("mode") or "claude_code").strip()
-    if mode not in ("claude_code", "manual"):
-        mode = "claude_code"
+    mode = "manual"
 
     previous_model, previous_protocol = _selection(existing, mode)
     protocol = str(payload.get("protocol") or previous_protocol).strip()
     if protocol not in ("anthropic", "openai"):
-        protocol = "anthropic" if mode == "claude_code" else "openai"
+        protocol = "openai"
 
     model = _clean_model_slug(str(payload.get("model") if payload.get("model") is not None else previous_model))
     manual_base_url = (
@@ -201,9 +232,7 @@ def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str
         "model": model,
         "custom_models": clean_custom[:100],
     }
-    for source in ("manual", "claude_code"):
-        selected = (model, protocol) if mode == source else _selection(existing, source)
-        saved[f"{source}_model"], saved[f"{source}_protocol"] = selected
+    saved["manual_model"], saved["manual_protocol"] = model, protocol
     fp = _saved_config_path(workspace)
     assert fp is not None
     replace_json(fp, saved)
@@ -218,15 +247,12 @@ def resolve_effective_llm_config(
     workspace: Workspace | None = None,
     override: dict[str, Any] | None = None,
 ) -> ResolvedLLMConfig | None:
-    """Resolve effective LLM configuration: runtime override -> saved .bih_llm.json -> Claude Code preset -> env."""
+    """Resolve effective LLM configuration: runtime override -> saved .bih_llm.json -> env."""
     ov = override or {}
-    saved = load_saved_llm_settings(workspace)
+    saved = _ensure_local_api_import(workspace)
     manual_model, manual_protocol = _selection(saved, "manual")
-    claude_model, claude_protocol = _selection(saved, "claude_code")
     if pid := ov.get("provider_id"):
-        if pid == "claude":
-            ov = {"mode": "claude_code", "model": ov.get("model") or claude_model}
-        elif pid == "manual":
+        if pid in ("claude", "manual"):
             if not saved.get("api_key"):
                 return None
             ov = {"mode": "manual", "model": ov.get("model") or manual_model}
@@ -241,9 +267,7 @@ def resolve_effective_llm_config(
                 provider["protocol"],
                 pid,
             )
-    claude = read_claude_code_preset()
-
-    mode = str(ov.get("mode") or saved.get("mode") or ("claude_code" if claude["available"] else "manual")).strip()
+    mode = str(ov.get("mode") or saved.get("mode") or "manual").strip()
     if pid == "default":
         mode = "env"
 
@@ -260,24 +284,7 @@ def resolve_effective_llm_config(
             source="override",
         )
 
-    # 2. Claude Code local proxy mode
-    if mode == "claude_code" and claude["available"]:
-        model = _clean_model_slug(str(ov.get("model") or claude_model or claude["default_model"]))
-        proto = str(ov.get("protocol") or claude_protocol).strip()
-        if proto not in ("anthropic", "openai"):
-            proto = "anthropic"
-        return ResolvedLLMConfig(
-            api_key=claude["api_key"],
-            base_url=claude["base_url"],
-            model=model or claude["default_model"],
-            protocol=proto,
-            source="claude_code",
-        )
-
-    if ov.get("mode") == "claude_code":
-        # An explicit selection/test must not silently reach a different provider.
-        return None
-    # 3. Persisted manual configuration in .bih_llm.json
+    # 2. Persisted API configuration in .bih_llm.json.
     manual_key = str(ov.get("api_key") or saved.get("api_key") or "").strip()
     manual_url = str(ov.get("base_url") or saved.get("base_url") or "").strip().rstrip("/")
     if manual_key and mode != "env":
@@ -295,7 +302,7 @@ def resolve_effective_llm_config(
 
     if ov.get("mode") == "manual":
         return None
-    # 4. Environment variable fallback
+    # 3. Environment variable fallback
     env_key = (
         os.environ.get("BIH_LLM_API_KEY")
         or os.environ.get("OPENAI_API_KEY")
@@ -334,27 +341,16 @@ def resolve_effective_llm_config(
 
 def get_public_llm_status(workspace: Workspace | None = None) -> dict[str, Any]:
     """Return frontend-safe LLM status & model catalog (NEVER includes raw secrets)."""
-    saved = load_saved_llm_settings(workspace)
-    claude = read_claude_code_preset()
+    saved = _ensure_local_api_import(workspace)
     eff = resolve_effective_llm_config(workspace)
-    mode = str(saved.get("mode") or ("claude_code" if claude["available"] else "manual"))
+    mode = "manual"
     manual_model, manual_protocol = _selection(saved, "manual")
-    claude_model, claude_protocol = _selection(saved, "claude_code")
     return {
         "configured": bool(eff and eff.model),
         "active_source": eff.source if eff else None,
         "mode": mode,
         "protocol": eff.protocol if eff else str(saved.get("protocol") or "anthropic"),
-        "model": eff.model if eff else str(saved.get("model") or claude["default_model"]),
-        "claude_code": {
-            "available": claude["available"],
-            "base_url": claude["base_url"],
-            "default_model": claude["default_model"],
-            "selected_model": claude_model or claude["default_model"],
-            "selected_protocol": claude_protocol,
-            "key_hint": _mask_secret(claude["api_key"]),
-            "models": claude["models"],
-        },
+        "model": eff.model if eff else str(saved.get("model") or ""),
         "manual": {
             "base_url": str(saved.get("base_url") or ""),
             "has_api_key": bool(saved.get("api_key")),
@@ -517,6 +513,14 @@ def model_ref(ref):
     return {"provider_id": pid, "model": model} if sep else {"model": ref}
 
 
+def context_window_ref(cfg: ResolvedLLMConfig | None) -> str | None:
+    """Return the local context-window override key for a resolved provider/model."""
+    if cfg is None or cfg.source == "override":
+        return None
+    provider_id = {"env": "default", "claude_code": "manual"}.get(cfg.source, cfg.source)
+    return f"{provider_id}::{cfg.model}" if provider_id and cfg.model else None
+
+
 def check_effort(value):
     if value not in ("default", *EFFORTS):
         raise HarnessError("不支持的思考强度")
@@ -661,23 +665,18 @@ def catalog(ws, *, with_capabilities=False):
     items = []
     if status["active_source"] == "env":
         items.append({"id": "default", "name": "默认接口", "models": [status["model"]]})
-    c = status["claude_code"]
-    if c["available"]:
-        items.append(
-            {
-                "id": "claude",
-                "name": "Claude Code · API",
-                "models": [c["selected_model"], *[m["id"] for m in c["models"]]],
-            }
-        )
     m = status["manual"]
     if m["has_api_key"]:
         items.append(
-            {"id": "manual", "name": "手动接口", "models": list(dict.fromkeys([m["model"], *m["custom_models"]]))}
+            {
+                "id": "manual",
+                "name": "默认 API",
+                "models": list(dict.fromkeys([m["model"], *m["custom_models"]])),
+            }
         )
     path = _provider_file().with_name("models.json")
     cached = json.loads(path.read_text("utf8")) if path.is_file() else {}
-    active = {"claude_code": "claude", "env": "default"}.get(status["active_source"], status["active_source"])
+    active = {"env": "default"}.get(status["active_source"], status["active_source"])
     for item in items:
         selected = [status["model"]] if item["id"] == active else []
         item["models"] = list(dict.fromkeys(filter(None, [*selected, *item["models"], *cached.get(item["id"], [])])))
@@ -687,15 +686,19 @@ def catalog(ws, *, with_capabilities=False):
         for k, v in providers().items()
     ]
     if with_capabilities:
+        from bi_harness.agent.compactor import get_model_context_window
+        from bi_harness.core.global_config import load_model_context_windows
+
         labels_path = _provider_file().with_name("model_names.json")
         names = json.loads(labels_path.read_text("utf8")) if labels_path.is_file() else {}
         levels_path = _provider_file().with_name("model_efforts.json")
         advertised = json.loads(levels_path.read_text("utf8")) if levels_path.is_file() else {}
         overrides = _overrides()
-        protocols = {"claude": c["selected_protocol"], "manual": m["protocol"], "default": status["protocol"]}
+        context_overrides = load_model_context_windows()
+        protocols = {"manual": m["protocol"], "default": status["protocol"]}
         for item in items:
             pid = item["id"]
-            labels = {m["id"]: m["label"] for m in c["models"]} if pid == "claude" else {}
+            labels = {}
             item["display_names"] = {**labels, **names.get(pid, {})}
             protocol = item["protocol"] = item.get("protocol") or protocols[pid]
             item["efforts"] = {
@@ -705,6 +708,15 @@ def catalog(ws, *, with_capabilities=False):
                 mid: overrides[f"{protocol}:{pid}::{mid}"]
                 for mid in item["models"]
                 if f"{protocol}:{pid}::{mid}" in overrides
+            }
+            item["context_windows"] = {
+                mid: context_overrides.get(f"{pid}::{mid}", get_model_context_window(mid))
+                for mid in item["models"]
+            }
+            item["context_window_overrides"] = {
+                mid: context_overrides[f"{pid}::{mid}"]
+                for mid in item["models"]
+                if f"{pid}::{mid}" in context_overrides
             }
     return items
 

@@ -28,6 +28,7 @@ from bi_harness.page.schemas import (
     GlobalFilterSpec,
     validate_widget_spec,
 )
+from bi_harness.page.sections import adapt_section_cards, ensure_section_cards
 from bi_harness.page.tree import subtree_ids, validate_tree
 from bi_harness.query.compiler import execute_widget_query
 
@@ -35,6 +36,7 @@ from bi_harness.query.compiler import execute_widget_query
 @lru_cache(maxsize=24)
 def _indexed(path, stamp):
     page = json.loads(path.read_text(encoding="utf8"))
+    page = adapt_section_cards(page)
     return page, {w["id"]: i for i, w in enumerate(page.get("widgets", []))}
 
 
@@ -73,6 +75,10 @@ class PageManager:
         return copy.deepcopy(page["widgets"][i]) if i is not None else None
 
     def _load_page_or_none(self) -> dict[str, Any] | None:
+        """Load the non-mutating, API-facing page representation."""
+        return adapt_section_cards(self._read_raw_page_or_none())
+
+    def _read_raw_page_or_none(self) -> dict[str, Any] | None:
         if not self.project.page_path.exists():
             return None
         return json.loads(self.project.page_path.read_text(encoding="utf-8"))
@@ -86,9 +92,11 @@ class PageManager:
         return page
 
     def _save_page(self, page: dict[str, Any], *, moved: str | None = None) -> dict[str, Any]:
+        page = adapt_section_cards(page)
         validate_tree(page)
         page["updated_at"] = utc_now_iso()
-        self.last_group = log_page(self.project, self._load_page_or_none(), page, moved=moved)
+        previous = adapt_section_cards(self._read_raw_page_or_none())
+        self.last_group = log_page(self.project, previous, page, moved=moved)
         replace_json(self.project.page_path, page)
         return page
 
@@ -145,7 +153,7 @@ class PageManager:
             "created_at": utc_now_iso(),
             "updated_at": utc_now_iso(),
         }
-        self._save_page(page)
+        page = self._save_page(page)
         if data_date and not self.project.document_id:
             st["data_date"] = data_date
             self.state_mgr.save_state(st)
@@ -352,7 +360,25 @@ class PageManager:
             raise NotFoundError(f"Cannot reorder unknown widget ID(s): {missing}.")
 
         if section is not None:
-            sec_indices = [i for i, w in enumerate(widgets) if str(w.get("section", "00")) == str(section)]
+            section_card = next(
+                (
+                    w
+                    for w in widgets
+                    if w.get("section_card") is True
+                    and not w.get("parent_id")
+                    and str(w.get("section", "00")) == str(section)
+                ),
+                None,
+            )
+            sec_indices = [
+                i
+                for i, w in enumerate(widgets)
+                if (
+                    w.get("parent_id") == section_card["id"]
+                    if section_card
+                    else str(w.get("section", "00")) == str(section)
+                )
+            ]
             sec_widgets = [widgets[i] for i in sec_indices]
             sec_ids = {w["id"] for w in sec_widgets}
             wrong_sec = [wid for wid in order if wid not in sec_ids]
@@ -372,7 +398,14 @@ class PageManager:
             "status": "ok",
             "section": section,
             "widget_order": [
-                w["id"] for w in widgets if section is None or str(w.get("section", "00")) == str(section)
+                w["id"]
+                for w in widgets
+                if section is None
+                or (
+                    w.get("parent_id") == section_card["id"]
+                    if section_card
+                    else str(w.get("section", "00")) == str(section)
+                )
             ],
         }
 
@@ -476,6 +509,7 @@ class PageManager:
         if title:
             page["title"] = title
         page["widgets"].extend(widgets)
+        page = ensure_section_cards(page, [w["id"] for w in widgets])
         self._save_page(page)
         return [w["id"] for w in widgets]
 
@@ -521,7 +555,11 @@ class PageManager:
                 break
         if not replaced:
             widgets.append(validated)
-        page["widgets"] = widgets
+            page["widgets"] = widgets
+            page = ensure_section_cards(page, [widget_id])
+            validated = next(w for w in page["widgets"] if w["id"] == widget_id)
+        else:
+            page["widgets"] = widgets
         self._save_page(page)
 
         emit_event(

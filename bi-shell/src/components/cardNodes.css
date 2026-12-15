@@ -10,6 +10,9 @@
   border-radius: 12px;
   padding: 16px;
 }
+.bih-node-layout {
+  padding: 8px;
+}
 .bih-card-frame > .bih-widget-shell {
   height: 100%;
 }

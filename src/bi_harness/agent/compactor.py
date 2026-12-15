@@ -11,8 +11,13 @@ from bi_harness.agent.llm_config import ResolvedLLMConfig, output_limit
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 
 
-def get_model_context_window(model_id: str) -> int:
+def get_model_context_window(model_id: str, *, model_ref: str | None = None) -> int:
     """Return conservative context window size in tokens for the selected model."""
+    if model_ref:
+        from bi_harness.core.global_config import load_model_context_windows
+
+        if (configured := load_model_context_windows().get(model_ref)) is not None:
+            return configured
     m = (model_id or "").lower()
     if any(k in m for k in ("claude", "opus", "sonnet", "haiku", "gemini", "gpt-5", "o3", "o4")):
         return 200_000
@@ -43,7 +48,7 @@ def estimate_history_tokens(history: list[dict[str, Any]] | None) -> int:
         tcalls = item.get("tool_calls")
         if tcalls:
             try:
-                total += estimate_tokens(json.dumps(tcalls, ensure_ascii=False)[:4000])
+                total += estimate_tokens(json.dumps(tcalls, ensure_ascii=False))
             except Exception:
                 pass
         total += 12  # role + structural framing overhead
@@ -55,6 +60,7 @@ def estimate_context_usage(
     history: list[dict[str, Any]] | None,
     *,
     model_id: str = "",
+    model_ref: str | None = None,
     auto_compact_threshold: int = 75,
 ) -> dict[str, Any]:
     """Compute current context window token usage for the Codex-style progress ring."""
@@ -63,13 +69,20 @@ def estimate_context_usage(
     # Include tool schema overhead (~3200 tokens for BI Harness toolset)
     tool_overhead = 3200
     used = sys_tokens + hist_tokens + tool_overhead
-    max_tokens = get_model_context_window(model_id)
+    configured_window = None
+    if model_ref:
+        from bi_harness.core.global_config import load_model_context_windows
+
+        configured_window = load_model_context_windows().get(model_ref)
+    max_tokens = configured_window or get_model_context_window(model_id)
     usage_pct = round(min(100.0, (used / max(1, max_tokens)) * 100.0), 1)
     return {
         "used_tokens": used,
         "system_tokens": sys_tokens,
         "history_tokens": hist_tokens,
         "max_tokens": max_tokens,
+        "max_tokens_source": "override" if configured_window is not None else "estimate",
+        "model_ref": model_ref,
         "usage_pct": usage_pct,
         "auto_compact_threshold": auto_compact_threshold,
         "message_count": len(history or []),
@@ -197,10 +210,16 @@ async def compact_chat_history(
     system_prompt: str = "",
     persist: bool = True,
     session_id: str = "default",
+    model_ref: str | None = None,
 ) -> dict[str, Any]:
     """Archive older turns into 会话事件日志 and replace them with a structured summary."""
     model_id = llm_cfg.model if llm_cfg else ""
-    before_usage = estimate_context_usage(system_prompt, history, model_id=model_id)
+    before_usage = estimate_context_usage(
+        system_prompt,
+        history,
+        model_id=model_id,
+        model_ref=model_ref,
+    )
 
     if len(history) <= 1:
         return {
@@ -242,7 +261,12 @@ async def compact_chat_history(
 
         Journal(project, session_id).append("checkpoint", {"summary": summary_msg, "count": len(older)})
 
-    after_usage = estimate_context_usage(system_prompt, compacted_history, model_id=model_id)
+    after_usage = estimate_context_usage(
+        system_prompt,
+        compacted_history,
+        model_id=model_id,
+        model_ref=model_ref,
+    )
     before_tok = before_usage["used_tokens"]
     after_tok = after_usage["used_tokens"]
     saved_tok = max(0, before_tok - after_tok)

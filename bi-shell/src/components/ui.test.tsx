@@ -139,7 +139,7 @@ test('settings is a separate page, theme is independent from board theme, reset 
     expect.objectContaining({ left_width: 254, right_open: false, preview_width: 668 }),
   );
   fireEvent.click(screen.getByText('权限与执行'));
-  expect(await screen.findByText('默认权限')).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: '全局默认权限' })).toBeTruthy();
 });
 
 test('skill install defaults to global, stages the source and requires explicit confirmation', async () => {
@@ -152,7 +152,7 @@ test('skill install defaults to global, stages the source and requires explicit 
       return ok({ token: 'ticket', scope: 'user', name: 'gap-example', scripts: ['check.py'] });
     return ok({ ok: true });
   });
-  render(<UnifiedSettingsModal {...props} initialSection="skills_mcp" />);
+  render(<UnifiedSettingsModal {...props} initialSection="skills" />);
   fireEvent.change(screen.getByLabelText('安装来源'), { target: { value: '/tmp/mock-skill' } });
   fireEvent.click(screen.getByText('预览安装'));
   await screen.findByText(/check.py/);

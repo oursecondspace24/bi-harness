@@ -66,10 +66,6 @@ with tempfile.TemporaryDirectory() as tmp:
         assert api(scoped + "/files/ingest-to-db", {"path": "orders.csv", "table_name": "orders"})["row_count"] == 2
         binding = api(scoped + "/external")
         assert binding["sources"][0]["mode"] == "reference" and not binding["embedded"]
-        link = api("skills/link", {"id": next(s["id"] for s in api("skills")["skills"] if s["name"] == "gap")})
-        assert link["url"].startswith(f"http://127.0.0.1:{hello['port']}/skills/gap/") and token not in link["url"]
-        with urlopen(link["url"], timeout=12) as response, zipfile.ZipFile(io.BytesIO(response.read())) as z:
-            assert "gap/SKILL.md" in z.namelist() and all(n.startswith("gap/") for n in z.namelist())
         api(
             scoped + "/views",
             {"view_name": "mart_total", "sql_text": "WITH input AS (SELECT n FROM orders) SELECT SUM(n) AS n FROM input"},
@@ -85,6 +81,13 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not api(project + "/overview?session_id=new")["relations"]
         assert api("projects", {"project_id": "smoke", "title": "Smoke"})["project_id"] == "smoke"
         assert any(s["name"] == "gap" for s in api("skills")["skills"])
+        skill_id = next(s["id"] for s in api("skills/manage")["skills"] if s["name"] == "gap")
+        link = api("skills/link", {"id": skill_id})
+        assert link["text"] == "下载并安装此Skill " + link["url"]
+        assert link["url"].startswith(f"http://127.0.0.1:{hello['port']}/skills/gap/") and token not in link["url"]
+        with urlopen(link["url"], timeout=12) as response, zipfile.ZipFile(io.BytesIO(response.read())) as archive:
+            assert "gap/SKILL.md" in archive.namelist()
+            assert all(name.startswith("gap/") for name in archive.namelist())
         assert api("projects/smoke/files/run-python", {"code": "print(7 * 6)"})["stdout"].strip() == "42"
         api("projects/smoke/files/run-sql", {"sql": "create table sales as select 42 as n"})
         draft = api(
@@ -106,7 +109,8 @@ with tempfile.TemporaryDirectory() as tmp:
         opened = api("documents/open", {"path": str(file)})
         assert opened["title"] == "report"
         base = f"projects/{opened['project_id']}/documents/{opened['document_id']}"
-        wid = api(base + "/overview")["page"]["widgets"][0]["id"]
+        page = api(base + "/overview")["page"]
+        wid = next(w["id"] for w in page["widgets"] if w["type"] == "data_table")
         assert api(base + f"/widgets/{wid}/query", {})["rows"] == [{"n": 42}]
         print(
             "PASS: clean startup, project, mentions, skill ZIP, Python, isolated BIHX v3 sources, save/open and widget query"

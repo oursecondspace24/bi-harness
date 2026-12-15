@@ -10,32 +10,30 @@ vi.mock('../platform/bridge', () => ({ apiFetch: vi.fn(), confirmAction: async (
 const http = vi.mocked(apiFetch);
 const ok = (data: unknown) => new Response(JSON.stringify(data));
 const provider = { id: 'a'.repeat(32), name: 'Example', models: ['sample'] };
-const named: PublicLLMStatus = {
-  configured: true,
-  active_source: provider.id,
+const empty: PublicLLMStatus = {
+  configured: false,
+  active_source: null,
   mode: 'manual',
   protocol: 'openai',
-  model: 'sample',
-  claude_code: { available: false, base_url: '', default_model: '', key_hint: '', models: [] },
+  model: '',
   manual: { base_url: '', has_api_key: false, key_hint: '', protocol: 'openai', model: '', custom_models: [] },
 };
-const dual: PublicLLMStatus = {
-  ...named,
+const named: PublicLLMStatus = {
+  ...empty,
+  configured: true,
+  active_source: provider.id,
+  model: 'sample',
+};
+const configured: PublicLLMStatus = {
+  ...empty,
+  configured: true,
   active_source: 'manual',
   model: 'manual-one',
-  claude_code: {
-    ...named.claude_code,
-    available: true,
-    base_url: 'https://local.example',
-    default_model: 'claude-default',
-    selected_model: 'claude-picked',
-    selected_protocol: 'anthropic',
-    models: [{ id: 'claude-default', label: 'claude-default' }],
-  },
   manual: {
-    ...named.manual,
-    base_url: 'https://manual.example',
+    base_url: 'https://manual.example/v1',
     has_api_key: true,
+    key_hint: '••••••••',
+    protocol: 'openai',
     model: 'manual-one',
     custom_models: ['manual-two'],
   },
@@ -67,12 +65,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-test('a named default uses its provider ID for the connection test and benchmark, not the stored editor mode', async () => {
+test('a named provider remains the default without exposing a second Claude API mode', async () => {
   const onLlmSaved = vi.fn();
   const { rerender } = render(<SettingsModels llmStatus={null} onLlmSaved={onLlmSaved} />);
   rerender(<SettingsModels llmStatus={named} onLlmSaved={onLlmSaved} />);
   await screen.findByText('当前默认：Example · sample · openai');
   expect((screen.getByLabelText('自定义服务商') as HTMLInputElement).checked).toBe(true);
+  expect(screen.queryByText('Claude Code 本地 API')).toBeNull();
   expect(screen.queryByText('保存模型配置')).toBeNull();
   click('测试连通');
   await screen.findByText(/连通成功/);
@@ -81,14 +80,12 @@ test('a named default uses its provider ID for the connection test and benchmark
   fireEvent.click(screen.getByText(/测试选中模型/));
   await screen.findByText(/首字 5 ms/);
   expect(body('benchmark')).toEqual([{ ref: `${provider.id}::sample` }]);
-  click('手动配置 API');
-  expect(model().textContent).not.toContain('sample');
+  click('自定义 API');
   expect((screen.getByText('测试连通') as HTMLButtonElement).disabled).toBe(true);
-  expect((screen.getByText('刷新模型') as HTMLButtonElement).disabled).toBe(true);
 });
 
-test('local and manual selections, fetched models and custom IDs remain independent across switching and saving', async () => {
-  render(<Page initial={dual} />);
+test('model refresh, connection testing and API save share one integrated editor', async () => {
+  render(<Page initial={configured} />);
   await screen.findByText('Example · 1');
   expect(model().textContent).toBe('manual-one');
   click('刷新模型');
@@ -96,44 +93,41 @@ test('local and manual selections, fetched models and custom IDs remain independ
   expect(body('models')).toEqual([{ provider_id: 'manual', model: 'manual-one' }]);
   fireEvent.click(model());
   fireEvent.click(screen.getByRole('option', { name: 'manual-remote' }));
-  click('Claude Code 本地 API');
-  expect(model().textContent).toBe('claude-picked');
-  expect(screen.getByText('Anthropic Messages')).toBeTruthy();
-  fireEvent.click(model());
-  expect(screen.queryByRole('option', { name: 'manual-remote' })).toBeNull();
-  fireEvent.click(screen.getByRole('option', { name: 'claude-default' }));
-  fireEvent.change(screen.getByLabelText('自定义模型 ID'), { target: { value: 'claude-new' } });
-  click('手动配置 API');
-  expect(model().textContent).toBe('manual-remote');
-  expect(screen.getByText('OpenAI Chat Completions')).toBeTruthy();
-  expect((screen.getByLabelText('自定义模型 ID') as HTMLInputElement).value).toBe('');
-  fireEvent.change(screen.getByLabelText('API Key / Auth Token'), { target: { value: 'placeholder' } });
-  click('Claude Code 本地 API');
-  expect(model().textContent).toBe('claude-default');
+  fireEvent.change(screen.getByLabelText('API Key / Auth Token'), { target: { value: 'synthetic-key' } });
   click('测试连通');
   await screen.findByText(/连通成功/);
-  expect(body('test')).toEqual([{ provider_id: 'claude', model: 'claude-new' }]);
-  http.mockResolvedValueOnce(
-    ok({ ...dual, active_source: 'claude_code', mode: 'claude_code', protocol: 'anthropic', model: 'claude-new' }),
-  );
+  expect(body('test')).toEqual([
+    {
+      mode: 'manual',
+      protocol: 'openai',
+      model: 'manual-remote',
+      base_url: 'https://manual.example/v1',
+      api_key: 'synthetic-key',
+    },
+  ]);
+  http.mockResolvedValueOnce(ok({ ...configured, model: 'manual-remote' }));
   click('保存模型配置');
   await screen.findByText('模型与 API 配置已保存');
-  expect(body('config')).toEqual([{ mode: 'claude_code', model: 'claude-new', protocol: 'anthropic' }]);
-  expect(model().textContent).toBe('claude-new');
-  click('手动配置 API');
-  click('测试连通');
-  await screen.findByText(/连通成功/);
-  expect(body('test')[1]).toEqual({
-    mode: 'manual',
-    model: 'manual-remote',
-    protocol: 'openai',
-    base_url: 'https://manual.example',
-    api_key: 'placeholder',
-  });
+  expect(body('config')).toEqual([
+    {
+      mode: 'manual',
+      protocol: 'openai',
+      model: 'manual-remote',
+      base_url: 'https://manual.example/v1',
+      api_key: 'synthetic-key',
+    },
+  ]);
+});
+
+test('model settings do not expose Claude Code API discovery or import controls', async () => {
+  render(<SettingsModels llmStatus={configured} onLlmSaved={vi.fn()} />);
+  await screen.findByText('Example · 1');
+  expect(screen.queryByText('读取并保存')).toBeNull();
+  expect(screen.queryByText('Claude Code 本地 API')).toBeNull();
+  expect(screen.queryByText(/读取本地.*API|从 Claude Code.*读取/i)).toBeNull();
 });
 
 test('adding or removing the only profile refreshes the active default without reopening settings', async () => {
-  const empty = { ...named, active_source: null, configured: false, model: '' };
   let exists = false;
   http.mockImplementation(async (url, init) => {
     if (url === '/api/llm/config') return ok(exists ? named : empty);
@@ -141,22 +135,59 @@ test('adding or removing the only profile refreshes the active default without r
       exists = !JSON.parse(String(init.body)).remove;
       return ok({ ok: true });
     }
-    return ok({ providers: exists ? [provider] : [] });
+    if (url === '/api/llm/providers') return ok({ providers: exists ? [provider] : [] });
+    throw new Error(`Unexpected request: ${url}`);
   });
   render(<Page initial={empty} />);
-  click('添加 API 服务商');
-  fireEvent.submit(screen.getByText('添加服务商').closest('form')!);
+  click('添加服务商');
+  fireEvent.submit(screen.getByText('保存服务商').closest('form')!);
   await screen.findByText('当前默认：Example · sample · openai');
   click('移除');
-  await screen.findByText(/尚未配置默认模型/);
+  await screen.findByText(/尚未配置默认接口/);
   expect(screen.queryByText('自定义服务商')).toBeNull();
 });
 
-test('environment defaults probe the default catalog provider instead of manual', async () => {
-  render(<Page initial={{ ...named, active_source: 'env' }} />);
+test('model effort overrides remain scoped to a provider and model', async () => {
+  const providerWithEffort = {
+    id: provider.id,
+    name: 'Example',
+    models: ['sample'],
+    efforts: { sample: ['low'] },
+  };
+  http.mockImplementation(async (url) =>
+    url === '/api/llm/providers' ? ok({ providers: [providerWithEffort] }) : ok({ ok: true }),
+  );
+  render(<SettingsModels llmStatus={empty} onLlmSaved={vi.fn()} />);
+  fireEvent.click(await screen.findByText('思考强度'));
+  fireEvent.click(screen.getByLabelText(/自动识别/));
+  fireEvent.click(screen.getByLabelText(/最高/));
+  fireEvent.click(screen.getByText('保存'));
+  await screen.findByText(/已更新此模型/);
+  const call = http.mock.calls.find(([url]) => url === '/api/llm/efforts');
+  expect(JSON.parse(String(call?.[1]?.body))).toEqual({ ref: `${provider.id}::sample`, levels: ['low', 'max'] });
+});
+
+test('context window capacity can be configured per provider model', async () => {
+  const providerWithWindow = {
+    ...provider,
+    context_windows: { sample: 128_000 },
+    context_window_overrides: {},
+  };
+  http.mockImplementation(async (url, init) => {
+    if (url === '/api/llm/providers') return ok({ providers: [providerWithWindow] });
+    if (url === '/api/llm/context-windows' && init?.method === 'POST') return ok({ status: 'ok' });
+    return ok({ ok: true });
+  });
+  render(<SettingsModels llmStatus={empty} onLlmSaved={vi.fn()} />);
   await screen.findByText('Example · 1');
-  expect((screen.getByLabelText('环境变量') as HTMLInputElement).checked).toBe(true);
-  click('测试连通');
-  await screen.findByText(/连通成功/);
-  expect(body('test')).toEqual([{ provider_id: 'default', model: 'sample' }]);
+  expect(screen.getByText('估算 · 128,000 tokens')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '设置上下文窗口 Example / sample' }));
+  expect(screen.getByText(/128,000 tokens · 按模型名称估算/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('上下文窗口容量（tokens）'), { target: { value: '1000000' } });
+  fireEvent.click(screen.getByText('保存窗口'));
+  await screen.findByText('已保存模型上下文窗口');
+  const call = http.mock.calls.find(
+    ([url, init]) => url === '/api/llm/context-windows' && init?.method === 'POST',
+  );
+  expect(JSON.parse(String(call?.[1]?.body))).toEqual({ ref: `${provider.id}::sample`, tokens: 1_000_000 });
 });

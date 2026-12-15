@@ -120,6 +120,147 @@ async def test_effort_retries_only_explicit_parameter_rejection(
 
 
 @pytest.mark.asyncio
+async def test_turn_limit_counts_model_requests_and_keeps_completed_tool_calls(isolated_workspace, monkeypatch):
+    ws = isolated_workspace
+    synthetic_provider(ws)
+    p = ws.init_project("turn-limit")
+    requests = []
+
+    async def model_step(client, url, headers, payload):
+        requests.append(payload)
+        yield {
+            "kind": "step_complete",
+            "content": "",
+            "tool_calls": [
+                {"id": "call-1", "function": {"name": "schema_list", "arguments": "{}"}},
+                {"id": "call-2", "function": {"name": "schema_list", "arguments": "{}"}},
+            ],
+        }
+
+    monkeypatch.setattr(runner, "_stream_openai_step", model_step)
+    events = [
+        event
+        async for event in runner.run_agent_turn_stream(
+            ws, p, user_message="inspect schema", max_turns=1
+        )
+    ]
+    done = events[-1]
+    assert len(requests) == 1
+    assert len(done["tool_calls"]) == 2
+    assert done["status"] == "max_turns"
+    assert "已达到本次模型交互上限（1 轮）" in done["assistant_message"]
+    assert "每轮是一次模型请求" in done["assistant_message"]
+    assert "多个工具调用" in done["assistant_message"]
+    assert "已完成的操作和结果已保留" in done["assistant_message"]
+
+
+@pytest.mark.asyncio
+async def test_runner_has_no_default_model_request_ceiling(isolated_workspace, monkeypatch):
+    ws = isolated_workspace
+    synthetic_provider(ws)
+    p = ws.init_project("unbounded-turn")
+    requests = []
+
+    async def model_step(client, url, headers, payload):
+        requests.append(payload)
+        if len(requests) <= 13:
+            yield {
+                "kind": "step_complete",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"call-{len(requests)}",
+                        "function": {"name": "schema_list", "arguments": "{}"},
+                    }
+                ],
+            }
+        else:
+            yield {"kind": "text_delta", "delta": "Finished after extended work."}
+            yield {"kind": "step_complete", "content": "Finished after extended work.", "tool_calls": []}
+
+    monkeypatch.setattr(runner, "_stream_openai_step", model_step)
+    events = [event async for event in runner.run_agent_turn_stream(ws, p, user_message="long task")]
+
+    assert len(requests) == 14
+    assert events[-1]["status"] == "ok"
+    assert "Finished after extended work." in events[-1]["assistant_message"]
+    status_messages = [event["message"] for event in events if event["type"] == "status"]
+    assert any("模型交互第 13 轮" in message for message in status_messages)
+
+
+@pytest.mark.asyncio
+async def test_runner_compacts_context_during_an_unbounded_job(isolated_workspace, monkeypatch):
+    ws = isolated_workspace
+    synthetic_provider(ws)
+    p = ws.init_project("long-context")
+    requests = []
+
+    async def fake_compact(workspace, project, history, **kwargs):
+        summary = "已读取数据表并保留任务目标。"
+        compacted_history = [
+            {
+                "role": "assistant",
+                "kind": "compacted_summary",
+                "content": f"<compacted_summary>{summary}</compacted_summary>",
+            }
+        ]
+        return {
+            "compacted_history": compacted_history,
+            "summary": summary,
+            "archived_count": len(history),
+            "before_tokens": 500,
+            "after_tokens": 100,
+            "saved_pct": 80.0,
+            "usage": runner.estimate_context_usage(
+                kwargs["system_prompt"], compacted_history, model_id="gpt-5.2", auto_compact_threshold=1
+            ),
+        }
+
+    async def model_step(client, url, headers, payload):
+        requests.append(payload)
+        if len(requests) == 1:
+            yield {
+                "kind": "step_complete",
+                "content": "",
+                "tool_calls": [{"id": "call", "function": {"name": "schema_list", "arguments": "{}"}}],
+            }
+        else:
+            yield {"kind": "text_delta", "delta": "Done."}
+            yield {"kind": "step_complete", "content": "Done.", "tool_calls": []}
+
+    monkeypatch.setattr(runner, "compact_chat_history", fake_compact)
+    monkeypatch.setattr(runner, "_stream_openai_step", model_step)
+    events = [
+        event
+        async for event in runner.run_agent_turn_stream(
+            ws, p, user_message="long task", auto_compact_threshold=1
+        )
+    ]
+
+    assert events[-1]["status"] == "ok"
+    assert any(event.get("during_job") for event in events if event["type"] == "context_compacted")
+    assert len(requests) == 2
+    assert "已读取数据表并保留任务目标" in requests[1]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["hello", "/goal finish this"])
+async def test_agent_jobs_have_no_fixed_model_interaction_budget(isolated_workspace, message):
+    ws = isolated_workspace
+    p = ws.init_project("turn-budget")
+    received = []
+
+    async def run(*args, **kwargs):
+        received.append((kwargs["command_mode"], kwargs["max_turns"]))
+        yield {"type": "done", "status": "ok", "assistant_message": "done"}
+
+    job = AgentJobManager().start_job(ws, p, message=message, runner_fn=run)
+    await job.task
+    assert received == [("goal" if message.startswith("/goal") else "normal", None)]
+    assert job.max_turns is None
+
+
+@pytest.mark.asyncio
 async def test_anthropic_opaque_blocks_remain_in_single_tool_loop(isolated_workspace, monkeypatch):
     ws = isolated_workspace
     synthetic_provider(ws, "claude-opus-4-6", "anthropic")
@@ -248,7 +389,7 @@ async def test_adopt_created_board_if_user_has_not_switched(isolated_workspace):
 
 
 @pytest.mark.asyncio
-async def test_sessions_api_swarm_freezes_models_paths_and_role_efforts(isolated_workspace, monkeypatch):
+async def test_sessions_api_ignores_retired_agent_roles_and_keeps_queue_context(isolated_workspace, monkeypatch):
     import asyncio
 
     from bi_harness.server import app, harness
@@ -260,36 +401,30 @@ async def test_sessions_api_swarm_freezes_models_paths_and_role_efforts(isolated
     monkeypatch.setattr(app, "GLOBAL_JOB_MANAGER", manager)
     monkeypatch.setattr(harness, "jobs", manager)
     synthetic_provider(ws)
-    llm_config.cache_models("manual", [{"id": "gpt-5.4", "label": "Fast"}])
     did = documents.create_draft(ws, p, "Test", [])["document_id"]
     root = "/api/projects/composeapi"
     calls = []
+    started = asyncio.Event()
+    release = asyncio.Event()
 
-    def respond(request):
-        body = json.loads(request.content)
-        prompt = body["messages"][-1]["content"]
-        assert "orders.md" in prompt and "no-implicit-content" not in prompt
-        calls.append((body["model"], body.get("reasoning_effort")))
-        text = "report"
-        if "JSON 数组" in prompt:
-            text = json.dumps(
-                [
-                    {"role": "analysis", "task": "totals", "model": "manual::gpt-5.4"},
-                    {"role": "check", "task": "check", "model": "manual::gpt-5.4"},
-                ]
-            )
-        return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+    async def simulated(*args, **kwargs):
+        calls.append((kwargs["user_message"], kwargs["command_mode"], kwargs["effort"]))
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+        yield {"type": "done", "status": "ok", "assistant_message": "report"}
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(ws)), base_url="http://studio.test"
     ) as api:
-        mock_http(monkeypatch, respond)
+        monkeypatch.setattr(runner, "run_agent_turn_stream", simulated)
         info = await api.get(root + "/overview?session_id=new")
         assert info.is_success and not Journal(p, "new").path.exists()
         settings = {
             "orchestrate": True,
             "planner": "manual::gpt-5.2",
             "executor": "manual::gpt-5.4",
+            "worker": "manual::gpt-5.4",
             "document_id": did,
             "effort": "high",
             "executor_effort": "medium",
@@ -297,8 +432,8 @@ async def test_sessions_api_swarm_freezes_models_paths_and_role_efforts(isolated
         }
         created = (await api.post(root + "/sessions", json=settings)).json()
         sid = created["session_id"]
-        assert all(created[k] == v for k, v in settings.items()) and sid != "new"
-        assert (await api.patch(root + "/sessions/" + sid, json={"worker_effort": "unknown"})).status_code == 400
+        assert created["planner"] == "manual::gpt-5.2" and created["effort"] == "high" and sid != "new"
+        assert not any(key in created for key in ("orchestrate", "executor", "worker", "executor_effort", "worker_effort"))
         assert (await api.get(root + "/overview", params={"session_id": sid})).json()["document_id"] == did
         start = (
             await api.post(
@@ -306,32 +441,23 @@ async def test_sessions_api_swarm_freezes_models_paths_and_role_efforts(isolated
             )
         ).json()["job"]
         assert start["document_id"] == did
+        assert start["max_turns"] is None
         job = manager.get_job(p.project_id, sid)
-        async with asyncio.timeout(5):
-            while not job.pending_prompt and not job.task.done():
-                await asyncio.sleep(0)
-            assert job.pending_prompt is not None, job.events
-            tasks = job.pending_prompt.payload["tasks"]
-            assert all(t["effort"] == "low" for t in tasks)
-            queue = root + "/sessions/" + sid + "/queue"
-            pending = (
-                await api.post(queue, json={"message": "next", "file_refs": ["orders.md"], "effort": "xhigh"})
-            ).json()
-            assert pending["options"]["effort"] == "xhigh" and pending["document_id"] == did
-            assert (await api.delete(queue + "/" + pending["id"])).json()["file_refs"] == ["orders.md"]
-            assert (await api.delete(queue + "/" + pending["id"])).status_code == 409
-            assert (
-                await api.patch(root + "/sessions/" + sid, json={"worker_effort": "high", "executor_effort": "low"})
-            ).is_success
-            answer = {"approved": True, "tasks": [tasks[0], {**tasks[1], "effort": "xhigh"}]}
-            assert (await api.post(root + "/agent/answer", params={"session_id": sid}, json={"answer": answer})).json()[
-                "ok"
-            ]
-            await job.task
+        await asyncio.wait_for(started.wait(), 3)
+        queue = root + "/sessions/" + sid + "/queue"
+        pending = (
+            await api.post(queue, json={"message": "next", "file_refs": ["orders.md"], "effort": "xhigh"})
+        ).json()
+        assert pending["options"]["effort"] == "xhigh" and pending["document_id"] == did
+        assert (await api.delete(queue + "/" + pending["id"])).json()["file_refs"] == ["orders.md"]
+        assert (await api.delete(queue + "/" + pending["id"])).status_code == 409
+        assert (await api.patch(root + "/sessions/" + sid, json={"worker_effort": "unknown"})).is_success
+        release.set()
+        await asyncio.wait_for(job.task, 3)
         assert job.status == "done", job.events
-        assert calls[0] == ("gpt-5.2", "high")
-        assert sorted(calls[1:3]) == [("gpt-5.4", "low"), ("gpt-5.4", "xhigh")]
-        assert calls[3:] == [("gpt-5.2", "high"), ("gpt-5.4", "medium")]
+        assert len(calls) == 1 and calls[0][1:] == ("normal", "high")
+        assert not job.pending_prompt
+        assert not any(event["type"] in ("swarm_plan", "worker") for event in job.events)
         assert "no-implicit-content" not in Journal(p, sid).path.read_text()
 
 

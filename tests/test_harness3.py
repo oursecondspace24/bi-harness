@@ -92,15 +92,13 @@ def test_document_roundtrip_and_index(isolated_workspace, tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_swarm_and_orchestrator_handoffs(isolated_workspace, monkeypatch):
+async def test_legacy_orchestration_settings_are_ignored(isolated_workspace, monkeypatch):
     from bi_harness.agent import runner
     from bi_harness.agent.llm_config import save_llm_settings
-    from bi_harness.core.global_config import save_global_settings
 
     ws = isolated_workspace
     p = ws.init_project("team")
     mgr = AgentJobManager()
-    save_global_settings({"swarm_concurrency": 1, "swarm_limit": 3})
     save_llm_settings(
         ws,
         {
@@ -113,45 +111,22 @@ async def test_swarm_and_orchestrator_handoffs(isolated_workspace, monkeypatch):
     )
     journal = Journal(p)
     journal.update({"orchestrate": True, "planner": "manual::plan", "executor": "manual::fast"})
-    running = 0
-    peak = 0
-    executions = 0
+    assert "orchestrate" not in journal.view()["meta"]
+    assert "executor" not in journal.view()["meta"]
+    calls = []
 
     async def simulation(*a, **kw):
-        nonlocal running, peak, executions
-        if runner.worker_mode.get():
-            assert "terminal_run" not in [t["function"]["name"] for t in runner._all_openai_tools()]
-            running += 1
-            peak = max(peak, running)
-            await asyncio.sleep(0.01)
-            running -= 1
-            response = (
-                json.dumps([{"task": "A", "model": "manual::fast"}, {"task": "B", "model": "manual::fast"}])
-                if "JSON 数组" in kw["user_message"]
-                else "plan"
-            )
-            yield {"type": "done", "status": "ok", "assistant_message": response}
-            return
-        executions += 1
-        assert kw["llm_override"]["model"] == "fast"
+        calls.append((kw["user_message"], kw["command_mode"], kw["llm_override"]["model"]))
         yield {
             "type": "done",
             "status": "ok",
-            "tool_calls": [{"error": executions < 3, "tool": "mock"}],
             "assistant_message": "result",
         }
 
-    monkeypatch.setattr(runner, "run_agent_turn_stream", simulation)
-    job = mgr.start_job(ws, p, message="/swarm compose")
-    async with asyncio.timeout(4):
-        while not job.pending_prompt and not job.task.done():
-            await asyncio.sleep(0.01)
-        assert job.pending_prompt.kind == "swarm_plan"
-        assert not job.workers
-        mgr.submit_user_answer("team", answer={"approved": True})
-        await job.task
-    assert job.status == "done" and executions == 3 and peak == 1
-    assert len([ev for ev in job.events if ev["type"] == "worker" and ev["state"] == "done"]) == 2
+    job = mgr.start_job(ws, p, message="/swarm compose", runner_fn=simulation)
+    await job.task
+    assert job.status == "done"
+    assert calls == [("/swarm compose", "normal", "plan")]
     assert journal.history()[-1]["content"] == "result"
 
 

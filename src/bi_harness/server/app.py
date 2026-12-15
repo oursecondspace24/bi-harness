@@ -26,6 +26,7 @@ from bi_harness.agent.approvals import GLOBAL_APPROVAL_BROKER
 from bi_harness.agent.compactor import compact_chat_history, estimate_context_usage
 from bi_harness.agent.job_manager import GLOBAL_JOB_MANAGER
 from bi_harness.agent.llm_config import (
+    context_window_ref,
     fetch_remote_models,
     get_public_llm_status,
     model_ref,
@@ -42,7 +43,7 @@ from bi_harness.context.manager import ContextManager
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.events import GLOBAL_EVENT_BUS, emit_event
 from bi_harness.core.global_config import (
-    import_local_cli_mcp_servers,
+    get_bih_home,
     list_recent_workspaces,
     load_global_settings,
     load_mcp_servers,
@@ -269,8 +270,6 @@ class CatalogApplyModuleRequest(BaseModel):
 class AgentStartRequest(BaseModel):
     file_refs: list[str] = []
     effort: str | None = None
-    executor_effort: str | None = None
-    worker_effort: str | None = None
     target_widget_id: str | None = None
     revision: str | None = None
     active_global_filters: dict[str, Any] = {}
@@ -301,12 +300,20 @@ class CompactRequest(BaseModel):
     keep_recent: int = 4
 
 
+def _context_usage_model(ws: Workspace, planner_ref: str, fallback_model: str = "") -> tuple[str, str | None]:
+    selection = model_ref(planner_ref) if planner_ref else {}
+    cfg = resolve_effective_llm_config(ws, selection or None)
+    model_id = str(selection.get("model") or (cfg.model if cfg else fallback_model) or "")
+    configured_ref = planner_ref if selection.get("provider_id") else context_window_ref(cfg)
+    return model_id, configured_ref
+
+
 def create_app(
     workspace: Workspace | None = None, *, auth_token: str | None = None, initial_folder: str | None = None
 ) -> FastAPI:
     ws = workspace or Workspace()
     effective_token = auth_token if auth_token is not None else os.environ.get("BIH_AUTH_TOKEN", "").strip()
-    app = FastAPI(title="BI Harness Studio", version="3.2.0")
+    app = FastAPI(title="BI Harness Studio", version="3.2.1")
 
     app.include_router(studio.router(ws, initial_folder))
     app.include_router(composer.router(ws))
@@ -383,7 +390,7 @@ def create_app(
             "builtin_llm_configured": resolve_effective_llm_config(ws) is not None,
         }
 
-    # --- Built-in LLM Provider Configuration (Claude Code local proxy + Manual) ---
+    # --- Built-in LLM Provider Configuration ---
     @app.get("/api/llm/config")
     def api_get_llm_config():
         return get_public_llm_status(ws)
@@ -494,10 +501,16 @@ def create_app(
         page = pm.inspect_page().get("page")
         sys_prompt_prev = build_system_prompt(ws, p)
         llm_status = get_public_llm_status(ws)
+        model_id, context_ref = _context_usage_model(
+            ws,
+            str(view["meta"].get("planner") or ""),
+            str(llm_status.get("model") or ""),
+        )
         ctx_usage = estimate_context_usage(
             sys_prompt_prev,
             view["history"],
-            model_id=model_ref(view["meta"]["planner"])["model"] or llm_status.get("model", ""),
+            model_id=model_id,
+            model_ref=context_ref,
         )
         state = sm.load_state()
         boards = documents.listing(p)
@@ -960,8 +973,9 @@ def create_app(
         body = body if isinstance(body, dict) else {}
         saved = save_global_settings(body)
         get_cached_mcp_tools(changed="mcp_client" in body)
-        if "external_skills" in body or "shared_knowledge_dir" in body:
+        if "external_skills" in body:
             downloads.revoke(external_only=True)
+        if "external_skills" in body or "shared_knowledge_dir" in body:
             emit_event(ws, "skills_changed", {})
         return {"status": "ok", "settings": saved, "skills": SkillManager(ws).list_skills()}
 
@@ -972,16 +986,27 @@ def create_app(
             "cached_tools": get_cached_mcp_tools(),
         }
 
+    @app.get("/api/mcp/connection-config")
+    def api_mcp_connection_config():
+        executable = Path(sys.executable).resolve()
+        bundled = bool(getattr(sys, "frozen", False)) or executable.name.startswith("bih-server")
+        return {
+            "enabled": bool(load_global_settings()["mcp_server"]),
+            "command": str(executable),
+            "args": ["mcp"] if bundled else ["-m", "bi_harness.cli.main", "mcp"],
+            "env": {
+                "BIH_WORKSPACE": str(ws.root),
+                "BIH_DATA_DIR": str(ws.data_dir),
+                "BIH_HOME": str(get_bih_home()),
+            },
+        }
+
     @app.post("/api/mcp/servers")
     async def api_save_mcp_servers(request: Request):
         body = await request.json()
         servers = body.get("servers", body) if isinstance(body, dict) else {}
         saved = save_mcp_servers(servers if isinstance(servers, dict) else {})
         return {"status": "ok", "servers": saved, "cached_tools": get_cached_mcp_tools(changed=True)}
-
-    @app.post("/api/mcp/import-local")
-    def api_import_local_mcp():
-        return import_local_cli_mcp_servers()
 
     @app.post("/api/mcp/servers/{server_name}/discover")
     async def api_discover_mcp_server(server_name: str):
@@ -1284,8 +1309,6 @@ def create_app(
             command_mode=body.command_mode,
             file_refs=body.file_refs,
             effort=body.effort,
-            executor_effort=body.executor_effort,
-            worker_effort=body.worker_effort,
             target_widget_id=body.target_widget_id,
             revision=body.revision,
             filters=body.active_global_filters,
@@ -1365,6 +1388,7 @@ def create_app(
             system_prompt=sys_prompt,
             persist=True,
             session_id=session_id,
+            model_ref=context_window_ref(llm_cfg),
         )
         emit_event(ws, "chat_updated", {"project_id": project_id, "compacted": True})
         return res
@@ -1376,11 +1400,17 @@ def create_app(
         history = journal.history()
         llm_status = get_public_llm_status(ws)
         sys_prompt = build_system_prompt(ws, p)
+        model_id, context_ref = _context_usage_model(
+            ws,
+            str(journal.view()["meta"].get("planner") or ""),
+            str(llm_status.get("model") or ""),
+        )
         return {
             "usage": estimate_context_usage(
                 sys_prompt,
                 history,
-                model_id=str(llm_status.get("model") or ""),
+                model_id=model_id,
+                model_ref=context_ref,
             )
         }
 

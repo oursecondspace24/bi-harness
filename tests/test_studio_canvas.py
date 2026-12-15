@@ -67,10 +67,10 @@ def test_component_crud_revisions_and_move(board, monkeypatch):
         base + "/widgets/reorder",
         json={"revision": r.json()["revision"], "widget_id": "a", "target": "c", "after": True},
     ).is_success
-    assert [w["id"] for w in pm._load_page()["widgets"]] == ["b", "c", "a"]
+    assert [w["id"] for w in pm._load_page()["widgets"] if not w.get("section_card")] == ["b", "c", "a"]
     assert changes.get_widget(pm, "a")["widget"]["section"] == "01"
     assert c.post(base + "/changes/undo").is_success
-    assert [w["id"] for w in pm._load_page()["widgets"]] == ["a", "b", "c"]
+    assert [w["id"] for w in pm._load_page()["widgets"] if not w.get("section_card")] == ["a", "b", "c"]
     assert c.post(base + "/changes/redo").is_success
     created = c.post(
         base + "/widgets", json={"spec": {"type": "insight_markdown", "title": "New", "markdown": "Hi"}}
@@ -160,7 +160,7 @@ async def test_failure_keeps_successful_steps(board):
 def test_sparse_legacy_patch_preserves_all_query_fields(board, monkeypatch):
     _, p, pm, c = board
     spec = pm._load_page()
-    widget = spec["widgets"][0]
+    widget = next(w for w in spec["widgets"] if w["id"] == "a")
     widget["query"] = {
         "view": "v",
         "sql_query": "SELECT * FROM v",
@@ -299,12 +299,26 @@ def test_page_info_reorder_and_module_history(board):
     assert pm._load_page()["title"] == "Hello"
     pm.reorder_widgets(order=["b", "c", "a"])
     changes.replay(pm)
-    assert list(changes.index(pm._load_page())) == ["a", "b", "c"]
+    assert [wid for wid, widget in changes.index(pm._load_page()).items() if not widget.get("section_card")] == [
+        "a",
+        "b",
+        "c",
+    ]
     items = [{"id": k, "type": "data_table", "title": k} for k in ("n1", "n2")]
     pm.insert_widgets(items)
     changes.replay(pm)
-    assert list(changes.index(pm._load_page())) == ["a", "b", "c"]
+    assert [wid for wid, widget in changes.index(pm._load_page()).items() if not widget.get("section_card")] == [
+        "a",
+        "b",
+        "c",
+    ]
     changes.replay(pm, redo=True)
-    assert list(changes.index(pm._load_page())) == ["a", "b", "c", "n1", "n2"]
+    assert [wid for wid, widget in changes.index(pm._load_page()).items() if not widget.get("section_card")] == [
+        "a",
+        "b",
+        "c",
+        "n1",
+        "n2",
+    ]
     with pytest.raises(HarnessError):
         pm.insert_widgets(items)

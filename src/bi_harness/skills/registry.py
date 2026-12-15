@@ -161,6 +161,7 @@ def change(ws, project, key, action, scope):
             replace_json(_policies(), data)
         else:
             raise HarnessError("操作无效")
+        # A copied capability must not become valid again after disable/enable.
         from bi_harness.skills.downloads import revoke
 
         revoke(key)
@@ -286,11 +287,14 @@ def preview(ws, project, source, scope="user", ref="", subdir=""):
         with _errors():
             revision = ""
             if source.startswith("http://127.0.0.1:"):
+                # This resolves only a previously issued local capability. It
+                # never performs an arbitrary HTTP request or follows redirects.
                 from bi_harness.skills.downloads import local_archive
 
-                src = base / "download"
-                src.write_bytes(local_archive(ws, source))
-                source = "本机临时技能包"
+                artifact = base / "shared-skill.zip"
+                artifact.write_bytes(local_archive(ws, source))
+                src = artifact
+                revision = fingerprint(artifact.read_bytes())
             elif "://" in source:
                 src, revision = _fetch(source, base, ref)
             else:

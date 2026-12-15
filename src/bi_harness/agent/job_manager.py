@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import threading
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
@@ -33,30 +35,46 @@ from bi_harness.page.manager import PageManager
 TERMINAL_STATUSES = {"done", "error", "cancelled"}
 
 
-def _turn_options(ws, meta, effort, executor_effort, worker_effort, *, resolve_model=True):
-    opts = {key: meta[key] for key in ("planner", "executor", "worker", "orchestrate")}
-    for key, level in (("effort", effort), ("executor_effort", executor_effort), ("worker_effort", worker_effort)):
-        opts[key] = check_effort(level if level is not None else meta[key])
+def _turn_options(ws, meta, effort, *, resolve_model=True):
+    opts = {"planner": meta["planner"], "effort": check_effort(effort if effort is not None else meta["effort"])}
     if resolve_model and not opts["planner"]:
         opts["planner"] = next((p["id"] + "::" + m for p in catalog(ws) for m in p["models"] if m), "")
     return opts
 
 
 def parse_slash_command(raw_message: str) -> tuple[str, str]:
-    """Detect leading Harness slash command (`/plan`, `/grill-me`, `/goal`, `/compact`, `/btw`)."""
+    """Detect Harness commands, including command tokens selected inside a prompt.
+
+    `/plan`, `/grill-me`, and `/goal` are composer tokens and can appear anywhere
+    in the prompt. `/compact` and `/btw` remain leading-only commands because
+    they dispatch separate actions in the client.
+    """
     text = (raw_message or "").strip()
     lower = text.lower()
-    for prefix, mode in (
-        ("/swarm", "swarm"),
-        ("/grill-me", "grill"),
-        ("/plan", "plan"),
-        ("/goal", "goal"),
-        ("/compact", "compact"),
-        ("/btw", "btw"),
-    ):
+    for prefix, mode in (("/compact", "compact"), ("/btw", "btw")):
         if lower == prefix or lower.startswith(prefix + " ") or lower.startswith(prefix + "\n"):
             rest = text[len(prefix) :].strip()
             return mode, rest
+
+    matches = list(
+        re.finditer(
+            r"(^|[\s([{,，:：;；!?！？])(?<!https:)(?<!ftp:)(?<!file:)(?<!mailto:)(\/(?:grill-me|plan|goal))(?=$|[\s)\]},.!?:;，：；！？])",
+            text,
+            flags=re.IGNORECASE,
+        )
+    )
+    if len(matches) > 1:
+        raise HarnessError("一条消息只能使用一个模式指令（/plan、/grill-me 或 /goal）。")
+    if matches:
+        match = matches[0]
+        mode = {"plan": "plan", "grill-me": "grill", "goal": "goal"}[match.group(2)[1:].lower()]
+        # Remove the selected token from the actual user instruction while
+        # preserving its preceding separator and the rest of the prompt.
+        start, end = match.span(2)
+        if end < len(text) and text[end] in " \t":
+            end += 1
+        cleaned = (text[:start] + text[end:]).strip()
+        return mode, cleaned
     return "normal", text
 
 
@@ -91,16 +109,18 @@ class AgentJob:
     started_at: str = field(default_factory=utc_now_iso)
     finished_at: str | None = None
     step_index: int = 0
-    max_steps: int = 12
+    max_turns: int | None = None
     model: str = ""
     effort: str = "default"
     goal_checklist: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
+    pending_steering: list[str] = field(default_factory=list)
+    accept_steering: bool = True
+    steering_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     target_widget_id: str | None = None
     session_id: str = "default"
     journal: Journal | None = None
-    workers: dict = field(default_factory=dict)
     partial: bool = False
     cancel_requested: bool = False
     task: asyncio.Task[Any] | None = None
@@ -125,12 +145,10 @@ class AgentJob:
                 "kind",
                 "answer",
                 "decision",
-                "worker",
                 "state",
                 "model",
                 "usage",
                 "message",
-                "child_id",
                 "effort",
             )
             self.journal.append("activity", {k: ev[k] for k in fields if k in ev}, self.job_id)
@@ -149,7 +167,6 @@ class AgentJob:
             "document_id": self.journal.project.document_id if self.journal else "",
             "target_widget_id": self.target_widget_id,
             "session_id": self.session_id,
-            "workers": list(self.workers),
             "partial": self.partial,
             "status": self.status,
             "command_mode": self.command_mode,
@@ -157,7 +174,7 @@ class AgentJob:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "step_index": self.step_index,
-            "max_steps": self.max_steps,
+            "max_turns": self.max_turns,
             "model": self.model,
             "effort": self.effort,
             "event_count": len(self.events),
@@ -187,21 +204,20 @@ class AgentJobManager:
         *,
         file_refs=None,
         effort=None,
-        executor_effort=None,
-        worker_effort=None,
         target_widget_id=None,
         revision=None,
     ):
         key = self.key(project.project_id, sid)
         if not isinstance(message, str) or not message.strip():
             raise HarnessError("请输入消息")
+        parse_slash_command(message)
         job = self._jobs.get(key)
         if not job or job.status in TERMINAL_STATUSES or job.cancel_requested:
             raise RevisionConflict("当前会话已空闲，请直接发送")
         meta = Journal(project, sid).view()["meta"]
         if not project.document_id and meta["document_id"]:
             project = documents.document(project, meta["document_id"])
-        opts = _turn_options(ws, meta, effort, executor_effort, worker_effort)
+        opts = _turn_options(ws, meta, effort)
         if target_widget_id:
             item = changes.get_widget(PageManager(ws, project), target_widget_id)
             changes.check_revision(item["widget"], revision)
@@ -228,6 +244,105 @@ class AgentJobManager:
         if key in self.queue:
             self.queue[key] = [item for item in self.queue[key] if item[3]["id"] != qid]
         return record
+
+    def send_queued_now(self, ws, project, sid, qid):
+        """Dispatch a queued message immediately, or make it next after the active turn."""
+        key = self.key(project.project_id, sid)
+        journal = Journal(project, sid)
+        pending = next((q for q in journal.view()["queued"] if q["id"] == qid), None)
+        if pending is None:
+            raise QueueConsumed("消息已执行或已撤回")
+
+        job = self._jobs.get(key)
+        if job and job.status not in TERMINAL_STATUSES and not job.cancel_requested:
+            runtime_queue = self.queue.setdefault(key, [])
+            if not any(entry[3]["id"] == qid for entry in runtime_queue):
+                for record in journal.view()["queued"]:
+                    if any(entry[3]["id"] == record["id"] for entry in runtime_queue):
+                        continue
+                    item_project = (
+                        documents.document(project, record["document_id"])
+                        if record.get("document_id")
+                        else project
+                    )
+                    item = dict(record)
+                    runtime_queue.append((ws, item_project, sid, item))
+            promoted = journal.promote_queued(qid)
+            self.queue[key] = [entry for entry in runtime_queue if entry[3]["id"] == qid] + [
+                entry for entry in runtime_queue if entry[3]["id"] != qid
+            ]
+            for entry in self.queue[key]:
+                if entry[3]["id"] == qid:
+                    entry[3].pop("paused", None)
+            return {"ok": True, "queued": True, "queue_id": qid, "notice": "当前任务结束后优先发送"}
+
+        promoted = journal.promote_queued(qid)
+        item_project = (
+            documents.document(project, promoted["document_id"])
+            if promoted.get("document_id")
+            else project
+        )
+        item = dict(promoted)
+        item.pop("paused", None)
+        started = self.start_job(
+            ws,
+            item_project,
+            session_id=sid,
+            message=item["message"],
+            queued_id=qid,
+            queued_direct=True,
+            permission_mode=item["permission"],
+            file_refs=item.get("file_refs") or [],
+            target_widget_id=item.get("target_widget_id"),
+            revision=item.get("revision"),
+            subtree_revision=item.get("subtree_revision"),
+            frozen_options=item.get("options"),
+        )
+        return {"ok": True, "queued": False, "job": started.to_summary()}
+
+    def steer(self, ws, project, sid, message, *, file_refs=None, document_id=None):
+        """Add a user instruction to an active job for its next model interaction."""
+        if not isinstance(message, str) or not message.strip():
+            raise HarnessError("请输入消息")
+        job = self._jobs.get(self.key(project.project_id, sid))
+        if not job:
+            raise RevisionConflict("当前任务已结束，请直接发送")
+        if document_id:
+            project = documents.document(project, document_id)
+        elif not project.document_id:
+            bound_document = Journal(project, sid).view()["meta"].get("document_id")
+            if bound_document:
+                project = documents.document(project, bound_document)
+        refs = DirectorySandbox(ws, project).file_references(file_refs)
+        text = message.strip()
+        if refs:
+            text += "\n\n引用文件：" + "、".join(refs)
+        with job.steering_lock:
+            if (
+                not job.accept_steering
+                or job.status in TERMINAL_STATUSES
+                or job.cancel_requested
+            ):
+                raise RevisionConflict("当前任务已结束，请直接发送")
+            Journal(project, sid).append(
+                "message",
+                {
+                    "role": "user",
+                    "job_id": job.job_id,
+                    "document_id": project.document_id,
+                    "target_widget_id": job.target_widget_id,
+                    "content": message.strip(),
+                    "file_refs": refs,
+                    "command_mode": "normal",
+                    "options": {"planner": job.model, "effort": job.effort},
+                    "at": utc_now_iso(),
+                },
+                job.job_id,
+            )
+            job.pending_steering.append(text)
+            job.push_event({"type": "steering_received", "message": message.strip()})
+        emit_event(ws, "chat_updated", {"project_id": project.project_id, "session_id": sid})
+        return {"ok": True, "job_id": job.job_id}
 
     def _advance(self, key):
         while self.queue.get(key):
@@ -285,8 +400,6 @@ class AgentJobManager:
         image_ids: list[str] | None = None,
         file_refs: list[str] | None = None,
         effort: str | None = None,
-        executor_effort: str | None = None,
-        worker_effort: str | None = None,
         llm_config: dict[str, Any] | None = None,
         permission_mode: str | None = None,
         command_mode: str | None = None,
@@ -297,6 +410,7 @@ class AgentJobManager:
         subtree_revision: str | None = None,
         session_id: str = "default",
         queued_id=None,
+        queued_direct=False,
         frozen_options=None,
         runner_fn: Callable[..., AsyncIterator[dict[str, Any]]] | None = None,
     ) -> AgentJob:
@@ -313,10 +427,8 @@ class AgentJobManager:
 
         ensure_project_runtime_initialized(project)
         parsed_cmd, cleaned_msg = parse_slash_command(message)
-        eff_cmd = command_mode or (parsed_cmd if parsed_cmd in ("plan", "grill", "goal", "swarm") else "normal")
-        eff_message = (
-            cleaned_msg if (parsed_cmd in ("plan", "grill", "goal", "swarm") and cleaned_msg) else message.strip()
-        )
+        eff_cmd = command_mode or (parsed_cmd if parsed_cmd in ("plan", "grill", "goal") else "normal")
+        eff_message = cleaned_msg if (parsed_cmd in ("plan", "grill", "goal") and cleaned_msg) else message.strip()
         if not eff_message:
             eff_message = message.strip()
 
@@ -331,7 +443,7 @@ class AgentJobManager:
             journal = Journal(project, session_id)
         file_refs = DirectorySandbox(workspace, project).file_references(file_refs)
         options = frozen_options or _turn_options(
-            workspace, meta, effort, executor_effort, worker_effort, resolve_model=not llm_config and not runner_fn
+            workspace, meta, effort, resolve_model=not llm_config and not runner_fn
         )
         meta = {**meta, **options}
         if not llm_config and meta["planner"]:
@@ -359,10 +471,9 @@ class AgentJobManager:
             "at": utc_now_iso(),
         }
         if queued_id:
-            journal.consume_queued(gid, user)
+            journal.consume_queued(gid, user, allow_paused=queued_direct)
         else:
             journal.append("message", user, gid)
-        max_steps = 25 if eff_cmd == "goal" else 12
         job = AgentJob(
             job_id=gid,
             target_widget_id=target_widget_id,
@@ -374,7 +485,7 @@ class AgentJobManager:
             user_message=message,
             command_mode=eff_cmd,
             status="running",
-            max_steps=max_steps,
+            max_turns=None,
         )
         self._jobs[key] = job
         self._broadcast_status(workspace, job)
@@ -416,7 +527,6 @@ class AgentJobManager:
         mode: str,
         runner_fn: Callable[..., AsyncIterator[dict[str, Any]]] | None,
     ) -> None:
-        from bi_harness.agent.orchestration import coordinated
         from bi_harness.agent.runner import run_agent_turn_stream, turn_scope
 
         current_session.set(job.session_id)
@@ -434,13 +544,9 @@ class AgentJobManager:
                     "revisions": target_revisions,
                 }
             )
-        stream_fn = runner_fn or (
-            coordinated(job, meta)
-            if (meta["orchestrate"] or job.command_mode == "swarm") and job.command_mode not in ("grill", "plan")
-            else run_agent_turn_stream
-        )
+        stream_fn = runner_fn or run_agent_turn_stream
 
-        async def _on_user_prompt(kind: str, payload: dict[str, Any], timeout_sec: float = 600.0) -> dict[str, Any]:
+        async def _on_user_prompt(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
             pid = f"prm_{uuid.uuid4().hex[:8]}"
             prompt = PendingUserPrompt(prompt_id=pid, project_id=project.project_id, kind=kind, payload=payload)
             job.pending_prompt = prompt
@@ -448,13 +554,7 @@ class AgentJobManager:
             job.push_event({"type": kind, "prompt_id": pid, **payload})
             self._broadcast_status(workspace, job)
             try:
-                await asyncio.wait_for(prompt.event.wait(), timeout=timeout_sec)
-            except asyncio.TimeoutError:
-                prompt.answer = {
-                    "approved": False,
-                    "cancelled": True,
-                    "text": "等待用户回复超时，已停止继续。",
-                }
+                await prompt.event.wait()
             finally:
                 job.pending_prompt = None
                 if job.status == "waiting_user":
@@ -472,6 +572,19 @@ class AgentJobManager:
             )
             return prompt.answer or {}
 
+        async def _on_steering(*, final: bool = False) -> list[str]:
+            with job.steering_lock:
+                messages = list(job.pending_steering)
+                job.pending_steering.clear()
+                if final and not messages:
+                    # Close the acceptance window atomically with the final
+                    # empty drain. A late steer receives 409 instead of a
+                    # success response for a prompt the finished run cannot use.
+                    job.accept_steering = False
+            for message in messages:
+                job.push_event({"type": "steering_applied", "message": message})
+            return messages
+
         turn_token = changes.active_turn.set(job.job_id)
         final_msg = ""
         final_tools: list[dict[str, Any]] = []
@@ -483,7 +596,7 @@ class AgentJobManager:
                 {
                     "type": "job_started",
                     "command_mode": job.command_mode,
-                    "max_steps": job.max_steps,
+                    "max_turns": job.max_turns,
                 }
             )
             async for ev in stream_fn(
@@ -498,8 +611,9 @@ class AgentJobManager:
                 permission_mode=permission_mode,
                 mode=mode,
                 command_mode=job.command_mode,
-                max_steps=job.max_steps,
+                max_turns=job.max_turns,
                 on_user_prompt=_on_user_prompt,
+                on_steering=_on_steering,
             ):
                 if job.cancel_requested:
                     raise asyncio.CancelledError()
@@ -544,6 +658,18 @@ class AgentJobManager:
             final_msg = f"后台 Agent 执行异常：{exc}"
 
         finally:
+            with job.steering_lock:
+                job.accept_steering = False
+                deferred_steering = list(job.pending_steering)
+                job.pending_steering.clear()
+            if deferred_steering:
+                for message in deferred_steering:
+                    job.push_event({"type": "steering_deferred", "message": message})
+                note = (
+                    "补充要求已保存到会话记录，但当前任务结束前未能交给模型；"
+                    "下一次发送时会随会话上下文带上。"
+                )
+                final_msg = f"{final_msg}\n\n{note}".strip()
             job.pending_prompt = None
             job.finished_at = utc_now_iso()
             changes.active_turn.reset(turn_token)

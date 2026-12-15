@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from bi_harness.core.errors import StaticContractError
 
+MIN_CONTAINER_REFERENCE_PADDING = 8
+
 # --- Built-in Presets ---
 
 BUILTIN_THEMES: dict[str, dict[str, Any]] = {
@@ -806,6 +808,10 @@ def validate_widget_spec(spec: dict[str, Any], *, preserve_shape: bool = False) 
             result.pop(key, None)
     if parsed.style:
         result["style"] = parsed.style.model_dump(exclude_none=True)
+        if btype in {"card", "layout"} and result["style"].get("padding") is not None:
+            # Reserve a small, predictable hit area so a zero-padding parent
+            # remains referenceable in the raw dashboard view.
+            result["style"]["padding"] = max(MIN_CONTAINER_REFERENCE_PADDING, result["style"]["padding"])
     return result
 
 

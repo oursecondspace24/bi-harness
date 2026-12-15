@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import shutil
+import json
+import zipfile
 
 import pytest
+from fastapi.testclient import TestClient
 
 from bi_harness.core.errors import HarnessError
-from bi_harness.core.storage import RevisionConflict
+from bi_harness.core.storage import RevisionConflict, fingerprint
+from bi_harness.core.global_config import save_global_settings
 from bi_harness.data.duckdb_conn import open_project_db
 from bi_harness.page import changes, documents
 from bi_harness.page.manager import PageManager
+from bi_harness.page.sections import section_card_id
+from bi_harness.server.app import create_app
 
 
 @pytest.fixture()
@@ -165,3 +171,79 @@ def test_bihx_carries_only_referenced_component_in_document_scope(board, tmp_pat
     assert CatalogManager(ws, restored).get_component("sales_card")["layout"]["template"] == "Sales"
     assert CatalogManager(ws, restored).get_component("unrelated_card") is None
     assert CatalogManager(ws, standalone).get_component("sales_card") is None
+
+
+@pytest.mark.asyncio
+async def test_legacy_bihx_section_heading_is_read_only_card_and_api_target(board, tmp_path):
+    """Legacy section headings get stable widget IDs without rewriting on open/read."""
+    from bi_harness.mcp_server.server import create_mcp_server
+
+    ws, project, draft = board
+    package = tmp_path / "legacy-source.bihx"
+    documents.save(ws, draft, str(package))
+
+    # Convert the generated package into its pre-card-tree representation.
+    legacy = tmp_path / "legacy.bihx"
+    with zipfile.ZipFile(package) as source:
+        members = {name: source.read(name) for name in source.namelist()}
+    page = json.loads(members["dashboard.json"])
+    section = next(w for w in page["widgets"] if w.get("section_card"))
+    section_id = section["id"]
+    for widget in page["widgets"]:
+        if widget.get("parent_id") == section_id:
+            widget.pop("parent_id")
+    page["widgets"] = [w for w in page["widgets"] if w["id"] != section_id]
+    snapshot = json.loads(members["snapshot.json"])
+    snapshot["snapshots"].pop(section_id)
+    for name, value in (("dashboard.json", page), ("snapshot.json", snapshot)):
+        raw = json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8")
+        members[name] = raw
+        manifest = json.loads(members["manifest.json"])
+        manifest["sha256"][name] = fingerprint(raw)
+        members["manifest.json"] = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    with zipfile.ZipFile(legacy, "w", compression=zipfile.ZIP_DEFLATED) as target:
+        for name, raw in members.items():
+            target.writestr(name, raw)
+
+    opened = documents.open_file(ws, str(legacy), project)
+    doc = documents.document(project, opened["document_id"])
+    pm = PageManager(ws, doc)
+    original_page_bytes = doc.page_path.read_bytes()
+    section_id = section_card_id("00")
+
+    # Read surfaces expose a real container and widget APIs resolve its stable ID.
+    inspected = pm.inspect_page()["page"]
+    assert next(w for w in inspected["widgets"] if w["id"] == section_id)["section_card"] is True
+    assert doc.page_path.read_bytes() == original_page_bytes
+    item = changes.get_widget(pm, section_id)
+    assert item["widget"]["type"] == "card"
+    assert "summary" in item["revisions"]
+
+    with TestClient(create_app(ws)) as api:
+        route = f"/api/projects/{project.project_id}/documents/{doc.document_id}/widgets/{section_id}"
+        response = api.get(route)
+        assert response.status_code == 200, response.text
+        assert response.json()["widget"]["section_card"] is True
+
+    save_global_settings({"mcp_server": True})
+    mcp = create_mcp_server(ws)
+    response = await mcp.call_tool(
+        "widget_get",
+        {"project_id": project.project_id, "document_id": doc.document_id, "widget_id": section_id},
+    )
+    assert json.loads(response.content[0].text)["widget"]["id"] == section_id
+    assert doc.page_path.read_bytes() == original_page_bytes
+
+    migrated_package = tmp_path / "migrated.bihx"
+    documents.save(ws, doc, str(migrated_package))
+    with zipfile.ZipFile(migrated_package) as archive:
+        packaged_page = json.loads(archive.read("dashboard.json"))
+    assert any(w.get("section_card") and w["id"] == section_id for w in packaged_page["widgets"])
+    assert doc.page_path.read_bytes() == original_page_bytes
+
+    # An explicit widget edit persists the adapter, preserving all original leaf IDs.
+    changes.edit(pm, section_id, {"title": "收入差异分析"}, revision=item["revision"])
+    saved_page = json.loads(doc.page_path.read_text("utf-8"))
+    saved_section = next(w for w in saved_page["widgets"] if w["id"] == section_id)
+    assert saved_section["title"] == "收入差异分析"
+    assert next(w for w in saved_page["widgets"] if w["id"] == "summary")["parent_id"] == section_id

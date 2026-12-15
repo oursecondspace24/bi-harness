@@ -327,6 +327,10 @@ def test_loopback_skill_links_revoke_on_change_and_disable(workspace, tmp_path, 
 
     root = skill(get_bih_home() / "skills" / "demo")
     (root / ".env.local").write_text("private")
+    for name in ("token.json", "credentials.yaml", "api_key.txt", "id_ecdsa", "prod-access-token.yml"):
+        (root / name).write_text("synthetic-secret")
+    (root / "token.md").write_text("should not be shared")
+    (root / "notes.md").write_text("safe documentation")
     (root / "other").symlink_to(tmp_path / "outside")
     (tmp_path / "outside").write_text("private")
     app = create_app(workspace, auth_token="synthetic-app-token")
@@ -339,15 +343,17 @@ def test_loopback_skill_links_revoke_on_change_and_disable(workspace, tmp_path, 
     def generate():
         link = post(client, "link", id=entry["id"], project_id="sales")
         assert link["text"] == "下载并安装此Skill " + link["url"]
-        assert (
-            link["url"].startswith("http://127.0.0.1:47822/skills/demo/")
-            and "synthetic-app-token" not in link["url"]
-        )
+        assert link["url"].startswith("http://127.0.0.1:47822/skills/demo/")
+        assert "synthetic-app-token" not in link["url"]
         return link["url"]
 
     url = generate()
     with zipfile.ZipFile(io.BytesIO(guest.get(url).content)) as z:
-        assert set(z.namelist()) == {"demo/SKILL.md", "demo/scripts/report.py"}
+        assert set(z.namelist()) == {
+            "demo/SKILL.md",
+            "demo/scripts/report.py",
+            "demo/notes.md",
+        }
     assert guest.get(url.replace("/demo/", "/other/")).status_code == 404
     assert TestClient(app, client=("192.0.2.1", 2222)).get(url).status_code == 404
     preview = post(client, "preview", source=url, project_id="sales", scope="project")
@@ -355,6 +361,7 @@ def test_loopback_skill_links_revoke_on_change_and_disable(workspace, tmp_path, 
     post(client, "discard", token=preview["token"])
     post(client, "revoke", id=entry["id"])
     assert guest.get(url).status_code == 404
+
     url = generate()
     skill(root, "2.0")
     assert guest.get(url).status_code == 404
@@ -364,6 +371,7 @@ def test_loopback_skill_links_revoke_on_change_and_disable(workspace, tmp_path, 
     assert items(client)[0]["configured"] and not items(client)[0]["enabled"]
     client.post("/api/settings/global", json={"external_skills": True})
     assert guest.get(url).status_code == 404
+
     url = generate()
     post(client, "change", id=entry["id"], scope="user", action="disable")
     post(client, "change", id=entry["id"], scope="user", action="enable")
@@ -390,3 +398,47 @@ def test_disable_one_mcp_server_drops_only_its_tools(workspace, monkeypatch):
     assert list(result["cached_tools"]) == ["two"]
     client.post("/api/settings/global", json={"mcp_client": False})
     assert not mcp.get_cached_mcp_tools() and len(load_mcp_servers()) == 2
+
+
+def test_legacy_mcp_server_without_enabled_flag_stays_disabled(workspace, monkeypatch):
+    from bi_harness.agent import mcp_client as mcp
+    from bi_harness.core.global_config import load_mcp_servers
+
+    monkeypatch.setattr(mcp, "_DISCOVERED_TOOLS", {})
+    monkeypatch.setattr(mcp, "_CONFIGS", {})
+    registry_path = get_bih_home() / "mcp.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "legacy": {
+                        "command": "legacy-mcp",
+                        "args": ["--stdio"],
+                        "env": {"TOKEN": "test-only"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_mcp_servers()["legacy"]["enabled"] is False
+
+    client = TestClient(create_app(workspace))
+    client.post("/api/settings/global", json={"mcp_client": True})
+    assert client.get("/api/mcp/servers").json()["cached_tools"] == {}
+
+    saved = client.post(
+        "/api/mcp/servers",
+        json={
+            "servers": {
+                "legacy": {
+                    "command": "legacy-mcp",
+                    "args": ["--stdio"],
+                    "env": {"TOKEN": "test-only"},
+                }
+            }
+        },
+    )
+    assert saved.is_success
+    assert saved.json()["servers"]["legacy"]["enabled"] is False
+    assert load_mcp_servers()["legacy"]["enabled"] is False

@@ -1,11 +1,31 @@
-export type BuiltinThemeId = 'exec_brief' | 'ops_monitor' | 'dark_cockpit' | 'audit_sheet';
+export type BuiltinThemeId =
+  | "exec_brief"
+  | "ops_monitor"
+  | "dark_cockpit"
+  | "audit_sheet";
 export type ThemeId = BuiltinThemeId | (string & {});
-export type TemplateId = 'explore' | 'reconcile' | 'monitor' | 'deepdive' | (string & {});
-export type ProjectPhase = 'phase_1_discovery' | 'phase_1_gate_pending' | 'phase_2_modeling';
+export type TemplateId =
+  | "explore"
+  | "reconcile"
+  | "monitor"
+  | "deepdive"
+  | (string & {});
+export type ProjectPhase =
+  | "phase_1_discovery"
+  | "phase_1_gate_pending"
+  | "phase_2_modeling";
 
 export interface MeasureSpec {
   alias: string;
-  op: 'sum' | 'avg' | 'min' | 'max' | 'count' | 'count_distinct' | 'ratio' | 'expr';
+  op:
+    | "sum"
+    | "avg"
+    | "min"
+    | "max"
+    | "count"
+    | "count_distinct"
+    | "ratio"
+    | "expr";
   column?: string | null;
   where?: string | null;
   numerator?: string | null;
@@ -23,7 +43,7 @@ export interface StaticFilterSpec {
 
 export interface SortSpec {
   field: string;
-  direction: 'asc' | 'desc';
+  direction: "asc" | "desc";
 }
 
 export interface QuerySpec {
@@ -47,12 +67,12 @@ export interface QuerySpec {
 export interface GlobalFilterSpec {
   id: string;
   label: string;
-  type: 'date_range' | 'select' | 'multi_select' | 'toggle';
+  type: "date_range" | "select" | "multi_select" | "toggle";
   column?: string | null;
   default?: unknown;
   options?: Array<{ label: string; value: unknown }>;
   presets?: Array<{ label: string; value: unknown }>;
-  display?: 'auto' | 'dropdown' | 'pills';
+  display?: "auto" | "dropdown" | "pills";
   sync_from?: string | null;
   anchor_before_widget_id?: string | null;
 }
@@ -76,8 +96,8 @@ export interface CardStyle {
   background?: string;
   border?: string;
   radius?: number;
-  shadow?: 'none' | 'soft' | 'raised';
-  align?: 'start' | 'center' | 'end' | 'stretch';
+  shadow?: "none" | "soft" | "raised";
+  align?: "start" | "center" | "end" | "stretch";
   min_height?: number;
   max_width?: number;
   mobile_span?: number;
@@ -85,13 +105,14 @@ export interface CardStyle {
 export interface WidgetSpec {
   parent_id?: string | null;
   style?: CardStyle;
-  layout?: 'stack' | 'grid' | 'flex' | 'tabs' | 'fold';
-  fit?: 'contain' | 'cover' | 'fill';
+  layout?: "stack" | "grid" | "flex" | "tabs" | "fold";
+  fit?: "contain" | "cover" | "fill";
   id: string;
   type: string;
   title: string;
   subtitle?: string | null;
   section?: string;
+  section_card?: boolean;
   section_title?: string | null;
   caliber_badge?: string | null;
   span?: number;
@@ -110,15 +131,15 @@ export interface NavGroupSpec {
 export interface NavLinkSpec {
   label: string;
   url: string;
-  target?: '_blank' | '_self';
-  tone?: 'amber' | 'default';
+  target?: "_blank" | "_self";
+  tone?: "amber" | "default";
 }
 
 export interface JumpCardSpec {
   title: string;
   link_label: string;
   url: string;
-  target?: '_blank' | '_self';
+  target?: "_blank" | "_self";
   desc: string;
 }
 
@@ -193,7 +214,12 @@ export interface MetricTreeData {
     mappings: number;
     non_additive: number;
     clarify: number;
-    diagnoses?: Array<{ tag: string; tone: 'good' | 'info' | 'warn' | 'alert'; title: string; body: string }>;
+    diagnoses?: Array<{
+      tag: string;
+      tone: "good" | "info" | "warn" | "alert";
+      title: string;
+      body: string;
+    }>;
   };
   sections: MetricTreeSection[];
   groups: MetricTreeGroup[];
@@ -209,23 +235,14 @@ export interface LLMModelOption {
 export interface PublicLLMStatus {
   configured: boolean;
   active_source: string | null;
-  mode: 'claude_code' | 'manual';
-  protocol: 'anthropic' | 'openai';
+  mode: "manual";
+  protocol: "anthropic" | "openai";
   model: string;
-  claude_code: {
-    available: boolean;
-    base_url: string;
-    default_model: string;
-    selected_model?: string;
-    selected_protocol?: 'anthropic' | 'openai';
-    key_hint: string;
-    models: LLMModelOption[];
-  };
   manual: {
     base_url: string;
     has_api_key: boolean;
     key_hint: string;
-    protocol: 'anthropic' | 'openai';
+    protocol: "anthropic" | "openai";
     model: string;
     custom_models: string[];
   };
@@ -235,7 +252,7 @@ export interface HeaderLinkSpec {
   label: string;
   url: string;
   badge?: string | null;
-  target?: '_blank' | '_self';
+  target?: "_blank" | "_self";
 }
 
 export interface PageSpec {
@@ -263,7 +280,7 @@ export interface PageSpec {
 export interface LineageNode {
   id: string;
   label: string;
-  kind: 'raw_table' | 'stg_view' | 'int_view' | 'mart_view' | 'view';
+  kind: "raw_table" | "stg_view" | "int_view" | "mart_view" | "view";
   row_count?: number;
   grain?: string[];
   description?: string;
@@ -274,7 +291,7 @@ export interface LineageEdge {
   id: string;
   source: string;
   target: string;
-  kind: 'discovered_relation' | 'derivation';
+  kind: "discovered_relation" | "derivation";
   label?: string;
   join_key?: string;
   cardinality?: string;
@@ -291,7 +308,7 @@ export interface LineageGraphData {
 
 export interface WidgetQueryResult {
   widget_id: string;
-  kind?: 'query' | 'lineage' | 'markdown' | 'static' | 'missing';
+  kind?: "query" | "lineage" | "markdown" | "static" | "missing";
   view?: string;
   columns?: string[];
   rows?: Array<Record<string, unknown>>;
@@ -327,13 +344,18 @@ export interface ProjectSummary {
 export interface SourceEntry {
   source_id: string;
   filename: string;
-  kind: 'excel' | 'csv' | 'parquet' | 'json';
-  storage_mode: 'copied' | 'reference';
+  kind: "excel" | "csv" | "parquet" | "json";
+  storage_mode: "copied" | "reference";
   size_bytes: number;
   sheets: string[];
   sheet_summaries?: Record<
     string,
-    { columns: string[]; column_count: number; row_count: number; suggested_table: string }
+    {
+      columns: string[];
+      column_count: number;
+      row_count: number;
+      suggested_table: string;
+    }
   >;
   columns?: string[];
   row_count?: number;
@@ -382,7 +404,7 @@ export interface ImageAsset {
 
 export interface ExploreCard {
   card_id: string;
-  kind: 'table' | 'chart' | 'caliber_diff' | 'note' | 'image_ref';
+  kind: "table" | "chart" | "caliber_diff" | "note" | "image_ref";
   title: string;
   subtitle?: string;
   source_ref?: string;
@@ -395,9 +417,15 @@ export interface ExploreCard {
 export interface CaliberEntry {
   caliber_id: string;
   metric: string;
-  status: 'draft' | 'confirmed' | 'deprecated';
+  status: "draft" | "confirmed" | "deprecated";
   confirmed_formula: string;
-  candidates: Array<{ name: string; formula?: string; value?: unknown; delta_pct?: number; note?: string }>;
+  candidates: Array<{
+    name: string;
+    formula?: string;
+    value?: unknown;
+    delta_pct?: number;
+    note?: string;
+  }>;
   diff_summary: string;
   source_ref: string;
   updated_at: string;
@@ -408,7 +436,12 @@ export interface ProjectMemoryData {
   memory_md: string;
   manual_notes: string;
   calibers: CaliberEntry[];
-  notes: Array<{ note_id: string; title: string; path: string; content: string }>;
+  notes: Array<{
+    note_id: string;
+    title: string;
+    path: string;
+    content: string;
+  }>;
 }
 
 export interface MemorySearchHit {
@@ -422,13 +455,16 @@ export interface MemorySearchHit {
 
 export interface PatchLock {
   lock_id: string;
-  mode: 'patch_widget';
-  status: 'active' | 'released';
+  mode: "patch_widget";
+  status: "active" | "released";
   target_widget_id: string;
   allowed_widgets: string[];
   allowed_views: string[];
   current_widget_spec: WidgetSpec;
-  view_schema: { view: string; columns: Array<{ name: string; type: string }> } | null;
+  view_schema: {
+    view: string;
+    columns: Array<{ name: string; type: string }>;
+  } | null;
   active_global_filters: Record<string, unknown>;
   user_instruction: string;
   created_at: string;
@@ -439,7 +475,7 @@ export interface ProposalItem {
   type: string;
   title: string;
   project_id?: string | null;
-  status: 'pending' | 'approved' | 'rejected';
+  status: "pending" | "approved" | "rejected";
   created_at: string;
   content: string;
   merged_path?: string;
@@ -449,7 +485,7 @@ export interface CustomThemeSpec {
   id: string;
   name: string;
   description?: string;
-  color_scheme: 'light' | 'dark';
+  color_scheme: "light" | "dark";
   palette: string[];
   tokens: {
     bg: string;
@@ -483,7 +519,7 @@ export interface CustomModuleSpec {
   id: string;
   name: string;
   description?: string;
-  kind: 'section' | 'widget';
+  kind: "section" | "widget";
   category?: string;
   params?: Array<{ name: string; label?: string; default?: string }>;
   widgets: WidgetSpec[];
@@ -491,17 +527,33 @@ export interface CustomModuleSpec {
 }
 
 export interface ComponentNodeSpec {
-  kind: 'grid' | 'stack' | 'metric' | 'text' | 'badge' | 'progress' | 'divider' | 'chart' | 'table';
+  kind:
+    | "grid"
+    | "stack"
+    | "metric"
+    | "text"
+    | "badge"
+    | "progress"
+    | "divider"
+    | "chart"
+    | "table";
   span?: number | null;
   columns?: number | null;
-  direction?: 'row' | 'column';
+  direction?: "row" | "column";
   gap?: number;
   label?: string | null;
   field?: string | null;
   template?: string | null;
-  format?: 'currency' | 'number' | 'percent' | 'integer' | 'decimal' | 'text' | 'wan';
-  tone?: 'neutral' | 'accent' | 'positive' | 'negative' | 'warning';
-  size?: 'sm' | 'md' | 'lg' | 'xl';
+  format?:
+    | "currency"
+    | "number"
+    | "percent"
+    | "integer"
+    | "decimal"
+    | "text"
+    | "wan";
+  tone?: "neutral" | "accent" | "positive" | "negative" | "warning";
+  size?: "sm" | "md" | "lg" | "xl";
   target_value?: number | null;
   option?: Record<string, unknown> | null;
   table_columns?: Array<Record<string, unknown>>;
@@ -518,9 +570,19 @@ export interface CustomComponentSpec {
 }
 
 export interface CatalogData {
-  builtin_themes: Array<{ id: string; name: string; description?: string; color_scheme?: string }>;
+  builtin_themes: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    color_scheme?: string;
+  }>;
   custom_themes: CustomThemeSpec[];
-  builtin_templates: Array<{ id: string; name?: string; description?: string; phase?: string }>;
+  builtin_templates: Array<{
+    id: string;
+    name?: string;
+    description?: string;
+    phase?: string;
+  }>;
   custom_templates: CustomTemplateSpec[];
   modules: CustomModuleSpec[];
   components: CustomComponentSpec[];
@@ -531,6 +593,8 @@ export interface ContextUsage {
   system_tokens?: number;
   history_tokens?: number;
   max_tokens: number;
+  max_tokens_source?: 'override' | 'estimate';
+  model_ref?: string | null;
   usage_pct: number;
   auto_compact_threshold: number;
   message_count: number;
@@ -545,31 +609,50 @@ export interface AgentJobSummary {
   job_id: string;
   project_id: string;
   project_title: string;
-  status: 'running' | 'waiting_approval' | 'waiting_user' | 'done' | 'error' | 'cancelled';
+  status:
+    | "running"
+    | "waiting_approval"
+    | "waiting_user"
+    | "done"
+    | "error"
+    | "cancelled";
   command_mode: string;
   user_message: string;
   started_at: string;
   finished_at?: string | null;
   step_index: number;
-  max_steps: number;
+  max_turns: number | null;
   model?: string;
   event_count: number;
   pending_prompt?: {
     prompt_id: string;
     project_id: string;
-    kind: 'grill_question' | 'plan_approval';
+    kind: "grill_question" | "plan_approval";
     payload: Record<string, unknown>;
   } | null;
-  goal_checklist?: Array<{ id: string; title: string; status: 'pending' | 'in_progress' | 'done'; note?: string }>;
+  goal_checklist?: Array<{
+    id: string;
+    title: string;
+    status: "pending" | "in_progress" | "done";
+    note?: string;
+  }>;
 }
 
 export interface UIStateConfig {
-  left_panel: 'files' | 'tables' | 'workspaces' | 'skills';
+  left_panel: "files" | "tables" | "workspaces" | "skills";
   left_open: boolean;
   left_width: number;
   preview_width?: number;
   preview_open?: boolean;
-  right_panel: 'files' | 'data' | 'boards' | 'agent' | 'patch' | 'proposals' | 'catalog' | 'properties';
+  right_panel:
+    | "files"
+    | "data"
+    | "boards"
+    | "agent"
+    | "patch"
+    | "proposals"
+    | "catalog"
+    | "properties";
   right_open: boolean;
   right_width: number;
   last_project_id: string;
@@ -577,8 +660,8 @@ export interface UIStateConfig {
 
 export interface ExportPayload {
   schema_version: number;
-  mode: 'snapshot' | 'wasm';
-  wasm_runtime?: 'inline' | 'cdn' | null;
+  mode: "snapshot" | "wasm";
+  wasm_runtime?: "inline" | "cdn" | null;
   exported_at: string;
   project_id: string;
   page: PageSpec;
@@ -598,5 +681,10 @@ export interface ExportPayload {
       parquet_b64: string;
     }
   > | null;
-  wasm_assets?: { wasm_b64?: string; wasm_gzip_b64?: string; worker_b64: string; parquet_b64?: string } | null;
+  wasm_assets?: {
+    wasm_b64?: string;
+    wasm_gzip_b64?: string;
+    worker_b64: string;
+    parquet_b64?: string;
+  } | null;
 }
