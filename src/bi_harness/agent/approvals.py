@@ -11,6 +11,8 @@ from bi_harness.agent.sessions import current_session
 from bi_harness.core.workspace import utc_now_iso
 
 READ_TOOLS = {
+    "external_status",
+    "external_inspect",
     "dataset_schema",
     "aggregate",
     "fs_tree",
@@ -28,6 +30,7 @@ READ_TOOLS = {
     "schema_list",
     "schema_block",
     "page_inspect",
+    "widget_get",
     "skill_list",
     "skill_load",
     "data_profile",
@@ -47,6 +50,7 @@ WRITE_TOOLS = {
     "page_init",
     "widget_upsert",
     "widget_patch",
+    "widget_tree",
     "insight_set",
     "explore_card_add",
     "explore_render",
@@ -64,6 +68,10 @@ WRITE_TOOLS = {
 }
 
 EXEC_TOOLS = {
+    "external_pack",
+    "external_add",
+    "external_relink",
+    "external_refresh",
     "py_run",
     "py_run_file",
     "sql_run",
@@ -76,6 +84,8 @@ EXEC_TOOLS = {
 
 
 def classify_tool_category(tool_name: str) -> str:
+    if tool_name.startswith("preview_"):
+        return "preview"
     if tool_name == "skill_install":
         return "skill_install"
     if tool_name.startswith("mcp__") or tool_name.startswith("mcp:"):
@@ -130,7 +140,7 @@ class ApprovalBroker:
 
     def needs_approval(self, project_id: str, tool_name: str, permission_mode: str = "strict") -> bool:
         cat = classify_tool_category(tool_name)
-        if cat == "skill_install":
+        if cat in {"skill_install", "preview"} or tool_name == "external_pack":
             return True
         if cat == "read":
             return False
@@ -180,14 +190,18 @@ class ApprovalBroker:
             self._pending.pop(item.approval_id, None)
         return {"decision": item.decision or "reject", "feedback": item.feedback}
 
-    def resolve(self, approval_id: str, *, decision: str, feedback: str = "") -> dict[str, Any]:
+    def resolve(
+        self, approval_id: str, *, decision: str, feedback: str = "", preview_bound: bool = False
+    ) -> dict[str, Any]:
         item = self._pending.get(approval_id)
-        if not item:
+        if not item or item.event.is_set():
             return {"ok": False, "error": f"Approval '{approval_id}' not found or already resolved."}
         if decision not in ("allow_once", "allow_category_session", "reject"):
             return {"ok": False, "error": f"Invalid decision '{decision}'."}
-        if item.tool_name == "skill_install" and decision == "allow_category_session":
-            return {"ok": False, "error": "安装技能仅支持单次确认"}
+        if item.category == "preview" and decision != "reject" and (not preview_bound or decision != "allow_once"):
+            return {"ok": False, "error": "请在当前预览窗口中授权本轮操作。"}
+        if item.tool_name in {"skill_install", "external_pack"} and decision == "allow_category_session":
+            return {"ok": False, "error": "此操作仅支持单次确认"}
         item.decision = decision
         item.feedback = feedback.strip()
         if decision == "allow_category_session":

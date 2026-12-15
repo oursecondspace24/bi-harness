@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { apiFetch, apiUrl } from '../platform/bridge';
+import { confirmAction, apiFetch, apiUrl } from '../platform/bridge';
 import { diffFilterKeys, getWidgetFilterDependencies, resolveFilterDefaults } from '../runtime/queryCompiler';
 import type { GlobalFilterSpec, PageSpec, WidgetQueryResult, WidgetSpec } from '../types';
 
@@ -114,7 +114,7 @@ export async function request<T>(url: string, method = 'GET', body?: unknown, si
     ...(body !== undefined ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
   });
   const data = await r.json().catch(() => null);
-  if (!r.ok || !data || data.error || data.status === 'error' || data.ok === false)
+  if (!r.ok || !data || (data.error && data.kind !== 'missing') || data.status === 'error' || data.ok === false)
     throw Object.assign(new Error(data?.message || data?.detail || data?.error || `HTTP ${r.status}`), {
       current: data?.details?.current,
     });
@@ -125,6 +125,9 @@ function controls(page: PageSpec | null) {
     ...(page?.global_filters || []),
     ...Object.values(page?.section_controls || {}).flat(),
     ...(page?.widgets || []).flatMap((w) => (w.type === 'control_bar' ? (w.controls as GlobalFilterSpec[]) || [] : [])),
+    ...(page?.widgets || [])
+      .filter((w) => w.type === 'input')
+      .map((w) => ({ id: String(w.filter_id || w.id), default: undefined })),
   ];
 }
 export function defaults(page: PageSpec | null) {
@@ -268,7 +271,7 @@ export function initCanvas(s: Snapshot, reload: () => void) {
           if (marker.signal.aborted || pending.get(id) !== marker) continue;
           pending.delete(id);
           if (results[id]?.error) errors[id] = results[id].error!;
-          else next[id] = results[id];
+          next[id] = results[id];
         }
         setCanvas({ results: next, loading: new Set(pending.keys()), errors });
       })
@@ -284,13 +287,8 @@ function sortLocal(order: string[]) {
   const { page } = get();
   if (!page) return;
   const rank = new Map(order.map((v, i) => [v, i]));
-  setCanvas({
-    page: {
-      ...page,
-      widgets: [...page.widgets].sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity)),
-    },
-    positions: rank,
-  });
+  const widgets = [...page.widgets].sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity));
+  setCanvas({ page: { ...page, widgets }, ...indexed(widgets) });
 }
 function removeLocal(id: string) {
   const prev = get();
@@ -313,7 +311,7 @@ function removeLocal(id: string) {
     errors: e,
     loading: new Set(pending.keys()),
   });
-  if (page.widgets.some((w) => w.id === id && w.type === 'control_bar'))
+  if (page.widgets.some((w) => w.id === id && ['control_bar', 'input'].includes(w.type)))
     applyFilters(reconcileFilters(prev, get().page));
 }
 function install(item: ResponseWidget, submittedFilters?: Filters) {
@@ -329,7 +327,8 @@ function install(item: ResponseWidget, submittedFilters?: Filters) {
   else widgets[i] = w;
   setCanvas({ page: { ...page, widgets }, ...indexed(widgets), revisions: { ...revisions, [id]: revision } });
   const previous = page.widgets[i];
-  if (w.type === 'control_bar' || previous?.type === 'control_bar') applyFilters(reconcileFilters(prev, get().page));
+  if (w.type === 'control_bar' || previous?.type === 'control_bar' || w.type === 'input' || previous?.type === 'input')
+    applyFilters(reconcileFilters(prev, get().page));
   // GET may return a newer version than the triggering SSE event. Compare the
   // actual specs (including sparkline bindings), not the first event's hint.
   if (previous && resultKey(previous) === resultKey(w)) return;
@@ -356,10 +355,15 @@ export async function refreshWidget(id: string) {
     );
     if (ctrl.signal.aborted) return;
     const errors = { ...get().errors };
-    delete errors[id];
+    if (data.error) errors[id] = data.error;
+    else delete errors[id];
     setCanvas({ results: { ...get().results, [id]: data }, errors });
   } catch (e) {
-    if (!ctrl.signal.aborted) setCanvas({ errors: { ...get().errors, [id]: String(e) } });
+    if (!ctrl.signal.aborted)
+      setCanvas({
+        errors: { ...get().errors, [id]: String(e) },
+        results: { ...get().results, [id]: { widget_id: id, error: String(e) } },
+      });
   } finally {
     if (pending.get(id) === ctrl) {
       pending.delete(id);
@@ -451,6 +455,50 @@ export async function deleteWidget(id: string, revision = get().revisions[id]) {
 export async function moveWidget(id: string, target: string, after: boolean) {
   if (id !== target)
     await mutate('/widgets/reorder', 'POST', { widget_id: id, revision: get().revisions[id], target, after });
+}
+type TreeSnapshot = ResponseWidget & { revisions: Record<string, string>; subtree_revision: string };
+export async function editTree(
+  w: WidgetSpec,
+  action: 'copy' | 'delete' | 'move',
+  parent_id?: string | null,
+  index?: number,
+) {
+  const token = epoch;
+  const before = get();
+  try {
+    // Fetch the digest once per gesture, not per render. Compare it against the
+    // visible tree as well: a newly added child must not silently be deleted.
+    const item = await request<TreeSnapshot>(`${canvasPath(before.pid)}/widgets/${encodeURIComponent(w.id)}`);
+    if (token !== epoch) return;
+    const ids = new Set(Object.keys(item.revisions));
+    if (
+      Array.from(ids).some((id) => item.revisions[id] !== before.revisions[id]) ||
+      before.page?.widgets.some((c) => c.parent_id && ids.has(c.parent_id) && !ids.has(c.id))
+    ) {
+      setCanvas({ notice: '卡片内容已变更，请核对后重试。' });
+      return;
+    }
+    if (
+      action === 'delete' &&
+      !(await confirmAction(`删除「${w.title}」${ids.size > 1 ? `及其 ${ids.size - 1} 个子项` : ''}？`))
+    )
+      return;
+    if (token !== epoch) return;
+    const res = await mutate<{ widget_id: string; ids: string[]; order: string[] }>('/widgets/tree', 'POST', {
+      action,
+      widget_id: w.id,
+      parent_id,
+      index,
+      revision: item.revision,
+      subtree_revision: item.subtree_revision,
+    });
+    if (!res) return;
+    if (action === 'delete') {
+      for (const id of res.ids) if (get().revisions[id] === item.revisions[id]) removeLocal(id);
+    } else setCanvas({ selected: res.widget_id });
+  } catch (e) {
+    if (token === epoch) setCanvas({ notice: String(e) });
+  }
 }
 export async function restore(redo = false, group?: string) {
   await mutate(`/changes/${redo ? 'redo' : 'undo'}`, 'POST', { group_id: group });

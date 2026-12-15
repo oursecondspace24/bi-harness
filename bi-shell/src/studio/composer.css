@@ -251,3 +251,26 @@ html[data-ui-theme='dark'] .bih-composer .bih-permissions.bih-unrestricted {
     display: block;
   }
 }
+
+.bih-composer .cdx-attach-bar {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 6px;
+}
+.bih-composer .cdx-attach-bar .mention-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 6px;
+}
+.bih-composer .cdx-attach-bar .mention-tag span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-msg .bih-chat-image {
+  max-width: 100%;
+  max-height: 170px;
+  border-radius: 8px;
+  object-fit: contain;
+}

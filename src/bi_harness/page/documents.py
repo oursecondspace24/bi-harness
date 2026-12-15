@@ -1,4 +1,4 @@
-"""BIHX v2. Portable document-local models, dataset snapshots and editable pages, independent of UI sessions."""
+"""BIHX v3. Portable document-local models, dataset snapshots and editable pages, independent of UI sessions."""
 
 from __future__ import annotations
 
@@ -46,11 +46,20 @@ _RUNTIME_FILES = {
 
 
 def schema(p):
-    views = _json(p.document_dir / "local.json").get("views", {}) if p.document_id else {}
+    meta = _json(p.document_dir / "local.json") if p.document_id else {}
+    views = meta.get("views", {})
     with open_project_db(p, read_only=True) as con:
         return [
             {**r, "kind": "view" if r["name"] in views else r["kind"], "columns": get_relation_schema(con, r["name"])}
             for r in list_relations(con)
+        ] + [
+            {
+                "name": name,
+                "kind": "view" if name in views else "table",
+                "missing": True,
+                "columns": meta["schemas"][name],
+            }
+            for name in meta.get("missing", [])
         ]
 
 
@@ -77,6 +86,10 @@ def _revision(page, meta):
     if "dataset_hashes" not in meta:
         return fingerprint(page)
     content = {"page": page, "datasets": meta["dataset_hashes"]}
+    if meta.get("modes") or any(r.get("filename") for rows in meta.get("files", {}).values() for r in rows):
+        content.update(files=meta.get("files", {}), modes=meta.get("modes", {}), originals=meta.get("originals", {}))
+    if meta.get("html_dependencies"):
+        content["html_dependencies"] = meta["html_dependencies"]
     if meta.get("views") or meta.get("frozen"):
         content.update(views=meta.get("views", {}), frozen=meta.get("frozen", []), macros=meta.get("macros", {}))
     if meta.get("selected_datasets", meta["datasets"]) != meta["datasets"]:
@@ -91,6 +104,8 @@ def info(d):
     snapshot = d.duckdb_path
     return {
         "document_id": d.document_id,
+        "format_version": 3,
+        "missing": meta.get("missing", []),
         "title": page["title"],
         "datasets": meta["datasets"],
         "bytes": snapshot.stat().st_size if snapshot.exists() else 0,
@@ -189,6 +204,7 @@ def create_draft(ws, p, title, datasets, widgets=None, legacy=False, *, initiali
         with tempfile.TemporaryDirectory(dir=d.document_dir) as tmp:
             _copy_tables(p, names, Path(tmp))
             hashes = _dataset_hashes(Path(tmp), names)
+            sizes = {n: (Path(tmp) / (n + ".parquet")).stat().st_size for n in names}
             os.replace(_materialize(Path(tmp), names), d.duckdb_path)
         pm = PageManager(ws, d)
         data_date = resolve_project_data_date(p) if p.document_id else resolve_project_data_date()
@@ -216,6 +232,7 @@ def create_draft(ws, p, title, datasets, widgets=None, legacy=False, *, initiali
             "datasets": names,
             "bindings": [n for n in names if n not in model.get("views", {})] if not p.document_id else [],
             "dataset_hashes": hashes,
+            "dataset_sizes": sizes,
             **model,
         }
         with changes.database(d, write=True):
@@ -261,7 +278,7 @@ def _runtime(ws, folder):
 <script type="module">
 const read=async p=>(await fetch(p)).json(), manifest=await read('manifest.json'),page=await read('dashboard.json');
 const b64=async p=>{const bytes=new Uint8Array(await(await fetch(p)).arrayBuffer());let s='';for(let i=0;i<bytes.length;i+=32768)s+=String.fromCharCode(...bytes.subarray(i,i+32768));return btoa(s)};
-const tables={};for(const t of manifest.datasets)tables[t.name]={columns:t.columns,parquet_b64:await b64(`datasets/${t.name}.parquet`)};
+const tables={};for(const t of manifest.datasets)if(t.embedded!==false)tables[t.name]={columns:t.columns,parquet_b64:await b64(`datasets/${t.name}.parquet`)};
 window.__BI_HARNESS_EXPORT__={page,mode:'wasm',wasm_runtime:'inline',wasm_parquets:tables,wasm_assets:{wasm_b64:await b64('runtime/duckdb.wasm'),worker_b64:await b64('runtime/duckdb.worker.js'),parquet_b64:await b64('runtime/parquet.wasm')},...await read('snapshot.json')};
 await import('./runtime/dashboard.js');</script></html>""",
         encoding="utf8",
@@ -306,7 +323,7 @@ def _catalog(ws, d, page):
 
 def save(ws, d, path=None, revision=None, datasets=None):
     from bi_harness.export.exporter import _default_global_filter_values
-    from bi_harness.page import models
+    from bi_harness.page import board_assets, external, models, provenance
 
     with changes.database(d, write=True) as db:
         meta = _json(d.document_dir / "local.json")
@@ -337,11 +354,20 @@ def save(ws, d, path=None, revision=None, datasets=None):
             folder = Path(tmp)
             data = folder / "datasets"
             data.mkdir()
-            _copy_tables(d, names, data)
+            # Legacy --dataset narrows the scope but never overrides an external source's sharing mode.
+            embedded = external.included(meta, names)
+            unavailable = set(names) - set(embedded)
+            deps = provenance.dependencies(meta)
+            for name in unavailable:
+                if deps.get(name, set()) - set(names):
+                    raise HarnessError("无法冻结仅引用数据的派生视图，请先导入上游表快照或保留上游定义")
+            _copy_tables(d, embedded, data)
+            external.write_package(d, folder, meta, names, embedded)
             _runtime(ws, folder)
             page.pop("project_id", None)
             page["data_date"] = resolve_project_data_date(d, page)
             lineage = models.write_package(folder, meta, page, names)
+            board_assets.pack(folder, page)
             replace_json(folder / "dashboard.json", page)
             defaults = _default_global_filter_values(page)
             pm = PageManager(ws, d)
@@ -350,12 +376,13 @@ def save(ws, d, path=None, revision=None, datasets=None):
             try:
                 # A temporary verification database never enters the package.
                 with tempfile.TemporaryDirectory(dir=folder) as verify:
-                    package_db = _materialize(data, names, database=Path(verify) / "package.duckdb")
+                    package_db = _materialize(data, embedded, database=Path(verify) / "package.duckdb")
                     with duckdb.connect(
                         str(package_db), read_only=True, config={"enable_external_access": "false"}
                     ) as con:
                         snaps = {
-                            w["id"]: pm.query_widget_data(w["id"], defaults, con=con, candidate=w, snapshot=page)
+                            w["id"]: external.missing_result(w, unavailable)
+                            or pm.query_widget_data(w["id"], defaults, con=con, candidate=w, snapshot=page)
                             for w in page["widgets"]
                         }
             except duckdb.Error as exc:
@@ -371,12 +398,20 @@ def save(ws, d, path=None, revision=None, datasets=None):
                     **_catalog(ws, d, page),
                 },
             )
-            columns = {r["name"]: [c["name"] for c in r["columns"]] for r in schema(d)}
-            tables = [{"name": name, "columns": columns[name]} for name in names]
+            columns = {r["name"]: r["columns"] for r in schema(d)}
+            tables = [
+                {
+                    "name": name,
+                    "columns": [c["name"] for c in columns[name]],
+                    "schema": columns[name],
+                    "embedded": name in embedded,
+                }
+                for name in names
+            ]
             hashes = {f.relative_to(folder).as_posix(): _hash(f) for f in folder.rglob("*") if f.is_file()}
             manifest = {
                 "format": "BIHX",
-                "version": 2,
+                "version": 3,
                 "runtime": 1,
                 "document_id": d.document_id,
                 "saved_at": utc_now_iso(),
@@ -404,7 +439,8 @@ def save(ws, d, path=None, revision=None, datasets=None):
 
 
 def open_file(ws, path, p=None):
-    from bi_harness.page import models
+    from bi_harness.page import board_assets, external, models
+    from bi_harness.page.tree import validate_tree
 
     if p and str(path).startswith("@"):
         from bi_harness.fs.manager import DirectorySandbox
@@ -443,7 +479,7 @@ def open_file(ws, path, p=None):
             did = m["document_id"]
             if (
                 m.get("format") != "BIHX"
-                or m["version"] not in (1, 2)
+                or m["version"] not in (1, 2, 3)
                 or m["runtime"] != 1
                 or not re.fullmatch("[a-f0-9]{32}", did)
             ):
@@ -473,6 +509,8 @@ def open_file(ws, path, p=None):
                 or not isinstance(snapshot.get("custom_components", {}), dict)
             ):
                 raise HarnessError("看板页面格式不匹配")
+            if m["version"] == 3:
+                board_assets.restore(page, read)
             page["project_id"] = p.project_id
             seen = set()
             for widget in page["widgets"]:
@@ -482,12 +520,13 @@ def open_file(ws, path, p=None):
                 if not widget.get("id") or widget["id"] in seen:
                     raise HarnessError("重复或缺少组件 ID")
                 seen.add(widget["id"])
+            validate_tree(page)
             if set(snapshot["snapshots"]) != seen:
                 raise HarnessError("看板快照与组件 ID 不匹配")
             names = [validate_ident(t["name"]) for t in m["datasets"]]
             if len(set(n.lower() for n in names)) != len(names):
                 raise HarnessError("重复的数据集名")
-            model = models.read_package(read, names, page) if m["version"] == 2 else {}
+            model = models.read_package(read, names, page) if m["version"] >= 2 else {}
             d = replace(p, document_id=existing_id or did)
             if (d.document_dir / "local.json").exists() and _json(d.document_dir / "local.json").get("path") != str(
                 file
@@ -505,30 +544,63 @@ def open_file(ws, path, p=None):
                         CustomComponentSpec.model_validate(item).model_dump(mode="json")
                         for item in snapshot["custom_components"].values()
                     ]
+                previous = None
                 if local.is_file():
                     # Re-check after acquiring the same write lock used by UI/MCP.
                     current = _json(local)
                     if current.get("path") != str(file) or info(d)["dirty"]:
                         raise RevisionConflict("本地草稿已修改，请先另存草稿")
                     if did == d.document_id:
+                        previous = current
                         base = set(names) - set(model.get("views", {}))
                         meta["bindings"] = [name for name in current.get("bindings", []) if name in base]
                         meta["files"] = {k: v for k, v in current.get("files", {}).items() if k in base}
-                for name in names:
-                    filename = name + ".parquet"
+
+                def extract(key, dest):
                     checksum = hashlib.sha256()
-                    with z.open("datasets/" + filename) as source, (Path(tmp) / filename).open("wb") as target:
+                    with z.open(key) as source, dest.open("wb") as target:
                         while block := source.read(1024 * 1024):
                             checksum.update(block)
                             target.write(block)
-                    if checksum.hexdigest() != m["sha256"]["datasets/" + filename]:
-                        raise HarnessError(f"数据集 {name} 校验失败")
-                    meta["dataset_hashes"][name] = checksum.hexdigest()
-                staged = _materialize(Path(tmp), names)
+                    if checksum.hexdigest() != m["sha256"][key]:
+                        raise HarnessError(f"数据集 {key} 校验失败")
+                    return checksum.hexdigest()
+
+                embedded = names
+                expected = None
+                if m["version"] == 3:
+                    external.read_package(d, meta, previous, read, extract)
+                    embedded = [t["name"] for t in m["datasets"] if t["embedded"]]
+                    expected = meta["schemas"] = {t["name"]: t["schema"] for t in m["datasets"]}
+                    if any(
+                        not isinstance(cols, list)
+                        or any(
+                            not isinstance(c, dict) or not all(isinstance(c.get(k), str) for k in ("name", "type"))
+                            for c in cols
+                        )
+                        for cols in expected.values()
+                    ):
+                        raise HarnessError("数据集字段描述不完整")
+                    meta["missing"] = [n for n in names if n not in embedded]
+                    if (
+                        set(meta["missing"])
+                        - set(meta["files"])
+                        - set(meta.get("views", {}))
+                        - set(meta["html_dependencies"])
+                    ):
+                        raise HarnessError("缺失数据集没有外部来源")
+                meta["dataset_sizes"] = {}
+                for name in embedded:
+                    filename = name + ".parquet"
+                    dest = Path(tmp) / filename
+                    meta["dataset_hashes"][name] = extract("datasets/" + filename, dest)
+                    meta["dataset_sizes"][name] = dest.stat().st_size
+                staged = _materialize(Path(tmp), embedded, expected=expected)
                 if _hash(file) != digest:
                     raise RevisionConflict("打开过程中外部文件已更改，请重试")
                 meta["saved"] = _revision(page, meta)
                 _publish(d, staged, meta, page=page)
+                external.clean_cache(d, meta)
                 db.execute("DELETE FROM changes")
                 changes._record(db, {"kind": "page"})
             return {**info(d), "project_id": p.project_id}

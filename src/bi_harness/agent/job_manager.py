@@ -214,6 +214,7 @@ class AgentJobManager:
             "document_id": project.document_id,
             "target_widget_id": target_widget_id,
             "revision": revision,
+            "subtree_revision": item["subtree_revision"] if target_widget_id else None,
             "file_refs": DirectorySandbox(ws, project).file_references(file_refs),
             "options": opts,
         }
@@ -244,6 +245,7 @@ class AgentJobManager:
                     file_refs=item["file_refs"],
                     target_widget_id=item["target_widget_id"],
                     revision=item["revision"],
+                    subtree_revision=item.get("subtree_revision"),
                     frozen_options=item["options"],
                 )
             except QueueConsumed:
@@ -292,6 +294,7 @@ class AgentJobManager:
         target_widget_id: str | None = None,
         filters: dict | None = None,
         revision: str | None = None,
+        subtree_revision: str | None = None,
         session_id: str = "default",
         queued_id=None,
         frozen_options=None,
@@ -340,6 +343,8 @@ class AgentJobManager:
         if target_widget_id:
             item = changes.get_widget(PageManager(workspace, project), target_widget_id)
             changes.check_revision(item["widget"], revision)
+            if subtree_revision is not None and item["subtree_revision"] != subtree_revision:
+                raise RevisionConflict("引用的子卡片已变更，请重新确认。")
             mode = "patch_widget"
         user = {
             "role": "user",
@@ -384,7 +389,7 @@ class AgentJobManager:
                 image_ids=image_ids or [],
                 file_refs=file_refs,
                 prior_history=history,
-                target_revision=item["revision"] if target_widget_id else None,
+                target_revisions=item["revisions"] if target_widget_id else {},
                 llm_config=llm_config,
                 permission_mode=perm,
                 mode=mode,
@@ -405,7 +410,7 @@ class AgentJobManager:
         image_ids: list[str],
         file_refs: list[str],
         prior_history: list[dict[str, Any]],
-        target_revision: str | None,
+        target_revisions: dict[str, str],
         llm_config: dict[str, Any] | None,
         permission_mode: str,
         mode: str,
@@ -421,7 +426,14 @@ class AgentJobManager:
         documents.selected.set((project.project_id, project.document_id))
         turn_scope.set(None)
         if job.target_widget_id:
-            turn_scope.set({"target_widget_id": job.target_widget_id, "revision": target_revision})
+            turn_scope.set(
+                {
+                    "target_widget_id": job.target_widget_id,
+                    "revision": target_revisions[job.target_widget_id],
+                    "allowed_widgets": list(target_revisions),
+                    "revisions": target_revisions,
+                }
+            )
         stream_fn = runner_fn or (
             coordinated(job, meta)
             if (meta["orchestrate"] or job.command_mode == "swarm") and job.command_mode not in ("grill", "plan")
@@ -555,7 +567,9 @@ class AgentJobManager:
                         "document_id": project.document_id,
                         "target_widget_id": job.target_widget_id,
                         "content": final_msg,
-                        "tool_calls": [{k: t[k] for k in ("tool", "error") if k in t} for t in final_tools],
+                        "tool_calls": [
+                            {k: t[k] for k in ("tool", "error", "image_ids") if k in t} for t in final_tools
+                        ],
                         "status": job.status,
                         "command_mode": job.command_mode,
                         "goal_checklist": job.goal_checklist or None,

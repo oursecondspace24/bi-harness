@@ -12,6 +12,9 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
 
+from bi_harness.agent import card_tools
+from bi_harness.agent import preview as preview_tools
+from bi_harness.agent import external_tools
 from bi_harness.agent.approvals import GLOBAL_APPROVAL_BROKER, classify_tool_category
 from bi_harness.agent.compactor import compact_chat_history, estimate_context_usage
 from bi_harness.agent.llm_config import (
@@ -19,6 +22,7 @@ from bi_harness.agent.llm_config import (
     effort_parameters,
     output_limit,
     resolve_effective_llm_config,
+    supports_images,
 )
 from bi_harness.agent.mcp_client import call_external_mcp_tool, get_cached_mcp_tools
 from bi_harness.agent.prompt_builder import build_system_prompt
@@ -79,9 +83,10 @@ class LLMConfig:
 
 
 def _all_openai_tools() -> list[dict[str, Any]]:
-    tools = list(OPENAI_TOOL_SCHEMAS)
+    tools = [*OPENAI_TOOL_SCHEMAS, *external_tools.TOOL_SCHEMAS]
     if worker_mode.get():
         return [t for t in tools if t["function"]["name"] in WORKER_TOOLS]
+    tools.extend(preview_tools.TOOL_SCHEMAS)
     for _srv, mcp_tools in get_cached_mcp_tools().items():
         for mt in mcp_tools:
             tools.append(
@@ -274,8 +279,38 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "widget_get",
+            "description": "Read a card by ID with its revision and subtree_revision before editing its tree.",
+            "parameters": {
+                "type": "object",
+                "properties": {"widget_id": {"type": "string"}},
+                "required": ["widget_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "widget_tree",
+            "description": "Move, copy or delete a card with its descendants. Use widget_get first. Index starts at zero after removal. A move without parent_id goes to the root. A copy defaults to the same parent.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "widget_id": {"type": "string"},
+                    "action": {"type": "string", "enum": ["move", "copy", "delete"]},
+                    "parent_id": {"type": "string"},
+                    "index": {"type": "integer", "minimum": 0},
+                    "subtree_revision": {"type": "string"},
+                },
+                "required": ["widget_id", "action", "subtree_revision"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "widget_upsert",
-            "description": "Add or replace a widget by ID with schema validation.",
+            "description": "Add or replace a widget by ID. Use type card or layout as a container, and set parent_id on each child. Use widget_tree to move an existing card.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -747,6 +782,7 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 
 WORKER_TOOLS = {
+    "external_status",
     "schema_list",
     "schema_block",
     "skill_list",
@@ -754,6 +790,7 @@ WORKER_TOOLS = {
     "fs_tree",
     "fs_glob",
     "page_inspect",
+    "widget_get",
     "source_list",
     "memory_read",
     "catalog_list",
@@ -764,7 +801,7 @@ for name, desc, props in [
     (
         "data_ingest",
         "将用户指定的数据文件导入当前看板。无绑定看板时自动创建一张草稿，后续导入沿用同一张看板。",
-        {"source": {"type": "string"}, "table_name": {"type": "string"}},
+        {key: {"type": "string"} for key in ("source", "table_name", "source_table", "source_schema", "sheet_name")},
     ),
     ("terminal_run", "执行本地终端命令，返回退出码与输出。无需交互，120 秒超时。", {"command": {"type": "string"}}),
     (
@@ -793,7 +830,11 @@ for name, desc, props in [
             "function": {
                 "name": name,
                 "description": desc,
-                "parameters": {"type": "object", "properties": props, "required": list(props)},
+                "parameters": {
+                    "type": "object",
+                    "properties": props,
+                    "required": ["source", "table_name"] if name == "data_ingest" else list(props),
+                },
             },
         }
     )
@@ -802,6 +843,8 @@ for name, desc, props in [
 def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Execute a tool call against the unified BI Harness core runtime."""
     try:
+        if name.startswith("external_"):
+            return external_tools.dispatch(workspace, project, name, args)
         if name == "aggregate":
             from bi_harness.data.duckdb_conn import (
                 get_relation_schema,
@@ -876,7 +919,15 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
             table = validate_ident(args.get("table_name"), "table name")
 
             def ingest(doc):
-                return models.ingest(workspace, doc, str(source), table, args.get("sheet_name"))
+                return models.ingest(
+                    workspace,
+                    doc,
+                    str(source),
+                    table,
+                    args.get("sheet_name"),
+                    source_table=args.get("source_table"),
+                    source_schema=args.get("source_schema"),
+                )
 
             if project.document_id:
                 return ingest(project)
@@ -928,29 +979,10 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 title=args.get("title"),
                 subtitle=args.get("subtitle"),
             )
-        if name in ("widget_upsert", "widget_patch"):
-            pm = PageManager(workspace, project)
-            scope = turn_scope.get()
-            wid = args["widget_id"]
-            replacement = name == "widget_upsert"
-            with changes.database(project, write=True):
-                existing = pm.find_widget(wid)
-                versions = widget_versions.get()
-                if versions is not None and existing and wid not in versions:
-                    raise HarnessError("组件已在其他会话创建，请重新读取")
-                result = changes.edit(
-                    pm,
-                    wid,
-                    args["spec"] if replacement else args["patch"],
-                    create=not existing and replacement,
-                    replace=replacement,
-                    revision=scope.get("revision") if scope else (versions or {}).get(wid, args.get("revision")),
-                )
-                if versions is not None:
-                    versions[wid] = result["revision"]
-                if scope:
-                    scope["revision"] = changes.get_widget(pm, wid)["revision"]
-                return result
+        if name in card_tools.WRITES or name == "widget_get":
+            return card_tools.dispatch(
+                PageManager(workspace, project), name, args, turn_scope.get(), widget_versions.get()
+            )
         if name == "insight_set":
             return PageManager(workspace, project).set_insight(slot_id=args["slot_id"], markdown=args["markdown"])
         if name == "gate_request":
@@ -1078,10 +1110,9 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
                 param_overrides=args.get("param_overrides"),
             )
             pm = PageManager(workspace, project)
-            inserted = []
-            for w in widgets:
-                pm.upsert_widget(widget_id=w["id"], spec=w)
-                inserted.append(w["id"])
+            inserted = pm.insert_widgets(widgets)
+            if widget_versions.get() is not None:
+                widget_versions.get().update({wid: changes.get_widget(pm, wid)["revision"] for wid in inserted})
             return {"status": "ok", "module_id": args["module_id"], "inserted_widget_ids": inserted}
         if name == "goal_checklist_update":
             return {"status": "ok", "items": args.get("items") or []}
@@ -1107,7 +1138,15 @@ def _canvas_targets_for_tool(tool_name: str) -> list[str]:
         return ["bi", "catalog"]
     if tool_name in ("explore_render", "explore_card_add", "asset_update_notes"):
         return ["explore"]
-    if tool_name in ("view_upsert", "data_ingest", "source_materialize"):
+    if tool_name in (
+        "view_upsert",
+        "data_ingest",
+        "source_materialize",
+        "external_add",
+        "external_pack",
+        "external_refresh",
+        "external_relink",
+    ):
         return ["relations", "bi", "files"]
     if tool_name in ("fs_write", "fs_edit", "fs_delete"):
         return ["files"]
@@ -1124,6 +1163,18 @@ def _build_approval_preview(
     workspace: Workspace, project: ProjectPaths, tool_name: str, args: dict[str, Any]
 ) -> tuple[str, str]:
     sandbox = DirectorySandbox(workspace, project)
+    if tool_name == "external_pack":
+        label = {
+            "file": "嵌入完整原文件，包含未引用的表和数据",
+            "snapshot": "嵌入已引用表的快照",
+            "reference": "移除内嵌数据并保留引用",
+        }.get(args.get("mode"), "调整外部数据")
+        selected = args.get("source_ids")
+        selected_sources = (
+            external_tools.dispatch(workspace, project, "external_status", {})["sources"] if project.document_id else []
+        )
+        filenames = [item["filename"] for item in selected_sources if selected is None or item["source_id"] in selected]
+        return label, "、".join(filenames)
     if tool_name == "terminal_run":
         return "运行终端命令（系统用户权限）", str(args.get("command", ""))
     if tool_name == "fs_write":
@@ -1368,6 +1419,13 @@ def _with_paths(text, refs):
     return text + "\n用户引用的文件或目录（仅路径，按需使用读取工具）：" + json.dumps(refs, ensure_ascii=False)
 
 
+def _model_image(manager: AssetManager, asset_id: str, anthropic: bool) -> dict:
+    mime, data, _ = manager.get_asset_base64(asset_id)
+    if anthropic:
+        return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}}
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
+
+
 async def run_agent_turn_stream(
     workspace: Workspace,
     project: ProjectPaths,
@@ -1411,7 +1469,9 @@ async def run_agent_turn_stream(
         if any(s["name"] == skill for s in sm.list_skills()):
             system_prompt += "\n" + sm.load_skill(skill)["skill_md"]
     if scope:
-        system_prompt += "\n定向修改上下文：" + json.dumps(scope, ensure_ascii=False)
+        system_prompt += "\n只可修改引用卡片及其子项，不能移动到范围外。定向修改上下文：" + json.dumps(
+            scope, ensure_ascii=False
+        )
     user_message = _with_paths(user_message, file_refs)
     params = effort_parameters(cfg, effort)
     if effort != "default" and not params:
@@ -1428,12 +1488,23 @@ async def run_agent_turn_stream(
         "view_list",
         "widget_patch",
         "widget_upsert",
+        "widget_get",
+        "widget_tree",
         "ask_user_choice",
         "emit_plan",
         "goal_checklist_update",
     }
     if file_refs:
         allowed.update(("fs_tree", "fs_glob", "fs_read", "data_preview_path"))
+    allowed.update(preview_tools.TOOLS)
+    preview_turn = None
+    has_images = bool(image_ids)
+    vision = supports_images(cfg)
+    image_error = f"当前模型 {cfg.model} 不支持图片输入，请切换到视觉模型。"
+    if has_images and vision is False:
+        yield {"type": "assistant_delta", "delta": image_error}
+        yield {"type": "done", "status": "error", "assistant_message": image_error, "tool_calls": []}
+        return
     working_history = list(history or [])
 
     # Check context window usage and trigger automatic compaction at threshold (default 75%)
@@ -1496,14 +1567,14 @@ async def run_agent_turn_stream(
         parts: list[dict[str, Any]] = [{"type": "text", "text": user_message}]
         for aid in image_ids:
             try:
-                mime, b64, meta = asset_mgr.get_asset_base64(aid)
+                meta = asset_mgr.get_asset(aid)
                 parts.append({"type": "text", "text": f"[Attached Image asset_id={aid}, file={meta.get('filename')}]"})
-                if is_anthropic:
-                    parts.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
-                else:
-                    parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-            except Exception:
-                continue
+                parts.append(_model_image(asset_mgr, aid, is_anthropic))
+            except (OSError, HarnessError):
+                msg = "未能读取图片附件，请重新添加图片再发送。"
+                yield {"type": "assistant_delta", "delta": msg}
+                yield {"type": "done", "status": "error", "assistant_message": msg, "tool_calls": []}
+                return
         messages.append({"role": "user", "content": parts})
     else:
         messages.append({"role": "user", "content": user_message})
@@ -1572,6 +1643,11 @@ async def run_agent_turn_stream(
                         }
                     elif chunk["kind"] == "http_error":
                         err_msg = f"模型接口返回 HTTP {chunk['status']}（{cfg.model}）：{chunk['detail']}"
+                        if has_images:
+                            # A provider may echo request data in errors. Never copy that into the session.
+                            err_msg = f"模型 {cfg.model} 的图片请求失败（HTTP {chunk['status']}）。"
+                            if chunk["status"] in (400, 413, 415, 422):
+                                err_msg += "当前模型或接口可能不支持图片输入，请选用视觉模型或缩小图片后重试。"
                         yield {"type": "assistant_delta", "delta": err_msg}
                         yield {
                             "type": "done",
@@ -1653,7 +1729,9 @@ async def run_agent_turn_stream(
                 messages.append({"role": "assistant", "content": step_text or None, "tool_calls": raw_assistant_blocks})
 
             anth_tool_results: list[dict[str, Any]] = []
+            openai_images: list[dict] = []
             for tc in pending_tool_calls:
+                tool_image = None
                 fn = tc["name"]
                 fn_args = tc["args"] if isinstance(tc["args"], dict) else {}
                 cat = classify_tool_category(fn)
@@ -1671,15 +1749,11 @@ async def run_agent_turn_stream(
                     is_err = True
                     result = {"error": True, "message": "子任务仅允许只读工具"}
                 elif scope and (
-                    fn not in allowed
-                    or (
-                        fn in ("widget_patch", "widget_upsert")
-                        and fn_args.get("widget_id") != scope["target_widget_id"]
-                    )
+                    fn not in allowed or (fn in card_tools.WRITES and not card_tools.in_scope(scope, fn, fn_args))
                 ):
                     result = {
                         "error": True,
-                        "message": "仅可修改目标组件。请通过 ask_user_choice 确认是否结束本轮，另开联动调整。",
+                        "message": "仅可修改所引用的卡片与子项。跨范围编辑请另开一轮。",
                     }
                     approved = True
                     is_err = True
@@ -1752,6 +1826,48 @@ async def run_agent_turn_stream(
                         "message": f"当前处于 `/plan` 只读规划模式，在调用 `emit_plan` 并获用户批准前禁止执行 `{fn}`。请先使用只读工具完成探查并提交 `emit_plan`。",
                     }
                     is_err = True
+                elif fn in preview_tools.TOOLS:
+                    approved = False
+                    try:
+                        preview_tools.validate_command(fn, fn_args)
+                        if scope and fn_args["widget_id"] not in scope.get(
+                            "allowed_widgets", [scope["target_widget_id"]]
+                        ):
+                            raise HarnessError("预览操作仅限所引用的卡片及其子项。")
+                        if fn == "preview_screenshot" and vision is False:
+                            raise HarnessError(image_error)
+                        if preview_turn is None:
+                            preview_turn = preview_tools.PreviewTurn(
+                                project.project_id,
+                                current_session.get(),
+                                project.document_id,
+                                changes.active_turn.get(),
+                            )
+                        if preview_turn.scope["document_id"] != project.document_id:
+                            preview_turn.close()
+                            raise HarnessError("看板已切换，本轮预览授权已失效。")
+                        req = preview_turn.approval(fn, cfg.model)
+                        if req:
+                            yield {"type": "approval_required", "approval": req.to_public()}
+                            dec = await GLOBAL_APPROVAL_BROKER.wait_for_decision(req)
+                            yield {"type": "approval_resolved", "approval_id": req.approval_id, **dec}
+                            if dec["decision"] != "allow_once":
+                                preview_turn.close()
+                                raise HarnessError(
+                                    dec.get("feedback") or "用户拒绝本轮预览操作。", code="USER_REJECTED"
+                                )
+                        approved = True
+                        manager = AssetManager(workspace, project)
+                        yield preview_turn.issue(fn, fn_args, cursor=changes.cursor(project))
+                        result = await preview_turn.result(manager)
+                        if fn == "preview_screenshot":
+                            tool_image = _model_image(manager, result["images"][0]["asset_id"], is_anthropic)
+                            has_images = True
+                    except HarnessError as exc:
+                        result = exc.to_dict()
+                    except OSError:
+                        result = {"error": True, "message": "无法保存或读取预览截图。"}
+                    is_err = bool(result.get("error"))
                 elif fn == "skill_install":
                     # A skill can affect all future sessions: hold the exact preview until explicit
                     # confirmation, independent of normal automation and session grants.
@@ -1867,7 +1983,10 @@ async def run_agent_turn_stream(
                         is_err = bool(result.get("error")) or result.get("status") == "error"
 
                 consecutive_errors = consecutive_errors + 1 if (is_err and approved) else 0
-                tool_trace.append({"tool": fn, "args": fn_args, "error": is_err, "result_preview": str(result)[:300]})
+                trace = {"tool": fn, "args": fn_args, "error": is_err, "result_preview": str(result)[:300]}
+                if tool_image:
+                    trace["image_ids"] = [result["images"][0]["asset_id"]]
+                tool_trace.append(trace)
 
                 # Extract live visual artifacts (images / tables) for instant chat rendering!
                 yield {
@@ -1905,11 +2024,14 @@ async def run_agent_turn_stream(
 
                 serialized = json.dumps(result, ensure_ascii=False, default=str)[:12000]
                 if is_anthropic:
+                    content = [{"type": "text", "text": serialized}, tool_image] if tool_image else serialized
                     anth_tool_results.append(
-                        {"type": "tool_result", "tool_use_id": tc["id"], "content": serialized, "is_error": is_err}
+                        {"type": "tool_result", "tool_use_id": tc["id"], "content": content, "is_error": is_err}
                     )
                 else:
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": serialized})
+                    if tool_image:
+                        openai_images.extend([{"type": "text", "text": f"[{tc['id']}] {serialized}"}, tool_image])
 
                 if consecutive_errors >= 3:
                     stop_msg = f"已触发 3 次连续工具校验/执行失败止损机制，最后报错：{result.get('message') or result.get('error')}。"
@@ -1927,6 +2049,9 @@ async def run_agent_turn_stream(
 
             if is_anthropic:
                 messages.append({"role": "user", "content": anth_tool_results})
+            elif openai_images:
+                # Complete the entire tool-call group before sending a user multimodal message.
+                messages.append({"role": "user", "content": openai_images})
 
     max_msg = "本轮工具调用已达步骤上限，已保留中间进度。请继续指示下一步。"
     yield {"type": "assistant_delta", "delta": "\n\n" + max_msg}

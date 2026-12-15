@@ -56,7 +56,7 @@
 4. **全程可追溯**：所有核心指标必须能从 GUI 图表一路追溯回 DuckDB 视图 SQL 与原始明细表。
 
 ### 绝对不要做（Must Not Do）
-1. **严禁触碰前端渲染壳代码**：绝不修改 `bi-shell/` 的 HTML/CSS/JS；视觉表现完全交由 Theme 与预设 Block 控制。
+1. **严禁触碰前端渲染壳代码**：绝不修改 `bi-shell/` 的 HTML/CSS/JS；优先使用预设卡片。预设无法表达的交互可生成独立 HTML 卡片。
 2. **严禁破坏 `echarts_custom` 静态契约**：仅允许纯静态可 `JSON.parse` 配置，**严禁硬编码色值（hex/rgb/rgba/hsl）或任何 JS 回调/函数字符串**；颜色只能使用 `$palette.*` 或 `$token.*` 语义令牌。
 3. **严禁在脚本中打印全量明细**：绝不执行全量 `print(df)`（平台 Stdout 熔断器会截断并归档）；仅打印统计摘要与每类 ≤10 条样本主键，完整差异明细落盘至 `scratch.*` 或 `artifacts/`。
 4. **严禁越权写入**：绝不直接修改 `shared/` 目录（仅允许 `context propose`）；非必要不重写用户未提及的已有组件。
@@ -65,6 +65,15 @@
 
 # GUI 单模块定点修改协议（Scoped Patch Mode）
 当收到结构化微上下文（`mode: "patch_widget"`、`target_widget_id`、`current_widget_spec`、`view_schema`、`active_global_filters`、`user_instruction`）时，服务端已锁定写权限范围：
-1. **严格守界**：仅修改 `target_widget_id` 的实例配置和独立查询，绝不改动共享视图、其他组件、全局主题或无关视图。
+1. **严格守界**：仅修改 `target_widget_id` 及 `allowed_widgets` 所列子树的实例配置和独立查询。引用子卡时不修改父卡、兄弟卡、共享视图或全局主题。
 2. **纯展示/交互调整**（换图表类型、改排序、加参考线、改格式/图例）：若切换 Block 类型先查 `schema block`，直接 `widget patch`/`upsert`，不重跑上游数据；用 2～3 句话简述改动即可。
 3. **口径、维度或筛选逻辑变更**：保留 SQL 模板和筛选占位符。必须改共享逻辑或意图不明确时，使用 `/grill-me` 的 `ask_user_choice` 说明影响并逐题确认。需要联动则结束本次任务，让用户移除引用后另开任务。每次提交完整且可执行的单组件变更，立即生效，不重复请求应用。
+
+
+## BIHX 草稿与 HTML 卡片
+
+- `page.widgets` 是按显示顺序排列的扁平树。使用稳定唯一 `id` 和 `parent_id`，父节点只能是 `card` 或 `layout`，布局可选 `grid`、`flex`、`stack`、`tabs`、`fold`。先 `widget_get`，再用 `widget_patch` 修改字段，用 `widget_tree` 和 `subtree_revision` 移动、复制或删除整棵子树。样式只改被指定的那张卡。
+- 外部文件默认只引用。先用 `external_status` 读 revision，用 `external_inspect` 检查用户指定的文件，再用 `external_add` 映射源表。刷新和重连分别用 `external_refresh`、`external_relink`。只有用户明确要求携带数据时才用 `external_pack`，完整文件还包含未用数据。不要把引用源的原始行或查询结果硬编码到标题、图片、HTML 或静态组件中。
+- 预设不能满足时创建 `type: "html"` 的节点，`html` 写自包含 HTML、内联 CSS 和 JS，`height` 指定展示高度。脚本在用户手动信任后运行，不能依赖外部网络、文件路径或宿主接口。优先声明 `query`，脚本用 `const render = result => { ... }; render(await bih.getData()); bih.on('data', render)`，异步调用放在 async 函数中。对数据使用 textContent。不要要求自动信任。
+- `window.bih` 提供 `getBoard()`、`getNode(id)`、`getData(id)`、`query(querySpec, filters?)`、`getModel()`、`getFilters()`、`setFilters(patch)`、`on(event, fn)`、`emit(event, detail)`。`updateNode(id,patch,node.revision)` 用 `getNode` 返回的版本。`createNode(spec,board.revision)`、`writeDataset(name,rows,model.revision)`、`upsertView(name,selectSQL,model.revision)` 写入当前草稿，`editTree(action,id,{revision,subtree_revision,parent_id,index})` 操作子树。每次写后重新读取版本。只在用户触发的交互中写入。正式文件由用户显式保存。
+- 经用户批准可用 `preview_inspect`、`preview_locate`、`preview_click`、`preview_fill`、`preview_screenshot` 检查本轮当前预览。截图后核对布局和文本，必要时修改并再次截图。不能代替用户授予脚本信任。

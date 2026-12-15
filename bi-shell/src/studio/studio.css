@@ -283,6 +283,28 @@
 .studio-frame.destination {
   outline-style: dashed;
 }
+.studio-frame.destination:is([data-placement='before'], [data-placement='after']) {
+  outline: none;
+}
+.studio-frame.destination:is([data-placement='before'], [data-placement='after'])::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 3px;
+  border-radius: 4px;
+  background: var(--blue);
+  pointer-events: none;
+}
+.studio-frame.destination[data-placement='before']::after {
+  top: -5px;
+}
+.studio-frame.destination[data-placement='after']::after {
+  bottom: -5px;
+}
+.studio-frame.destination[data-placement='inside'] {
+  background-color: var(--wash) !important;
+}
 .drag-label {
   padding: 8px 12px;
   font-size: 13px;
@@ -294,15 +316,47 @@
   z-index: 9;
   padding: 2px;
   gap: 0;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.14s;
+  white-space: nowrap;
   line-height: 1.2;
 }
-.studio-frame:is(:hover, :focus-within, .chosen, .target) > .frame-tools,
-.frame-tools:has(details[open]) {
-  pointer-events: auto;
-  opacity: 1;
+.studio-frame:is(.bih-node-layout, .bih-node-card, .bih-node-image, .bih-node-divider) {
+  min-height: 26px;
+}
+.studio-frame.in-selection {
+  outline: 1px dashed var(--blue);
+  outline-offset: 1px;
+}
+.studio-frame.chosen {
+  z-index: 5;
+}
+.studio-frame.bih-node-html iframe {
+  pointer-events: none;
+}
+.card-crumbs {
+  display: flex;
+  align-items: center;
+  overflow: auto;
+  gap: 3px;
+  padding: 4px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.card-crumbs button {
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+  white-space: nowrap;
+  padding: 4px 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.card-crumbs button[aria-current='true'],
+.card-crumbs button:hover {
+  color: var(--blue);
+  background: var(--soft);
+}
+.card-crumbs button[aria-current='false']::after {
+  content: ' ›';
 }
 .frame-tools button,
 .frame-tools summary {
@@ -342,8 +396,8 @@
   max-height: 110px;
 }
 @container canvas (max-width: 760px) {
-  .st-dashboard .bih-grid > * {
-    grid-column: span 12 !important;
+  .st-dashboard :is(.bih-grid, .bih-card-grid) > * {
+    grid-column: span var(--bih-mobile-span, 12) !important;
   }
   .st-explore,
   .st-dashboard .bih-page-container {
@@ -1002,6 +1056,8 @@ html[data-ui-theme='dark'] :is(.ide-tab-pad, .ide-code-shell, .st-explore) .bih-
   background: #245fc5;
   border-color: #245fc5;
 }
-html[data-ui-theme='dark'] .cdx-app-root :is(.cdx-field, .cdx-seg-tab, .cdx-cat-desc, .cdx-cat-group-label, .cdx-side-sub) {
+html[data-ui-theme='dark']
+  .cdx-app-root
+  :is(.cdx-field, .cdx-seg-tab, .cdx-cat-desc, .cdx-cat-group-label, .cdx-side-sub) {
   color: var(--muted);
 }

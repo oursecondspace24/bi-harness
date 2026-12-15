@@ -1,4 +1,4 @@
-"""Tests for semantic query global filter pushdown (non-additive accuracy), 12 block schemas, and echarts_custom."""
+"""Tests for semantic query global filter pushdown, preset block schemas and echarts_custom."""
 
 from __future__ import annotations
 
@@ -12,13 +12,15 @@ from bi_harness.query.compiler import execute_widget_query
 from bi_harness.views.manager import upsert_view
 
 
-def test_all_16_block_schemas_and_examples_validate():
-    assert len(BLOCK_MODELS) == 17
+def test_all_block_schemas_and_examples_validate():
+    assert BLOCK_MODELS.keys() == BLOCK_EXAMPLES.keys()
+    assert {"card", "layout", "text", "badge", "divider", "button", "input", "image", "html"} <= BLOCK_MODELS.keys()
     for btype in BLOCK_MODELS:
         sch = get_block_schema(btype)
         assert sch["block_type"] == btype
         assert "properties" in sch["json_schema"]
-        validated = validate_widget_spec(BLOCK_EXAMPLES[btype])
+        assert sch["minimal_example"] == BLOCK_EXAMPLES[btype]
+        validated = validate_widget_spec(sch["minimal_example"])
         assert validated["type"] == btype
 
 

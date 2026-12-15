@@ -362,3 +362,15 @@
     gap: 6px;
   }
 }
+
+.pref-skill-link {
+  width: 100%;
+  resize: vertical;
+  font: inherit;
+  line-height: 1.6;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: transparent;
+  color: inherit;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}

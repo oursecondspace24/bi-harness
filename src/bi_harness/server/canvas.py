@@ -44,6 +44,15 @@ class Move(BaseModel):
     after: bool = False
 
 
+class TreeEdit(BaseModel):
+    widget_id: str
+    action: str
+    revision: str
+    parent_id: str | None = None
+    index: int | None = None
+    subtree_revision: str | None = None
+
+
 class History(BaseModel):
     group_id: str | None = None
 
@@ -115,8 +124,15 @@ def router(ws):
     def delete(project_id: str, widget_id: str, revision: str):
         pm = page(project_id)
         with changes.database(pm.project, write=True):
-            changes.check_revision(changes.get_widget(pm, widget_id)["widget"], revision)
+            item = changes.get_widget(pm, widget_id)
+            changes.check_revision(item["widget"], revision)
+            if len(item["revisions"]) > 1:
+                raise RevisionConflict("删除含子项的卡片需确认整棵子树。")
             return pm.delete_widget(widget_id=widget_id)
+
+    @api.post("/widgets/tree")
+    def tree_edit(project_id: str, body: TreeEdit):
+        return changes.tree_edit(page(project_id), **body.model_dump())
 
     @api.post("/widgets/reorder")
     def reorder(project_id: str, body: Move):

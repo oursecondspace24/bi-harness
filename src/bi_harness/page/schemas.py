@@ -176,10 +176,28 @@ class FoldGroupSpec(NestedSpec):
     default_open: bool = True
 
 
+class CardStyle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    margin: int | None = Field(None, ge=0, le=256)
+    padding: int | None = Field(None, ge=0, le=256)
+    gap: int | None = Field(None, ge=0, le=256)
+    background: str | None = Field(None, pattern=r"^(transparent|#([a-fA-F0-9]{3,4}|[a-fA-F0-9]{6}|[a-fA-F0-9]{8}))$")
+    border: str | None = Field(None, pattern=r"^(transparent|#([a-fA-F0-9]{3,4}|[a-fA-F0-9]{6}|[a-fA-F0-9]{8}))$")
+    radius: int | None = Field(None, ge=0, le=256)
+    shadow: Literal["none", "soft", "raised"] | None = None
+    align: Literal["start", "center", "end", "stretch"] | None = None
+    min_height: int | None = Field(None, ge=0, le=4096)
+    max_width: int | None = Field(None, ge=1, le=8192)
+    mobile_span: int | None = Field(None, ge=1, le=12)
+
+
 class BaseWidgetSpec(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     id: str
+    parent_id: str | None = None
+    style: CardStyle | None = None
     type: str
     title: str
     subtitle: str | None = None
@@ -413,7 +431,54 @@ class CustomComponentWidgetSpec(BaseWidgetSpec):
     props: dict[str, Any] = Field(default_factory=dict)
 
 
+class ContainerSpec(BaseWidgetSpec):
+    type: Literal["card", "layout"]
+    layout: Literal["grid", "flex", "stack", "tabs", "fold"] = "grid"
+    show_title: bool = True
+    default_open: bool = True
+
+
+class ImageSpec(BaseWidgetSpec):
+    type: Literal["image"]
+    src: str = Field(default="", pattern=r"^($|data:image/(png|jpeg|gif|webp|avif);base64,|assets/[a-zA-Z0-9_.-]+$)")
+    alt: str = ""
+    fit: Literal["cover", "contain", "fill"] = "contain"
+
+
+class TextSpec(BaseWidgetSpec):
+    type: Literal["text", "badge", "divider"]
+    text: str = ""
+
+
+class ButtonSpec(BaseWidgetSpec):
+    type: Literal["button"]
+    action: Literal["navigate", "reset", "download"] = "navigate"
+    target_widget_id: str | None = None
+
+
+class InputSpec(BaseWidgetSpec):
+    type: Literal["input"]
+    input_type: Literal["text", "number", "date", "select", "switch"] = "text"
+    filter_id: str | None = None
+    options: list[str] = Field(default_factory=list)
+    placeholder: str = ""
+
+
+class HtmlSpec(BaseWidgetSpec):
+    type: Literal["html"]
+    html: str = ""
+
+
 BLOCK_MODELS: dict[str, type[BaseWidgetSpec]] = {
+    "card": ContainerSpec,
+    "layout": ContainerSpec,
+    "text": TextSpec,
+    "badge": TextSpec,
+    "divider": TextSpec,
+    "button": ButtonSpec,
+    "input": InputSpec,
+    "image": ImageSpec,
+    "html": HtmlSpec,
     "kpi_strip": KPIStripSpec,
     "trend_dual_axis": TrendDualAxisSpec,
     "stacked_breakdown": StackedBreakdownSpec,
@@ -435,6 +500,15 @@ BLOCK_MODELS: dict[str, type[BaseWidgetSpec]] = {
 
 
 BLOCK_EXAMPLES: dict[str, dict[str, Any]] = {
+    "card": {"id": "w_card", "type": "card", "title": "卡片", "layout": "grid", "style": {"padding": 16}},
+    "layout": {"id": "w_layout", "type": "layout", "title": "布局", "layout": "stack", "show_title": False},
+    "text": {"id": "w_text", "type": "text", "title": "文本", "text": "说明文字"},
+    "badge": {"id": "w_badge", "type": "badge", "title": "标记"},
+    "divider": {"id": "w_divider", "type": "divider", "title": "分隔线"},
+    "image": {"id": "w_image", "type": "image", "title": "图片", "src": ""},
+    "button": {"id": "w_button", "type": "button", "title": "重置筛选", "action": "reset"},
+    "input": {"id": "w_input", "type": "input", "title": "输入框", "input_type": "text"},
+    "html": {"id": "w_html", "type": "html", "title": "HTML", "html": "<p>HTML</p>"},
     "kpi_strip": {
         "id": "w_kpi_core",
         "type": "kpi_strip",
@@ -725,7 +799,14 @@ def validate_widget_spec(spec: dict[str, Any], *, preserve_shape: bool = False) 
         )
     model_cls = BLOCK_MODELS[btype]
     parsed = model_cls.model_validate(spec)
-    return parsed.model_dump(mode="json", exclude_unset=preserve_shape)
+    result = parsed.model_dump(mode="json", exclude_unset=preserve_shape)
+    # Keep leaf payloads compact and do not manufacture style overrides.
+    for key in ("parent_id", "style"):
+        if result.get(key) is None:
+            result.pop(key, None)
+    if parsed.style:
+        result["style"] = parsed.style.model_dump(exclude_none=True)
+    return result
 
 
 def get_block_schema(block_type: str) -> dict[str, Any]:

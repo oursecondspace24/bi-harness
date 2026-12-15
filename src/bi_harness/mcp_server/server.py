@@ -24,7 +24,7 @@ from bi_harness.explore.manager import ExploreManager
 from bi_harness.export.exporter import export_page
 from bi_harness.fs.manager import DirectorySandbox
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
-from bi_harness.page import changes, documents, models
+from bi_harness.page import changes, documents, external, models
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
 from bi_harness.sandbox.runner import run_python_sandbox
@@ -90,6 +90,8 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         document_id: str = "",
         mode: str = "replace",
         revision: str | None = None,
+        source_table: str | None = None,
+        source_schema: str | None = None,
     ) -> str:
         """Import a project-relative file into the selected document. Pass its current revision."""
 
@@ -97,7 +99,17 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
             p = models.scope(ws, project_id, document_id)
             if p.document_id:
                 src = DirectorySandbox(ws, p).resolve_safe_path(source)
-                return models.ingest(ws, p, src, table_name, sheet_name, mode, revision)
+                return models.ingest(
+                    ws,
+                    p,
+                    src,
+                    table_name,
+                    sheet_name,
+                    mode,
+                    revision,
+                    source_table=source_table,
+                    source_schema=source_schema,
+                )
             return ingest_data(ws, p, source=source, table_name=table_name, sheet_name=sheet_name)
 
         return _safe_json(run)
@@ -276,6 +288,17 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         return _safe_json(lambda: changes.edit(manager(project_id, document_id), widget_id, patch, revision=revision))
 
     @exposed
+    def widget_tree(
+        project_id: str, action: str, widget_id: str, revision: str, document_id: str = "",
+        parent_id: str | None = None, index: int | None = None, subtree_revision: str | None = None,
+    ) -> str:
+        """Move, copy or delete a subtree. Use widget_get's revision and subtree_revision. Index is zero-based."""
+        return _safe_json(lambda: changes.tree_edit(
+            manager(project_id, document_id), action, widget_id, revision,
+            parent_id=parent_id, index=index, subtree_revision=subtree_revision,
+        ))
+
+    @exposed
     def document_read(project_id: str, document_id: str) -> str:
         """Read the current draft and the document revision required for document_save."""
 
@@ -295,6 +318,47 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
                 ws, documents.document(ws.get_project(project_id), document_id), path, revision, datasets
             )
         )
+
+    @exposed
+    def document_external(
+        project_id: str,
+        document_id: str,
+        action: str = "status",
+        path: str | None = None,
+        tables: list[dict[str, Any]] | None = None,
+        source_ids: list[str] | None = None,
+        mode: str = "reference",
+        revision: str | None = None,
+    ) -> str:
+        """External data: status, inspect, add, relink (one source), relink_directory, refresh or pack.
+        Use inspect before add. Pack modes: reference, snapshot, file (includes entire file)."""
+
+        def run():
+            d = documents.document(ws.get_project(project_id), document_id)
+            if action == "status":
+                return external.status(ws, d)
+            if action == "pack":
+                return external.pack(ws, d, mode, source_ids, revision)
+            if action == "refresh":
+                return external.refresh(ws, d, source_ids, revision)
+            source = DirectorySandbox(ws, d).resolve_safe_path(path or "", allow_root=action == "relink_directory")
+            if action == "inspect":
+                return external.inspect_source(ws, d, source)
+            if action == "add":
+                return external.add(ws, d, source, tables, revision)
+            if action == "relink_directory":
+                return external.relink(ws, d, directory=source, revision=revision)
+            if action == "relink" and source_ids and len(source_ids) == 1:
+                return external.relink(ws, d, source_id=source_ids[0], path=source, revision=revision)
+            raise HarnessError("未知操作，单文件重连请指定一个 source_id")
+
+        def result():
+            status = run()
+            for item in status.get("sources", []):
+                item.pop("path", None)
+            return status
+
+        return _safe_json(result)
 
     @exposed
     def document_refresh(project_id: str, document_id: str, revision: str | None = None) -> str:

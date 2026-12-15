@@ -18,6 +18,8 @@ DEFAULT_GLOBAL_SETTINGS: dict[str, Any] = {
     "default_permission_mode": "strict",
     "mcp_client": False,
     "mcp_server": False,
+    "external_skills": True,
+    "bihx_warning_mb": 200,
     "swarm_concurrency": 3,
     "swarm_limit": 8,
     "default_editor": "code",  # code | cursor | system
@@ -75,9 +77,11 @@ def save_global_settings(patch: dict[str, Any]) -> dict[str, Any]:
     if "shared_knowledge_dir" in patch:
         val = str(patch["shared_knowledge_dir"] or "").strip()
         cur["shared_knowledge_dir"] = str(Path(val).expanduser().resolve()) if val else ""
-    for name in ("mcp_client", "mcp_server"):
+    for name in ("mcp_client", "mcp_server", "external_skills"):
         if isinstance(patch.get(name), bool):
             cur[name] = patch[name]
+    if type(patch.get("bihx_warning_mb")) is int:
+        cur["bihx_warning_mb"] = min(4096, max(1, patch["bihx_warning_mb"]))
     for name in ("swarm_concurrency", "swarm_limit"):
         if isinstance(patch.get(name), int):
             cur[name] = min(32, max(1, patch[name]))
@@ -185,7 +189,9 @@ def record_recent_workspace(
 
 
 def remove_recent_workspace(path_or_id: str) -> list[dict[str, Any]]:
-    items = [w for w in list_recent_workspaces() if w.get("path") != path_or_id and w.get("folder_id") != path_or_id]
+    items = [
+        w for w in list_recent_workspaces() if w.get("path") != path_or_id and w.get("folder_id") != path_or_id
+    ]
     trimmed = [{k: v for k, v in w.items() if k != "exists"} for w in items]
     replace_json(_recent_file(), {"updated_at": utc_now_iso(), "workspaces": trimmed})
     return list_recent_workspaces()
@@ -261,7 +267,7 @@ def save_mcp_servers(servers: dict[str, dict[str, Any]]) -> dict[str, dict[str, 
             "source": str(cfg.get("source") or existing.get(name, {}).get("source") or "manual"),
         }
     fp = _mcp_file()
-    fp.write_text(json.dumps({"mcpServers": clean}, ensure_ascii=False, indent=2), encoding="utf-8")
+    replace_json(fp, {"mcpServers": clean})
     try:
         os.chmod(fp, 0o600)
     except OSError:

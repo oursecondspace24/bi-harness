@@ -5,20 +5,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
 from bi_harness.agent.prompt_builder import build_system_prompt
-from bi_harness.assets.manager import AssetManager
 from bi_harness.core.workspace import Workspace
-from bi_harness.explore.manager import ExploreManager
 from bi_harness.mcp_server.server import create_mcp_server
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
 from bi_harness.server.app import create_app
-from bi_harness.sources.manager import SourceManager
 
 # 1x1 transparent PNG bytes
 TINY_PNG = base64.b64decode(

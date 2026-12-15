@@ -44,6 +44,7 @@ export function SettingsMcp({ enabled }: { enabled: boolean }) {
   async function update(next: Registry['servers']) {
     const d = await request<Registry>('/api/mcp/servers', 'POST', { servers: next });
     set(d.servers);
+    setTools(d.cached_tools || {});
     report('服务配置已保存');
   }
   const disabled = busy || !ready;
@@ -73,7 +74,7 @@ export function SettingsMcp({ enabled }: { enabled: boolean }) {
           <div>
             <b>{id}</b>
             <small>{s.command}</small>
-            {tools[id]?.length > 0 && (
+            {enabled && s.enabled && tools[id]?.length > 0 && (
               <small>
                 支持 {tools[id].length} 个工具：{tools[id].map((t) => t.name).join('、')}
               </small>
@@ -85,10 +86,13 @@ export function SettingsMcp({ enabled }: { enabled: boolean }) {
               disabled={disabled || !enabled || !s.enabled}
               onClick={() =>
                 void run(async () => {
-                  const d = await request<{ tools: { name: string }[] }>(
-                    `/api/mcp/servers/${encodeURIComponent(id)}/discover`,
-                    'POST',
-                  );
+                  const d = await request<{
+                    tools: { name: string }[];
+                    ok?: boolean;
+                    error?: string;
+                    message?: string;
+                  }>(`/api/mcp/servers/${encodeURIComponent(id)}/discover`, 'POST');
+                  if (!d.ok) throw Error(d.message || d.error || '无法发现工具');
                   setTools((prev) => ({ ...prev, [id]: d.tools }));
                   report(`已加载 ${d.tools.length} 个工具`);
                 })

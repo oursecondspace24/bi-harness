@@ -85,6 +85,8 @@ export class OfflineWasmEngine {
       this.tableSchemas[viewName] = info.columns;
     }
 
+    // No extension downloads or file/network readers once the report is initialized.
+    await conn.query('SET enable_external_access=false');
     this.db = db;
     this.conn = conn;
     this.ready = true;
@@ -98,10 +100,51 @@ export class OfflineWasmEngine {
     return this.tableSchemas;
   }
 
-  async queryWidget(
-    widget: WidgetSpec,
-    activeFilters: Record<string, unknown>,
-  ): Promise<WidgetQueryResult> {
+  private local = new Map<string, { view?: string }>();
+  getViews() {
+    return [...this.local].filter(([, v]) => v.view).map(([view, v]) => ({ view, sql_text: v.view }));
+  }
+  async writeLocal(op: 'dataset' | 'view', name: string, args: Record<string, unknown>) {
+    const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
+    if (
+      !ident.test(name) ||
+      (Object.keys(this.tableSchemas).some((k) => k.toLowerCase() === name.toLowerCase()) && !this.local.has(name))
+    )
+      throw Error('只能写入本次打开的离线临时数据');
+    const conn = this.conn as { query: (sql: string) => Promise<{ schema: { fields: Array<{ name: string }> } }> };
+    let query = '';
+    if (op === 'dataset') {
+      const rows = args.rows as Record<string, unknown>[];
+      if (!Array.isArray(rows) || !rows.length || rows.length > 10000) throw Error('请提供 1 至 10000 行数据');
+      const keys = Object.keys(rows[0]);
+      if (
+        !keys.length ||
+        keys.some((k) => !ident.test(k)) ||
+        rows.some((r) => Object.keys(r).length !== keys.length || keys.some((k) => !(k in r)))
+      )
+        throw Error('字段名称或行结构不一致');
+      const literal = (x: unknown) => {
+        if (x === null) return 'NULL';
+        if ((typeof x === 'number' && Number.isFinite(x)) || typeof x === 'boolean') return String(x);
+        if (typeof x === 'string') return "'" + x.replaceAll("'", "''") + "'";
+        throw Error('字段类型不支持');
+      };
+      const values = rows.map((r) => '(' + keys.map((k) => literal(r[k])).join(',') + ')').join(',');
+      query = `CREATE OR REPLACE TEMP TABLE "${name}" (${keys.map((k) => '"' + k + '"').join(',')}) AS VALUES ${values}`;
+    } else {
+      const sql = String(args.sql || '')
+        .trim()
+        .replace(/;\s*$/, '');
+      if (!/^(select|with)\b/i.test(sql) || sql.includes(';')) throw Error('需要单条 SELECT 查询');
+      query = `CREATE OR REPLACE TEMP VIEW "${name}" AS ${sql}`;
+    }
+    await conn.query(query);
+    const result = await conn.query(`SELECT * FROM "${name}" LIMIT 0`);
+    this.tableSchemas[name] = result.schema.fields.map((f) => f.name);
+    this.local.set(name, op === 'view' ? { view: String(args.sql) } : {});
+  }
+
+  async queryWidget(widget: WidgetSpec, activeFilters: Record<string, unknown>): Promise<WidgetQueryResult> {
     if (!this.ready || !this.conn || !widget.query) {
       return { widget_id: widget.id, kind: 'static', rows: (widget.rows as Array<Record<string, unknown>>) || [] };
     }
@@ -110,7 +153,14 @@ export class OfflineWasmEngine {
       return { widget_id: widget.id, error: `Pruned table '${widget.query.view}' missing in WASM bundle` };
     }
     const compiled = compileClientSemanticQuery(widget.query, cols, activeFilters, this.dataDate);
-    const connTyped = this.conn as { query: (sql: string) => Promise<{ toArray: () => Array<{ toJSON: () => Record<string, unknown> }>; schema: { fields: Array<{ name: string }> } }> };
+    const connTyped = this.conn as {
+      query: (
+        sql: string,
+      ) => Promise<{
+        toArray: () => Array<{ toJSON: () => Record<string, unknown> }>;
+        schema: { fields: Array<{ name: string }> };
+      }>;
+    };
     const table = await connTyped.query(compiled.sql);
     const rows = table.toArray().map((r) => {
       const obj = r.toJSON();

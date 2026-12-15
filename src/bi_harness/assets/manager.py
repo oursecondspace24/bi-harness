@@ -141,8 +141,9 @@ class AssetManager:
 
     def get_asset_path(self, asset_id: str) -> tuple[Path, str]:
         asset = self.get_asset(asset_id)
-        p = self.project.root / asset["rel_path"]
-        if not p.exists():
+        stored_name = asset.get("stored_name") or Path(asset["rel_path"]).name
+        p = self.project.images_dir / stored_name
+        if p.resolve().parent != self.project.images_dir.resolve() or not p.is_file():
             raise NotFoundError(f"Image file missing on disk: {p}")
         return p, asset.get("mime_type") or "image/png"
 

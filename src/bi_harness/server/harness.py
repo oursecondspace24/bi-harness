@@ -12,7 +12,7 @@ from bi_harness.agent.llm_config import benchmark, catalog, save_provider
 from bi_harness.agent.sessions import Journal
 from bi_harness.core.errors import HarnessError
 from bi_harness.fs.manager import DirectorySandbox
-from bi_harness.page import documents, models
+from bi_harness.page import documents, external, models
 
 
 class DocumentScope:
@@ -157,6 +157,43 @@ def router(ws):
             body.get("sheet_name"),
             body.get("mode", "replace"),
             body.get("revision"),
+            source_table=body.get("source_table"),
+            source_schema=body.get("source_schema"),
+        )
+
+    @api.get("/projects/{pid}/documents/{did}/external")
+    def external_status(pid: str, did: str):
+        return external.status(ws, documents.document(ws.get_project(pid), did))
+
+    @api.post("/projects/{pid}/documents/{did}/external/inspect")
+    def external_inspect(pid: str, did: str, body: dict):
+        return external.inspect_source(ws, documents.document(ws.get_project(pid), did), body.get("path"))
+
+    @api.post("/projects/{pid}/documents/{did}/external/add")
+    def external_add(pid: str, did: str, body: dict):
+        d = documents.document(ws.get_project(pid), did)
+        return external.add(ws, d, body.get("path"), body.get("tables"), body.get("revision"))
+
+    @api.post("/projects/{pid}/documents/{did}/external/pack")
+    def external_pack(pid: str, did: str, body: dict):
+        d = documents.document(ws.get_project(pid), did)
+        return external.pack(ws, d, body.get("mode"), body.get("source_ids"), body.get("revision"))
+
+    @api.post("/projects/{pid}/documents/{did}/external/refresh")
+    def external_refresh(pid: str, did: str, body: dict):
+        d = documents.document(ws.get_project(pid), did)
+        return external.refresh(ws, d, body.get("source_ids"), body.get("revision"))
+
+    @api.post("/projects/{pid}/documents/{did}/external/relink")
+    def external_relink(pid: str, did: str, body: dict):
+        d = documents.document(ws.get_project(pid), did)
+        return external.relink(
+            ws,
+            d,
+            source_id=body.get("source_id"),
+            path=body.get("path"),
+            directory=body.get("directory"),
+            revision=body.get("revision"),
         )
 
     @api.post("/projects/{pid}/documents/{did}/views")

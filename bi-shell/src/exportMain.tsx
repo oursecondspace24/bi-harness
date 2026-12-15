@@ -5,6 +5,8 @@ import { applyThemeToDocument, registerCustomThemes } from './themes/tokens';
 import type { ExportPayload, GlobalFilterSpec, WidgetQueryResult } from './types';
 import { PageCanvas } from './components/PageCanvas';
 import { LineageGraphBlock } from './blocks/LineageGraphBlock';
+import { HtmlRuntime } from './blocks/HtmlCard';
+import { OfflineCards } from './runtime/offlineCards';
 import { OfflineWasmEngine } from './runtime/wasmEngine';
 import { diffFilterKeys, getWidgetFilterDependencies } from './runtime/queryCompiler';
 
@@ -16,6 +18,8 @@ declare global {
 
 function ExportReportApp() {
   const payload = window.__BI_HARNESS_EXPORT__;
+  const cards = useMemo(() => (payload ? new OfflineCards(payload.page) : null), [payload]);
+  const [page, showPage] = useState(payload?.page);
   const engineRef = useRef<OfflineWasmEngine | null>(null);
   const reqSeqRef = useRef(new Map<string, number>());
   const [activeFilters, setActiveFilters] = useState<Record<string, unknown>>(payload?.default_filters || {});
@@ -28,15 +32,16 @@ function ExportReportApp() {
 
   const allFilterIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const f of payload?.page?.global_filters || []) {
+    for (const f of page?.global_filters || []) {
       if (f.id) ids.add(f.id);
     }
-    for (const ctls of Object.values(payload?.page?.section_controls || {})) {
+    for (const ctls of Object.values(page?.section_controls || {})) {
       for (const c of ctls || []) {
         if (c.id) ids.add(c.id);
       }
     }
-    for (const w of payload?.page?.widgets || []) {
+    for (const w of page?.widgets || []) {
+      if (w.type === 'input') ids.add(String(w.filter_id || w.id));
       if (w.type === 'control_bar' && Array.isArray(w.controls)) {
         for (const c of w.controls as GlobalFilterSpec[]) {
           if (c.id) ids.add(c.id);
@@ -44,7 +49,7 @@ function ExportReportApp() {
       }
     }
     return Array.from(ids);
-  }, [payload]);
+  }, [page]);
 
   if (payload?.custom_theme) {
     registerCustomThemes([payload.custom_theme]);
@@ -76,7 +81,7 @@ function ExportReportApp() {
     }
   }, [payload]);
 
-  if (!payload) {
+  if (!payload || !page || !cards) {
     return (
       <div className="bih-page-container">
         <div className="bih-section-card">未检测到内嵌导出数据。</div>
@@ -91,8 +96,8 @@ function ExportReportApp() {
     if (payload.mode !== 'wasm' || !eng?.isReady() || changedKeys.size === 0) return;
 
     const tableSchemas = eng.getTableSchemas();
-    const affected = (payload.page.widgets || []).filter((w) => {
-      if (!w.query) return false;
+    const affected = (page.widgets || []).filter((w) => {
+      if (!w.query || payload.snapshots?.[w.id]?.error?.startsWith('待重连')) return false;
       const deps = getWidgetFilterDependencies(w, allFilterIds, tableSchemas);
       for (const key of changedKeys) {
         if (deps.has(key)) return true;
@@ -133,18 +138,25 @@ function ExportReportApp() {
 
   return (
     <div data-engine-ready={wasmReady ? 'true' : 'false'}>
-      <PageCanvas
-        page={payload.page}
-        widgetData={widgetData}
-        activeFilters={activeFilters}
-        onApplyFilters={(next) => void handleApplyFilters(next)}
-        exportBanner={wasmStatus}
-        filtersDisabled={payload.mode === 'snapshot' || !wasmReady}
-        filtersDisabledReason={wasmFailed ? '当前为静态快照展示（请通过 HTTP 链接访问以启用实时筛选）' : undefined}
-        metricTree={payload.metric_tree || null}
-        customComponents={payload.custom_components}
-        loadingWidgetIds={loadingWidgetIds}
-      />
+      <HtmlRuntime.Provider
+        value={cards.runtime(engineRef.current, widgetData, activeFilters, handleApplyFilters, (updated, results) => {
+          showPage(updated);
+          setWidgetData((prev) => ({ ...prev, ...results }));
+        })}
+      >
+        <PageCanvas
+          page={page}
+          widgetData={widgetData}
+          activeFilters={activeFilters}
+          onApplyFilters={(next) => void handleApplyFilters(next)}
+          exportBanner={wasmStatus}
+          filtersDisabled={payload.mode === 'snapshot' || !wasmReady}
+          filtersDisabledReason={wasmFailed ? '当前为静态快照展示（请通过 HTTP 链接访问以启用实时筛选）' : undefined}
+          metricTree={payload.metric_tree || null}
+          customComponents={payload.custom_components}
+          loadingWidgetIds={loadingWidgetIds}
+        />
+      </HtmlRuntime.Provider>
 
       {payload.lineage && (
         <div className="bih-page-container" style={{ paddingTop: 0 }}>

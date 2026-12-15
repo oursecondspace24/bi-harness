@@ -4,29 +4,51 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from typing import Any
 
+from bi_harness.core.storage import fingerprint
 from bi_harness.core.global_config import load_global_settings, load_mcp_servers
 
 # In-memory cache of discovered tools per server name
 _DISCOVERED_TOOLS: dict[str, list[dict[str, Any]]] = {}
 
 
-def get_cached_mcp_tools() -> dict[str, list[dict[str, Any]]]:
-    if not load_global_settings()["mcp_client"]:
-        _DISCOVERED_TOOLS.clear()
-    return dict(_DISCOVERED_TOOLS)
+_CONFIGS: dict[str, str] = {}
+_CACHE_LOCK = threading.Lock()
+_generation = 0
+
+
+def get_cached_mcp_tools(*, changed=False) -> dict[str, list[dict[str, Any]]]:
+    global _generation
+    with _CACHE_LOCK:
+        enabled = load_global_settings()["mcp_client"]
+        servers = load_mcp_servers() if enabled else {}
+        if changed or not enabled:
+            _generation += 1
+        for name in list(_DISCOVERED_TOOLS):
+            cfg = servers.get(name)
+            if not cfg or not cfg["enabled"] or _CONFIGS.get(name) != fingerprint(cfg):
+                _DISCOVERED_TOOLS.pop(name, None)
+                _CONFIGS.pop(name, None)
+        return dict(_DISCOVERED_TOOLS)
 
 
 async def discover_mcp_server_tools(server_name: str, *, timeout_sec: float = 20.0) -> dict[str, Any]:
     """Spawn a configured stdio MCP server briefly, query list_tools(), and cache tool schemas."""
     if not load_global_settings()["mcp_client"]:
-        _DISCOVERED_TOOLS.clear()
+        get_cached_mcp_tools()
         return {"ok": False, "error": True, "message": "MCP Client 已关闭"}
+    generation = _generation
     servers = load_mcp_servers(mask_secrets=False)
     cfg = servers.get(server_name)
     if not cfg or not cfg.get("enabled"):
-        return {"ok": False, "server": server_name, "tools": [], "error": f"MCP server '{server_name}' not configured."}
+        return {
+            "ok": False,
+            "server": server_name,
+            "tools": [],
+            "error": f"MCP server '{server_name}' not configured.",
+        }
 
     try:
         from mcp import ClientSession, StdioServerParameters
@@ -57,7 +79,15 @@ async def discover_mcp_server_tools(server_name: str, *, timeout_sec: float = 20
                     return tools
 
         tools = await asyncio.wait_for(_query(), timeout=timeout_sec)
-        _DISCOVERED_TOOLS[server_name] = tools
+        with _CACHE_LOCK:
+            if (
+                generation != _generation
+                or not load_global_settings()["mcp_client"]
+                or load_mcp_servers().get(server_name) != cfg
+            ):
+                return {"ok": False, "server": server_name, "tools": [], "error": "服务配置已变更"}
+            _CONFIGS[server_name] = fingerprint(cfg)
+            _DISCOVERED_TOOLS[server_name] = tools
         return {"ok": True, "server": server_name, "count": len(tools), "tools": tools}
     except Exception as exc:
         return {"ok": False, "server": server_name, "tools": [], "error": str(exc)}
@@ -72,7 +102,7 @@ async def call_external_mcp_tool(
 ) -> dict[str, Any]:
     """Execute one approved tool call against a configured stdio MCP server."""
     if not load_global_settings()["mcp_client"]:
-        _DISCOVERED_TOOLS.clear()
+        get_cached_mcp_tools()
         return {"ok": False, "error": True, "message": "MCP Client 已关闭"}
     servers = load_mcp_servers(mask_secrets=False)
     cfg = servers.get(server_name)

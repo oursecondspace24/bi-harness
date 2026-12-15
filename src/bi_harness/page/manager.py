@@ -28,6 +28,7 @@ from bi_harness.page.schemas import (
     GlobalFilterSpec,
     validate_widget_spec,
 )
+from bi_harness.page.tree import subtree_ids, validate_tree
 from bi_harness.query.compiler import execute_widget_query
 
 
@@ -85,6 +86,7 @@ class PageManager:
         return page
 
     def _save_page(self, page: dict[str, Any], *, moved: str | None = None) -> dict[str, Any]:
+        validate_tree(page)
         page["updated_at"] = utc_now_iso()
         self.last_group = log_page(self.project, self._load_page_or_none(), page, moved=moved)
         replace_json(self.project.page_path, page)
@@ -177,6 +179,7 @@ class PageManager:
             "widgets": [
                 {
                     "id": w["id"],
+                    "parent_id": w.get("parent_id"),
                     "type": w["type"],
                     "title": w.get("title"),
                     "section": w.get("section", "00"),
@@ -311,14 +314,14 @@ class PageManager:
 
     @serialized
     def delete_widget(self, *, widget_id: str) -> dict[str, Any]:
-        """Delete a widget from page.json by ID."""
-        self.state_mgr.enforce_patch_scope_for_widget(widget_id)
+        """Delete a card and its descendants in one undoable gesture."""
+        from bi_harness.page.tree import restructure
+
         page = self._load_page()
-        widgets = page.get("widgets", [])
-        remaining = [w for w in widgets if w.get("id") != widget_id]
-        if len(remaining) == len(widgets):
-            raise NotFoundError(f"Widget '{widget_id}' not found in page.")
-        page["widgets"] = remaining
+        ids = subtree_ids(page, widget_id)
+        for key in ids:
+            self.state_mgr.enforce_patch_scope_for_widget(key)
+        restructure(page, "delete", ids)
         self._save_page(page)
         emit_event(
             self.workspace,
@@ -330,7 +333,7 @@ class PageManager:
                 "action": "deleted",
             },
         )
-        return {"status": "ok", "deleted": widget_id, "remaining_count": len(remaining)}
+        return {"status": "ok", "deleted": widget_id, "ids": ids, "remaining_count": len(page["widgets"])}
 
     @serialized
     def reorder_widgets(self, *, order: list[str], section: str | None = None) -> dict[str, Any]:
@@ -444,6 +447,8 @@ class PageManager:
 
     def _check_widget(self, previous, validated, filters):
         self.validated_result = None
+        if previous and previous.get("parent_id") != validated.get("parent_id"):
+            raise HarnessError("请通过卡片移动操作修改所属容器")
         lock = self.state_mgr.get_patch_lock()
         if lock and lock.get("turn_id"):
             if not previous or any(
@@ -503,6 +508,8 @@ class PageManager:
 
         widgets = page.get("widgets", [])
         previous = next((w for w in widgets if w["id"] == widget_id), None)
+        if previous and "parent_id" not in raw and previous.get("parent_id"):
+            validated["parent_id"] = previous["parent_id"]
         if previous and previous.get("query") == raw.get("query") and "query" in raw:
             validated["query"] = raw["query"]
         self._check_widget(previous, validated, active_filters)
@@ -627,6 +634,13 @@ class PageManager:
         widget = candidate or self.find_widget(widget_id)
         if not widget:
             raise NotFoundError(f"Widget '{widget_id}' not found.")
+
+        if self.project.document_id and (candidate is None or snapshot is not None):
+            from bi_harness.page.external import blocked_result
+
+            missing = blocked_result(self.project, widget)
+            if missing:
+                return missing
 
         if widget.get("type") == "lineage_graph" and widget.get("source", "project_lineage") == "project_lineage":
             lineage = (

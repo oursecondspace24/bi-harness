@@ -13,6 +13,7 @@ from functools import wraps
 from bi_harness.core.errors import HarnessError, NotFoundError
 from bi_harness.core.storage import RevisionConflict, fingerprint, replace_json
 from bi_harness.core.workspace import ProjectPaths, utc_now_iso
+from bi_harness.page import tree
 
 # Context propagates into asyncio.to_thread, but never into unrelated HTTP requests.
 active_turn: ContextVar[str | None] = ContextVar("active_turn", default=None)
@@ -77,10 +78,21 @@ def revisions(page):
 
 
 def get_widget(pm, wid):
-    w = pm.find_widget(wid)
+    page, positions = pm.indexed()
+    w = copy.deepcopy(page["widgets"][positions[wid]]) if wid in positions else None
     if not w:
         raise NotFoundError(f"组件已删除：{wid}")
-    return {"widget": w, "revision": fingerprint(w)}
+    revision = fingerprint(w)
+    if w["type"] in tree.CONTAINERS:
+        revisions_by_id = tree.subtree_revisions(page, wid)
+    else:
+        revisions_by_id = {wid: revision}
+    return {
+        "widget": w,
+        "revision": revision,
+        "subtree_revision": fingerprint(list(revisions_by_id.items())),
+        "revisions": revisions_by_id,
+    }
 
 
 def check_revision(current, revision):
@@ -166,10 +178,19 @@ def log_page(p, old, new, *, history=True, moved=None, group=None):
         if history:
             _remember(db, gid, None, {"order": list(before)}, {"order": list(after)})
         _record(db, {"kind": "layout", "order": list(after)})
+    # Removing several non-contiguous entries cannot be replayed one at a time:
+    # earlier insertions shift later indices. Store a single sparse delta with order.
+    structural = len(changed) > 1 and list(before) != list(after)
+    if structural and history and old:
+
+        def snapshot(values):
+            return {"tree": {k: values.get(k) for k in changed}, "order": list(values)}
+
+        _remember(db, gid, changed[0], snapshot(before), snapshot(after))
     for key in changed:
         a, b = before.get(key), after.get(key)
         pos = key == moved or not a or not b
-        if history and old:
+        if history and old and not structural:
             _remember(db, gid, key, _snapshot(old, key, pos), _snapshot(new, key, pos))
         _record(
             db,
@@ -180,7 +201,7 @@ def log_page(p, old, new, *, history=True, moved=None, group=None):
                 "group_id": gid,
                 "revision": fingerprint(b),
                 "refresh": "data" if data_key(a) != data_key(b) else "display",
-                "order": list(after) if pos else None,
+                "order": list(after) if pos and (not structural or key == changed[-1]) else None,
             },
         )
     if not old or metadata_revision(old) != metadata_revision(new):
@@ -189,10 +210,15 @@ def log_page(p, old, new, *, history=True, moved=None, group=None):
             for k in set(old or {}) | set(new)
             if k not in ("updated_at", "widgets") and (old or {}).get(k) != new.get(k)
         }
-        if old and keys and keys <= DISPLAY_FIELDS:
+        # A deleted card can be the position anchor for a section filter.
+        # Only its placement changes, so send a display delta (also on replay)
+        # and restore the anchor in the same history group as the deletion.
+        anchor_change = keys == {"section_controls"} and before.keys() != after.keys()
+        if old and keys and (keys <= DISPLAY_FIELDS or anchor_change):
             values = {k: new.get(k) for k in keys}
             if history:
-                _remember(db, gid, None, {"display": {k: old.get(k) for k in keys}}, {"display": values})
+                wid = changed[0] if anchor_change else None
+                _remember(db, gid, wid, {"display": {k: old.get(k) for k in keys}}, {"display": values})
             _record(db, {"kind": "display", "fields": values, "metadata_revision": metadata_revision(new)})
         else:
             _record(db, {"kind": "page"})
@@ -234,10 +260,20 @@ def replay(pm, redo=False, group=None):
             expected, desired = (
                 (json.loads(before), json.loads(after)) if redo else (json.loads(after), json.loads(before))
             )
+            if "model_generation" in expected:
+                from bi_harness.page.html_data import replay_model
+
+                replay_model(pm.project, db, expected, desired)
+                db.execute("UPDATE changes SET undone=? WHERE gid=?", (int(not redo), gid))
+                return {"status": "ok", "group_id": gid, **history_state(pm.project)}
             if "order" in expected:
                 by_id = index(page)
                 if list(by_id) != expected["order"]:
                     raise RevisionConflict("组件顺序已变更，请检查后重试。")
+                if "tree" in expected:
+                    if any(by_id.get(k) != v for k, v in expected["tree"].items()):
+                        raise RevisionConflict("子卡片已有其他改动，不能覆盖。")
+                    by_id.update(desired["tree"])
                 page["widgets"] = [by_id[key] for key in desired["order"]]
                 continue
             if "display" in expected:
@@ -256,6 +292,7 @@ def replay(pm, redo=False, group=None):
                 page["widgets"].insert(desired.get("position", position), desired["spec"])
             if "position" in desired:
                 moved = wid
+        tree.validate_tree(page)
         db.execute("UPDATE changes SET undone=? WHERE gid=?", (int(not redo), gid))
         page["updated_at"] = utc_now_iso()
         log_page(pm.project, old, page, history=False, moved=moved, group=gid)
@@ -273,6 +310,8 @@ def move(pm, wid, target, revision, after=False):
             raise HarnessError("无效的移动位置")
         w, t = by_id[wid], by_id[target]
         check_revision(w, revision)
+        if w.get("parent_id") != t.get("parent_id"):
+            raise HarnessError("请通过卡片移动操作修改所属容器")
         if (w.get("fold_group") or {}).get("id") != (t.get("fold_group") or {}).get("id"):
             raise HarnessError("请在同一折叠组内排序")
         if (w.get("variant") == "banner") != (t.get("variant") == "banner"):
@@ -290,6 +329,34 @@ def move(pm, wid, target, revision, after=False):
         widgets.insert(widgets.index(t) + int(after), w)
         pm._save_page(page, moved=wid)
         return get_widget(pm, wid)
+
+
+def tree_edit(pm, action, widget_id, revision, *, parent_id=None, index=None, subtree_revision=None):
+    """One reversible tree operation, serialized with all other widget writes."""
+    with database(pm.project, write=True):
+        pm.state_mgr.enforce_patch_scope_for_page_init()
+        item = get_widget(pm, widget_id)
+        check_revision(item["widget"], revision)
+        if (len(item["revisions"]) > 1 or subtree_revision is not None) and subtree_revision != item[
+            "subtree_revision"
+        ]:
+            raise RevisionConflict("卡片内容已变更，请重新确认整棵子树。")
+        ids = list(item["revisions"])
+        page = pm._load_page()
+        mapping = tree.restructure(page, action, ids, parent_id, index)
+        if page == pm.indexed()[0]:
+            raise HarnessError("位置未改变")
+        pm._save_page(page, moved=widget_id if action == "move" else None)
+        key = mapping.get(widget_id, widget_id)
+        return {
+            "status": "ok",
+            "widget_id": key,
+            "ids": list(mapping.values()) or ids,
+            "id_map": mapping,
+            "group_id": pm.last_group,
+            "order": [w["id"] for w in page["widgets"]],
+            **(get_widget(pm, key) if action != "delete" else {}),
+        }
 
 
 def edit(pm, wid, patch, *, revision=None, create=False, filters=None, replace=False):

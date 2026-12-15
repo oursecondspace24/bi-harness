@@ -1,0 +1,157 @@
+"""Short-lived, loopback-only capabilities for a single enabled Skill."""
+
+from __future__ import annotations
+
+import io
+import secrets
+import time
+import zipfile
+from dataclasses import dataclass
+from ipaddress import ip_address
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import APIRouter, Request, Response
+from pydantic import BaseModel
+
+from bi_harness.core.errors import HarnessError, NotFoundError
+from bi_harness.core.storage import fingerprint
+from bi_harness.core.workspace import ProjectPaths, Workspace
+from bi_harness.skills import registry
+
+TTL = 600
+
+
+@dataclass(frozen=True)
+class Link:
+    ws: Workspace
+    project: ProjectPaths | None
+    skill_id: str
+    external: bool
+    digest: str
+    url: str
+    expires: float
+
+
+_links: dict[str, Link] = {}
+
+
+class Selection(BaseModel):
+    id: str
+    project_id: str | None = None
+
+
+def revoke(skill_id=None, *, external_only=False):
+    with registry._LOCK:
+        for key, link in list(_links.items()):
+            if link.expires <= time.monotonic() or (link.skill_id == skill_id or (external_only and link.external)):
+                _links.pop(key)
+
+
+def _archive(ws, project, skill_id):
+    item = next((it for it, _ in registry.inventory(ws, project) if it["id"] == skill_id), None)
+    if not item or not item["enabled"] or item["shadowed"]:
+        raise NotFoundError("该技能已关闭或不可用")
+    root = Path(item["path"])
+    if root.is_symlink() or not (root / "SKILL.md").is_file() or (root / "SKILL.md").is_symlink():
+        raise HarnessError("仅支持包含 SKILL.md 的本地技能目录")
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        for relative in registry._files(root):
+            if any(part.startswith(".") for part in relative.parts) or relative.suffix.lower() in (
+                ".pem",
+                ".key",
+                ".p12",
+                ".pfx",
+                ".env",
+                ".log",
+                ".sqlite",
+                ".duckdb",
+            ):
+                continue
+            if relative.name.lower() in (
+                "credentials.json",
+                "secrets.json",
+                "mcp.json",
+                "settings.json",
+                "id_rsa",
+                "id_ed25519",
+            ):
+                continue
+            source = root / relative
+            if not source.resolve().is_relative_to(root.resolve()) or "\\" in relative.as_posix():
+                raise HarnessError("技能目录包含异常路径")
+            # Stable bytes; never include install metadata or filesystem paths/timestamps.
+            member = zipfile.ZipInfo(f"{item['name']}/{relative.as_posix()}")
+            z.writestr(member, source.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+    if archive.tell() > registry._LIMIT:
+        raise HarnessError("技能包过大")
+    return item, archive.getvalue()
+
+
+def local_archive(ws: Workspace, url: str) -> bytes:
+    # The local installer resolves a capability directly. Never fetch arbitrary HTTP URLs.
+    with registry._LOCK, registry._errors():
+        revoke()
+        key = url.rsplit("/", 1)[-1].removesuffix(".zip")
+        link = _links.get(key)
+        if link and link.ws is ws and link.url == url:
+            try:
+                _, content = _archive(ws, link.project, link.skill_id)
+            except (OSError, HarnessError):
+                _links.pop(key, None)
+                raise
+            if link.digest == fingerprint(content):
+                return content
+            _links.pop(key, None)
+        raise NotFoundError("技能链接无效或已过期，请重新生成")
+
+
+def _port(request: Request) -> int:
+    try:
+        if request.client and ip_address(request.client.host).is_loopback:
+            return request.scope["server"][1] or 80
+    except (ValueError, TypeError, KeyError):
+        pass
+    raise NotFoundError("仅限本机")
+
+
+def router(ws):
+    api = APIRouter()
+
+    @api.post("/api/skills/link")
+    def issue(body: Selection, request: Request):
+        port = _port(request)
+        project = ws.get_project(body.project_id) if body.project_id else None
+        with registry._LOCK, registry._errors():
+            item, content = _archive(ws, project, body.id)
+            revoke(body.id)
+            while len(_links) >= 64:
+                del _links[next(iter(_links))]
+            key = secrets.token_urlsafe(32)
+            url = f"http://127.0.0.1:{port}/skills/{quote(item['name'])}/{key}.zip"
+            _links[key] = Link(
+                ws, project, body.id, item["scope"] != "builtin", fingerprint(content), url, time.monotonic() + TTL
+            )
+            return {"url": url, "text": f"下载并安装此Skill {url}", "expires_in": TTL}
+
+    @api.post("/api/skills/revoke")
+    def invalidate(body: Selection):
+        revoke(body.id)
+        return {"ok": True}
+
+    @api.get("/skills/{name}/{key}.zip", include_in_schema=False)
+    def download(name: str, key: str, request: Request):
+        port = _port(request)
+        content = local_archive(ws, f"http://127.0.0.1:{port}/skills/{quote(name)}/{key}.zip")
+        return Response(
+            content,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}.zip",
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    return api

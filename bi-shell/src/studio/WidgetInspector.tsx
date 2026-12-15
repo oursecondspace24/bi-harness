@@ -1,11 +1,21 @@
+import { cardPath, isContainer } from '../components/CardNodes';
 import { Select as UiSelect, Checkbox } from '../components/ui';
 import { useEffect, useRef, useState } from 'react';
 import { confirmAction } from '../platform/bridge';
 import type { GlobalFilterSpec, WidgetSpec, QuerySpec, MeasureSpec, StaticFilterSpec } from '../types';
-import { useCanvas, request, path, saveWidget, insertWidget, setCanvas } from './canvasStore';
+import { useCanvas, request, path, saveWidget, editTree, insertWidget, setCanvas } from './canvasStore';
 import { NativeDialog } from './NativeDialog';
 
 const names: Record<string, string> = {
+  card: '卡片',
+  layout: '布局',
+  image: '图片',
+  text: '文本',
+  badge: '标记',
+  divider: '分隔线',
+  button: '按钮',
+  input: '输入框',
+  html: 'HTML',
   kpi_strip: '指标卡',
   trend_dual_axis: '双轴趋势',
   stacked_breakdown: '堆叠图',
@@ -24,7 +34,46 @@ const names: Record<string, string> = {
   echarts_custom: 'ECharts',
   custom_component: '自定义组件',
 };
+const cardChoices: Record<string, string> = {
+  grid: '十二列网格',
+  flex: '弹性横排',
+  stack: '纵向堆叠',
+  tabs: '选项卡',
+  fold: '折叠',
+  cover: '裁切铺满',
+  contain: '完整显示',
+  fill: '拉伸',
+  navigate: '跳转到卡片',
+  download: '下载数据',
+  reset: '重置筛选',
+  text: '文本',
+  number: '数字',
+  date: '日期',
+  select: '下拉选择',
+  switch: '开关',
+  none: '无',
+  soft: '浅阴影',
+  raised: '深阴影',
+  start: '起始',
+  center: '居中',
+  end: '末尾',
+  stretch: '拉伸',
+};
 const labels: Record<string, string> = {
+  layout: '排列方式',
+  show_title: '显示标题',
+  default_open: '默认展开',
+  src: '图片',
+  alt: '替代文本',
+  fit: '填充方式',
+  text: '文本内容',
+  html: 'HTML 内容',
+  action: '按钮动作',
+  target_widget_id: '目标卡片',
+  input_type: '控件类型',
+  filter_id: '筛选参数 ID',
+  options: '选项',
+  placeholder: '占位文字',
   show_total_in_x: '横轴显示总量',
   total_unit: '总量单位',
   footer_note: '脚注',
@@ -146,6 +195,9 @@ export function emptyWidget(kind: string, example: WidgetSpec, componentId?: str
     if (key.endsWith('_field')) spec[key] = '';
     if (listKeys.includes(key) && Array.isArray(example[key])) spec[key] = [];
   }
+  if (kind === 'button') spec.action = 'reset';
+  if (kind === 'layout') Object.assign(spec, { layout: 'stack', show_title: false });
+  if (kind === 'html') spec.html = '<p>HTML</p>';
   if (kind === 'insight_markdown') spec.markdown = '在属性中编辑正文';
   if (kind === 'custom_component') spec.component_id = componentId;
   if (kind === 'stacked_breakdown') spec.value_fields = [];
@@ -171,13 +223,17 @@ export function AddWidget({
   close,
   select,
   componentIds,
+  parentId,
 }: {
+  parentId?: string;
   open: boolean;
   close: () => void;
   select: Pick;
   componentIds: string[];
 }) {
   const [kind, choose] = useState('data_table');
+  const [parent, setParent] = useState(parentId || '');
+  const containers = useCanvas((s) => s.page)?.widgets.filter(isContainer) || [];
   const [title, setTitle] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -191,7 +247,14 @@ export function AddWidget({
       const { minimal_example: example } = await request<SchemaResult>(`/api/schemas/${kind}`);
       if (useCanvas.getState().pid !== pid || useCanvas.getState().documentId !== documentId) return;
       const spec = emptyWidget(kind, example, custom || componentIds[0]);
-      spec.section = useCanvas.getState().page?.widgets.at(-1)?.section || '00';
+      if (parent) spec.parent_id = parent;
+      spec.section =
+        useCanvas.getState().byId[parent]?.section ||
+        useCanvas
+          .getState()
+          .page?.widgets.filter((w) => !w.parent_id)
+          .at(-1)?.section ||
+        '00';
       spec.title = title.trim() || names[kind];
       const w = await insertWidget(spec);
       if (w) {
@@ -231,6 +294,19 @@ export function AddWidget({
         标题
         <input value={title} placeholder={names[kind]} onChange={(e) => setTitle(e.target.value)} />
       </label>
+      {containers.length > 0 && (
+        <label className="prop">
+          所属容器
+          <UiSelect value={parent} onChange={(e) => setParent(e.target.value)}>
+            <option value="">顶层</option>
+            {containers.map((w) => (
+              <option value={w.id} key={w.id}>
+                {w.title} · {w.id}
+              </option>
+            ))}
+          </UiSelect>
+        </label>
+      )}
       {kind === 'custom_component' && (
         <label className="prop">
           {componentIds.length ? '组件库' : '请先注册自定义组件'}
@@ -328,10 +404,12 @@ function Select({
   value,
   options,
   change,
+  translate = false,
   placeholder = '请选择',
 }: {
   value: unknown;
   options: string[];
+  translate?: boolean;
   change: (s: string) => void;
   placeholder?: string;
 }) {
@@ -351,7 +429,7 @@ function Select({
       <option value="">{placeholder}</option>
       {values.map((o) => (
         <option key={o} value={o}>
-          {o}
+          {translate ? cardChoices[o] || o : o}
         </option>
       ))}
     </UiSelect>
@@ -743,7 +821,7 @@ function Inspector({
   reference: Pick;
   componentIds: string[];
 }) {
-  const [tab, choose] = useState(w.type === 'control_bar' ? '交互' : '数据');
+  const [tab, choose] = useState(w.type === 'control_bar' ? '交互' : isContainer(w) ? '布局' : '数据');
   const [schema, setSchema] = useState<Record<string, Schema>>({});
   const [fields, setFields] = useState<string[]>([]);
   const pid = useCanvas((s) => s.pid);
@@ -754,6 +832,7 @@ function Inspector({
   const cols = result?.columns || Object.keys(result?.rows?.[0] || {});
   const q = w.query;
   const [dragged, drag] = useState('');
+  const imagePicker = useRef<HTMLInputElement>(null);
   const failure = (e: unknown) => setCanvas({ notice: String(e) });
   useEffect(() => {
     let current = true;
@@ -792,6 +871,7 @@ function Inspector({
     else void saveWidget(w, { [k]: v }, false, rev);
   };
   const controls = [
+    ...page.widgets.filter((c) => c.type === 'input').map((c) => ({ id: String(c.filter_id || c.id), label: c.title })),
     ...(page.global_filters || []),
     ...Object.values(page.section_controls || {}).flat(),
     ...page.widgets.flatMap((v) => (v.controls as { id: string; label: string }[]) || []),
@@ -801,12 +881,62 @@ function Inspector({
     const def = raw.anyOf?.find((v) => v.type !== 'null') || raw;
     const val = w[k] ?? raw.default;
     const save = (v: unknown) => change(k, v);
+    if (k === 'src')
+      return (
+        <div className="prop" key={k}>
+          图片来源
+          <button type="button" className="cdx-btn" onClick={() => imagePicker.current?.click()}>
+            {val ? '更换本地图片' : '选择本地图片'}
+          </button>
+          {val ? (
+            <button type="button" className="cdx-btn" onClick={() => save('')}>
+              移除图片
+            </button>
+          ) : null}
+          <input
+            hidden
+            ref={imagePicker}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (!f) return;
+              e.target.value = '';
+              const reader = new FileReader();
+              reader.onload = () => save(reader.result);
+              reader.onerror = () => failure('图片读取失败');
+              reader.readAsDataURL(f);
+            }}
+          />
+        </div>
+      );
+    if (k === 'target_widget_id')
+      return (
+        <label className="prop" key={k}>
+          目标卡片
+          <UiSelect value={String(val || '')} onChange={(e) => save(e.target.value)}>
+            <option value="">选择卡片</option>
+            {page.widgets
+              .filter((c) => c.id !== w.id)
+              .map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.title} · {c.id}
+                </option>
+              ))}
+          </UiSelect>
+        </label>
+      );
     const options = k === 'component_id' ? componentIds : def.enum;
     return (
       <label key={k} className="prop">
         {labels[k] || k}
         {options ? (
-          <Select value={val} options={options} change={save} />
+          <Select
+            value={val}
+            options={options}
+            change={save}
+            translate={['layout', 'input_type', 'fit', 'action'].includes(k)}
+          />
         ) : def.type === 'boolean' ? (
           <Checkbox checked={Boolean(val)} onChange={(e) => save(e.target.checked)} />
         ) : k.endsWith('_field') ? (
@@ -819,7 +949,7 @@ function Inspector({
             max={def.maximum}
             number={['integer', 'number'].includes(def.type || '')}
             json={['object', 'array'].includes(def.type || '') || k === 'fold_group'}
-            multiline={k === 'markdown'}
+            multiline={['markdown', 'text', 'html'].includes(k)}
           />
         )}
       </label>
@@ -915,6 +1045,8 @@ function Inspector({
     const converted: WidgetSpec = {
       ...emptyWidget(kind, sample, componentIds[0]),
       id: w.id,
+      parent_id: w.parent_id,
+      style: w.style,
       section: w.section,
       section_title: w.section_title,
       title: w.title,
@@ -926,7 +1058,35 @@ function Inspector({
     if (w.rows && !q) converted.rows = w.rows;
     await saveWidget(w, converted, true, rev);
   }
+  const contentKeys = [
+    'text',
+    'html',
+    'src',
+    'alt',
+    'fit',
+    'action',
+    'target_widget_id',
+    'input_type',
+    'filter_id',
+    'options',
+    'placeholder',
+  ];
+  const box = {
+    margin: '外边距',
+    padding: '内边距',
+    gap: '子项间距',
+    radius: '圆角',
+    min_height: '最小高度',
+    max_width: '最大宽度',
+    mobile_span: '窄屏列数',
+  };
   const skip = [
+    ...contentKeys,
+    'parent_id',
+    'style',
+    'layout',
+    'show_title',
+    'default_open',
     'fold_group',
     'reference_lines',
     'id',
@@ -972,7 +1132,21 @@ function Inspector({
                 ))}
               </UiSelect>
             </label>
-            {!['echarts_custom', 'control_bar', 'reconcile_diff_card', 'lineage_graph'].includes(w.type) && (
+            {contentKeys.filter((k) => schema[k]).map(field)}
+            {![
+              'card',
+              'layout',
+              'text',
+              'badge',
+              'divider',
+              'image',
+              'button',
+              'input',
+              'echarts_custom',
+              'control_bar',
+              'reconcile_diff_card',
+              'lineage_graph',
+            ].includes(w.type) && (
               <QueryEditor
                 q={q}
                 relations={relations}
@@ -1024,6 +1198,42 @@ function Inspector({
         {tab === '样式' && (
           <>
             {['title', 'subtitle', 'caliber_badge'].map(field)}
+            {Object.entries(box).map(([k, label]) => (
+              <label key={k} className="prop">
+                {label}
+                <Text
+                  number
+                  min={['mobile_span', 'max_width'].includes(k) ? 1 : 0}
+                  max={k === 'mobile_span' ? 12 : undefined}
+                  value={w.style?.[k as keyof typeof box]}
+                  save={(v) => change('style', { [k]: v })}
+                />
+              </label>
+            ))}
+            {(['background', 'border'] as const).map((k) => (
+              <label key={k} className="prop">
+                {k === 'background' ? '背景色' : '边框色'} · #RRGGBB
+                <Text value={w.style?.[k]} save={(v) => change('style', { [k]: v || null })} />
+              </label>
+            ))}
+            <label className="prop">
+              阴影
+              <Select
+                translate
+                options={['none', 'soft', 'raised']}
+                value={w.style?.shadow}
+                change={(v) => change('style', { shadow: v || null })}
+              />
+            </label>
+            <label className="prop">
+              对齐
+              <Select
+                translate
+                options={['start', 'center', 'end', 'stretch']}
+                value={w.style?.align}
+                change={(v) => change('style', { align: v || null })}
+              />
+            </label>
             {schema.reference_lines && (
               <LineEditor lines={(w.reference_lines || []) as Line[]} save={(v) => change('reference_lines', v)} />
             )}
@@ -1077,8 +1287,26 @@ function Inspector({
         )}
         {tab === '布局' && (
           <>
-            {['section', 'section_title', 'span', 'height', 'fold_group'].map(field)}
-            <p>拖动组件顶部手柄调整顺序，拖动右下角沿 12 列网格缩放。</p>
+            <label className="prop">
+              所属容器
+              <UiSelect value={w.parent_id || ''} onChange={(e) => void editTree(w, 'move', e.target.value || null)}>
+                <option value="">顶层</option>
+                {page.widgets
+                  .filter((c) => isContainer(c) && !cardPath(c, useCanvas.getState().byId).includes(w))
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.title} · {c.id}
+                    </option>
+                  ))}
+              </UiSelect>
+            </label>
+            {['layout', ...(w.layout === 'fold' ? ['default_open'] : ['show_title'])]
+              .filter((k) => schema[k])
+              .map(field)}
+            {(w.parent_id ? ['span', 'height'] : ['section', 'section_title', 'span', 'height', 'fold_group']).map(
+              field,
+            )}
+            <p>拖到卡片边缘调整顺序，拖到容器中央放入子项。拖动右下角调整网格宽度。</p>
           </>
         )}
       </div>

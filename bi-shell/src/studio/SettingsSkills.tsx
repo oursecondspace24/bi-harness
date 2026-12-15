@@ -16,6 +16,7 @@ type Skill = {
   ref?: string;
   subdir?: string;
   enabled: boolean;
+  configured?: boolean;
   removable: boolean;
   shadowed: boolean;
 };
@@ -28,6 +29,7 @@ type Preview = Pick<Skill, 'name' | 'title' | 'description' | 'source' | 'versio
 };
 const scopeNames = { builtin: '内置', shared: '共享', project: '当前项目', user: '全局' };
 export function SettingsSkills({ projectId, onSaved }: { projectId?: string; onSaved?: () => void }) {
+  const [external, allowExternal] = useState(true);
   const [skills, setSkills] = useState<Skill[]>([]),
     [scope, setScope] = useState<Scope>('user');
   const [source, setSource] = useState(''),
@@ -56,6 +58,11 @@ export function SettingsSkills({ projectId, onSaved }: { projectId?: string; onS
   useEffect(() => {
     alive.current = true;
     setSkills([]);
+    void request<{ settings: { external_skills?: boolean } }>('/api/settings/global')
+      .then(({ settings }) => {
+        if (alive.current) allowExternal(settings.external_skills !== false);
+      })
+      .catch((e) => setStatus(String(e)));
     void load().catch((e) => setStatus(String(e)));
     return () => {
       alive.current = false;
@@ -136,6 +143,31 @@ export function SettingsSkills({ projectId, onSaved }: { projectId?: string; onS
   return (
     <>
       <section className="pref-card">
+        <label className="pref-row">
+          <span>
+            启用外部技能<small>关闭时仅使用内置技能，保留全局、共享和项目技能的设置。</small>
+          </span>
+          <Switch
+            aria-label="启用外部技能"
+            checked={external}
+            disabled={busy}
+            onChange={async (e) => {
+              const enabled = e.target.checked;
+              setBusy(true);
+              try {
+                await request('/api/settings/global', 'POST', { external_skills: enabled });
+                allowExternal(enabled);
+                onSaved?.();
+                await load();
+                setStatus(enabled ? '外部技能已启用' : '外部技能已暂停');
+              } catch (e) {
+                setStatus(String(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+          />
+        </label>
         <div className="pref-row">
           <div>
             <b>安装与启停范围</b>
@@ -166,7 +198,7 @@ export function SettingsSkills({ projectId, onSaved }: { projectId?: string; onS
               type="text"
               value={source}
               onChange={(e) => setSource(e.target.value)}
-              placeholder="本地目录、HTTPS ZIP、SKILL.md 或 Git 仓库 URL"
+              placeholder="本地目录、本机技能链接、HTTPS ZIP、SKILL.md 或 Git 仓库 URL"
               required
             />
           </label>
@@ -233,8 +265,8 @@ export function SettingsSkills({ projectId, onSaved }: { projectId?: string; onS
               )}
               <Switch
                 aria-label={`启用 ${skill.name}`}
-                checked={skill.enabled}
-                disabled={busy}
+                checked={skill.configured ?? skill.enabled}
+                disabled={busy || (!external && skill.scope !== 'builtin')}
                 onChange={(e) => void change(skill, e.target.checked ? 'enable' : 'disable')}
               />
             </div>

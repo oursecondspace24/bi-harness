@@ -1,0 +1,279 @@
+"""The UI, MCP and scoped jobs share a single ordered, undoable card tree."""
+
+import pytest
+from fastapi.testclient import TestClient
+
+from bi_harness.agent import runner
+from bi_harness.agent.job_manager import AgentJobManager
+from bi_harness.agent.sessions import Journal
+from bi_harness.core.errors import HarnessError
+from bi_harness.page import changes, tree
+from bi_harness.page.manager import PageManager
+from bi_harness.page.schemas import BLOCK_EXAMPLES, validate_widget_spec
+from bi_harness.server.app import create_app
+
+
+@pytest.fixture
+def cards(isolated_workspace):
+    ws = isolated_workspace
+    pm = PageManager(ws, ws.init_project("cards"))
+    pm.init_page(template="explore", theme="exec_brief")
+    pm.insert_widgets(
+        [
+            {"id": "outer", "type": "card", "title": "Outer", "style": {"padding": 0}},
+            {"id": "aside", "type": "text", "title": "Other"},
+            {"id": "inner", "type": "layout", "title": "Inside", "parent_id": "outer", "layout": "tabs"},
+            {"id": "data", "type": "data_table", "title": "Data", "rows": [{"a": 1}], "parent_id": "inner"},
+            {"id": "end", "type": "text", "title": "End"},
+            {"id": "link", "type": "button", "title": "data", "parent_id": "outer", "target_widget_id": "data"},
+        ]
+    )
+    return pm
+
+
+def operate(pm, key, action, **options):
+    item = changes.get_widget(pm, key)
+    return changes.tree_edit(pm, action, key, item["revision"], subtree_revision=item["subtree_revision"], **options)
+
+
+def test_nested_copy_remaps_only_links_and_undo_is_atomic(cards):
+    pm = cards
+    original = pm._load_page()["widgets"]
+    assert tree.subtree_ids(pm._load_page(), "outer") == ["outer", "inner", "data", "link"]
+    new = operate(pm, "outer", "copy")
+    ids = new["id_map"]
+    assert not set(ids).intersection(ids.values())
+    assert tree.subtree_ids(pm._load_page(), ids["outer"]) == list(ids.values())
+    assert pm.find_widget(ids["link"])["title"] == "data"
+    assert pm.find_widget(ids["link"])["target_widget_id"] == ids["data"]
+    assert pm.find_widget(ids["data"])["parent_id"] == ids["inner"]
+    copied = pm._load_page()["widgets"]
+    changes.replay(pm)
+    assert pm._load_page()["widgets"] == original
+    changes.replay(pm, redo=True)
+    assert pm._load_page()["widgets"] == copied
+    operate(pm, "outer", "delete")
+    assert not pm.find_widget("link") and pm.find_widget("aside")
+    changes.replay(pm)
+    assert pm._load_page()["widgets"] == copied
+    changes.replay(pm, redo=True)
+    assert not pm.find_widget("outer") and pm.find_widget(ids["outer"])
+
+
+def test_move_and_invalid_structure_no_partial_writes(cards):
+    pm = cards
+    before = pm.project.page_path.read_bytes()
+    with pytest.raises(HarnessError):
+        operate(pm, "outer", "move", parent_id="inner")
+    with pytest.raises(HarnessError):
+        operate(pm, "data", "move", parent_id="aside")
+    with pytest.raises(HarnessError):
+        pm.patch_widget(widget_id="inner", patch={"parent_id": "inner"})
+    with pytest.raises(HarnessError):
+        pm.insert_widgets([{"id": "extra", "title": "new", "type": "text", "parent_id": "missing"}])
+    with pytest.raises(HarnessError):
+        pm.insert_widgets([{"id": "aside", "title": "new", "type": "text"}])
+    with pytest.raises(HarnessError):
+        pm.upsert_widget(widget_id="outer", spec={"type": "text", "title": "Not a container"})
+    assert pm.project.page_path.read_bytes() == before
+    operate(pm, "inner", "move", parent_id=None, index=1)
+    assert tree.subtree_ids(pm._load_page(), "outer") == ["outer", "link"]
+    assert tree.subtree_ids(pm._load_page(), "inner") == ["inner", "data"]
+    assert [w["id"] for w in pm._load_page()["widgets"] if not w.get("parent_id")] == ["outer", "inner", "aside", "end"]
+    changes.replay(pm)
+    assert pm.find_widget("inner")["parent_id"] == "outer"
+
+
+def test_http_subtree_revision_and_local_display_update(cards, monkeypatch):
+    pm = cards
+
+    def unexpected(*a, **kw):
+        raise AssertionError("style-only patch should not query")
+
+    monkeypatch.setattr(PageManager, "query_widget_data", unexpected)
+    with TestClient(create_app(pm.workspace)) as api:
+        base = "/api/projects/cards/widgets/"
+        old = api.get(base + "outer").json()
+        cursor = changes.cursor(pm.project)
+        data = api.get(base + "data").json()
+        assert api.patch(
+            base + "data", json={"patch": {"style": {"padding": 0, "margin": 12}}, "revision": data["revision"]}
+        ).is_success
+        (event,) = changes.feed(pm.project, cursor)["events"]
+        assert event["refresh"] == "display" and event["widget_id"] == "data"
+        assert pm.find_widget("outer")["style"] == {"padding": 0}
+        new = api.get(base + "outer").json()
+        assert old["revision"] == new["revision"] and old["subtree_revision"] != new["subtree_revision"]
+        body = dict(
+            action="delete", widget_id="outer", revision=old["revision"], subtree_revision=old["subtree_revision"]
+        )
+        assert api.post(base + "tree", json=body).status_code == 409
+        assert api.delete(base + "outer", params={"revision": old["revision"]}).status_code == 409
+        body["subtree_revision"] = new["subtree_revision"]
+        assert api.post(base + "tree", json=body).is_success
+        assert pm.find_widget("inner") is None
+
+
+@pytest.mark.asyncio
+async def test_parent_scope_frozen_when_dispatching_queue(cards):
+    pm = cards
+    ws, p = pm.workspace, pm.project
+    manager = AgentJobManager()
+    scopes = []
+
+    async def run(*a, **kw):
+        scopes.append(runner.turn_scope.get())
+        yield {"type": "done", "assistant_message": "ok"}
+
+    first = manager.start_job(ws, p, message="parent", target_widget_id="outer", runner_fn=run)
+    queue = manager.enqueue(ws, p, "default", "later", target_widget_id="inner")
+    pm.patch_widget(widget_id="data", patch={"title": "other window"})
+    await first.task
+    assert scopes[0]["allowed_widgets"] == ["outer", "inner", "data", "link"]
+    assert Journal(p).view()["queued"] == [{**queue, "paused": True}]
+    assert manager.withdraw(p, "default", queue["id"])["message"] == "later"
+    child = manager.start_job(ws, p, message="child", target_widget_id="data", runner_fn=run)
+    await child.task
+    assert scopes[-1]["allowed_widgets"] == ["data"]
+
+
+def test_presets_and_bad_trees():
+    for kind in ("card", "layout", "image", "text", "badge", "divider", "input", "html", "button"):
+        assert validate_widget_spec(BLOCK_EXAMPLES[kind])["type"] == kind
+    with pytest.raises(HarnessError):
+        tree.validate_tree(
+            {
+                "widgets": [
+                    {"id": "a", "type": "card", "parent_id": "b"},
+                    {"id": "b", "type": "layout", "parent_id": "a"},
+                ]
+            }
+        )
+
+
+def test_runner_scope_rechecks_live_tree_and_prevents_parent_escape(cards):
+    pm = cards
+    item = changes.get_widget(pm, "inner")
+    scope = {
+        "target_widget_id": "inner",
+        "revision": item["revision"],
+        "allowed_widgets": list(item["revisions"]),
+        "revisions": item["revisions"],
+    }
+    token = runner.turn_scope.set(scope)
+    versions = runner.widget_versions.set(changes.revisions(pm._load_page()))
+
+    def run(name, key, **args):
+        return runner.dispatch_tool(pm.workspace, pm.project, name, {"widget_id": key, **args})
+
+    try:
+        assert run("widget_patch", "data", patch={"title": "changed"})["status"] == "ok"
+        assert run("widget_patch", "data", patch={"style": {"margin": 8}})["status"] == "ok"
+        assert run("widget_patch", "outer", patch={"title": "bad"})["code"] == "SCOPE_LOCK_VIOLATION"
+        assert run("widget_tree", "data", action="move", parent_id="outer")["code"] == "SCOPE_LOCK_VIOLATION"
+        assert run("widget_tree", "inner", action="copy")["code"] == "SCOPE_LOCK_VIOLATION"
+        assert run("widget_tree", "data", action="move")["code"] == "SCOPE_LOCK_VIOLATION"
+        assert (
+            run("widget_upsert", "aside", spec={"type": "text", "title": "bad", "parent_id": "inner"})["code"]
+            == "SCOPE_LOCK_VIOLATION"
+        )
+        assert (
+            run("widget_upsert", "new", spec={"type": "card", "title": "Extra", "parent_id": "inner"})["status"] == "ok"
+        )
+        assert run("widget_tree", "data", action="move", parent_id="new")["status"] == "ok"
+        assert pm.find_widget("data")["parent_id"] == "new"
+        clone = run("widget_tree", "new", action="copy")
+        assert clone["status"] == "ok"
+        assert clone["id_map"]["data"] in scope["allowed_widgets"]
+        assert run("widget_tree", clone["widget_id"], action="delete")["status"] == "ok"
+        assert clone["id_map"]["data"] not in scope["allowed_widgets"]
+        pm.patch_widget(widget_id="data", patch={"title": "external change"})
+        run("page_inspect", "inner")
+        assert run("widget_patch", "inner", patch={"title": "stale"})["code"] == "REVISION_CONFLICT"
+        assert pm.find_widget("inner")["title"] == "Inside"
+    finally:
+        runner.turn_scope.reset(token)
+        runner.widget_versions.reset(versions)
+
+
+@pytest.mark.asyncio
+async def test_mcp_tree_copy_and_same_digest_as_cli(cards):
+    import json
+    from bi_harness.core.global_config import save_global_settings
+    from bi_harness.mcp_server.server import create_mcp_server
+
+    pm = cards
+    save_global_settings({"mcp_server": True})
+    mcp = create_mcp_server(pm.workspace)
+    item = changes.get_widget(pm, "outer")
+    rsp = await mcp.call_tool(
+        "widget_tree",
+        {
+            "project_id": "cards",
+            "widget_id": "outer",
+            "action": "copy",
+            "revision": item["revision"],
+            "subtree_revision": item["subtree_revision"],
+        },
+    )
+    result = json.loads(rsp.content[0].text)
+    assert result["status"] == "ok"
+    assert result["revisions"] == changes.get_widget(pm, result["widget_id"])["revisions"]
+
+
+def test_reusable_card_refs_do_not_leak_into_rows_or_original_filter(cards):
+    from bi_harness.page.catalog import CatalogManager
+
+    widgets = [
+        {"id": "root", "type": "card", "title": "Card"},
+        {"id": "flag", "type": "input", "title": "Flag", "parent_id": "root"},
+        {
+            "id": "data",
+            "type": "data_table",
+            "title": "Table",
+            "parent_id": "root",
+            "rows": [{"widget_id": "flag"}],
+            "query": {
+                "view": "example",
+                "filter_bindings": {"flag": "active", "outside": "n"},
+                "sql_query": "SELECT {{filter.flag}}",
+            },
+        },
+        {"id": "button", "type": "button", "title": "Jump", "target_widget_id": "data", "parent_id": "root"},
+    ]
+    cm = CatalogManager(cards.workspace, cards.project)
+    cm.upsert_module({"id": "card_set", "name": "Card set", "widgets": widgets}, scope="project")
+    root, flag, data, button = cm.instantiate_module("card_set", id_prefix="group")
+    assert data["rows"] == [{"widget_id": "flag"}]
+    assert data["query"]["filter_bindings"] == {"group_flag": "active", "outside": "n"}
+    assert data["query"]["sql_query"] == "SELECT {{filter.group_flag}}"
+    assert root["id"] == flag["parent_id"] == data["parent_id"] == button["parent_id"] == "group_root"
+    assert button["target_widget_id"] == data["id"] == "group_data"
+
+
+def test_cli_moves_existing_leaf_into_container(cards, monkeypatch):
+    from typer.testing import CliRunner
+    from bi_harness.cli import main
+
+    monkeypatch.setattr(main, "Workspace", lambda: cards.workspace)
+    revision = changes.get_widget(cards, "aside")["revision"]
+    result = CliRunner().invoke(
+        main.app,
+        [
+            "widget",
+            "tree",
+            "move",
+            "--id",
+            "aside",
+            "--project",
+            "cards",
+            "--revision",
+            revision,
+            "--parent-id",
+            "inner",
+            "--index",
+            "0",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert tree.subtree_ids(cards._load_page(), "inner") == ["inner", "aside", "data"]

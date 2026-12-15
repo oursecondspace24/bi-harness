@@ -29,6 +29,28 @@ _registry_lock = threading.RLock()
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
+def _advertised_vision(item):
+    if not isinstance(item, dict):
+        return {}
+    for source in (item, item.get("capabilities"), item.get("architecture")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("vision", "supports_vision", "supports_image_input"):
+            if isinstance(source.get(key), bool):
+                return {"vision": source[key]}
+        modalities = source.get("input_modalities")
+        if isinstance(modalities, list) and modalities and all(isinstance(v, str) for v in modalities):
+            return {"vision": any(v in ("image", "images", "image_url") for v in modalities)}
+    return {}
+
+
+def supports_images(cfg) -> bool | None:
+    """Unknown proxies may still accept images. Never guess from a model's display name."""
+    pid = {"env": "default", "claude_code": "claude"}.get(cfg.source, cfg.source)
+    path = _provider_file().with_name("model_vision.json")
+    return json.loads(path.read_text("utf8")).get(pid, {}).get(cfg.model) if path.is_file() else None
+
+
 def _advertised_efforts(item):
     """Prefer explicit levels, never infer them from presence of a model id or a bare true flag."""
     if not isinstance(item, dict):
@@ -387,6 +409,7 @@ async def fetch_remote_models(
                         if isinstance(item, dict)
                         else "",
                         **_advertised_efforts(item),
+                        **_advertised_vision(item),
                     }
                 )
         return {"ok": True, "url": url, "count": len(models), "models": models}
@@ -613,8 +636,13 @@ def cache_models(pid, models):
     with _registry_lock:
         names = {m["id"]: m["label"] for m in models if isinstance(m, dict) and m.get("label")}
         levels = {m["id"]: m["efforts"] for m in models if isinstance(m, dict) and "efforts" in m}
+        vision = {m["id"]: m["vision"] for m in models if isinstance(m, dict) and "vision" in m}
         models = [m["id"] if isinstance(m, dict) else m for m in models]
-        for filename, data in (("model_names.json", names), ("model_efforts.json", levels)):
+        for filename, data in (
+            ("model_names.json", names),
+            ("model_efforts.json", levels),
+            ("model_vision.json", vision),
+        ):
             path = _provider_file().with_name(filename)
             cached = json.loads(path.read_text("utf8")) if path.is_file() else {}
             cached[pid] = data

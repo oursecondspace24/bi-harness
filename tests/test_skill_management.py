@@ -84,7 +84,11 @@ def test_preview_discard_install_update_and_remove(workspace, tmp_path, scope):
     p = workspace.get_project("sales")
     manager = SkillManager(workspace, p)
     src = skill(tmp_path / "source")
-    args = {"source": str(src / "SKILL.md"), "scope": scope, **({"project_id": "sales"} if scope == "project" else {})}
+    args = {
+        "source": str(src / "SKILL.md"),
+        "scope": scope,
+        **({"project_id": "sales"} if scope == "project" else {}),
+    }
     folder = (p.local_skills_dir if scope == "project" else get_bih_home() / "skills") / "demo"
     pending = post(client, "preview", **args)
     assert pending["name"] == "demo" and pending["title"] == "Demo 1.0.0"
@@ -150,7 +154,8 @@ def test_project_override_global_and_builtin_fallback(workspace, tmp_path):
     with pytest.raises(NotFoundError):
         local.load_skill("demo")
     assert (
-        client.post("/api/skills/change", json={"action": "remove", "id": catalog["builtin"]["id"]}).status_code == 400
+        client.post("/api/skills/change", json={"action": "remove", "id": catalog["builtin"]["id"]}).status_code
+        == 400
     )
     assert (workspace.skills_dir / "demo" / "SKILL.md").is_file()
 
@@ -240,7 +245,9 @@ def test_preview_sources_without_network(workspace, tmp_path, monkeypatch, kind)
     monkeypatch.setattr(
         registry,
         "subprocess",
-        SimpleNamespace(run=clone, check_output=lambda *a, **kw: "abc123\n", DEVNULL=-1, SubprocessError=RuntimeError),
+        SimpleNamespace(
+            run=clone, check_output=lambda *a, **kw: "abc123\n", DEVNULL=-1, SubprocessError=RuntimeError
+        ),
     )
     monkeypatch.setattr(registry.shutil, "which", lambda name: name)
     client = TestClient(create_app(workspace))
@@ -251,7 +258,11 @@ def test_preview_sources_without_network(workspace, tmp_path, monkeypatch, kind)
     (installed,) = items(client)
     assert installed["source"] == source and installed["revision"] == info["revision"]
     if kind == "git":
-        assert installed["revision"] == "abc123" and installed["ref"] == "stable" and installed["subdir"] == "team/demo"
+        assert (
+            installed["revision"] == "abc123"
+            and installed["ref"] == "stable"
+            and installed["subdir"] == "team/demo"
+        )
     assert SkillManager(workspace).load_skill("demo")["skill_md"] == markdown()
 
 
@@ -309,3 +320,73 @@ async def test_agent_skill_install_always_needs_single_approval_even_full(worksp
     else:
         assert not (get_bih_home() / "skill-settings.json").exists()
         assert "USER_REJECTED" in events[-1]["tool_calls"][0]["result_preview"]
+
+
+def test_loopback_skill_links_revoke_on_change_and_disable(workspace, tmp_path, monkeypatch):
+    from bi_harness.skills import downloads
+
+    root = skill(get_bih_home() / "skills" / "demo")
+    (root / ".env.local").write_text("private")
+    (root / "other").symlink_to(tmp_path / "outside")
+    (tmp_path / "outside").write_text("private")
+    app = create_app(workspace, auth_token="synthetic-app-token")
+    client = TestClient(app, base_url="http://127.0.0.1:47822", client=("127.0.0.1", 5555))
+    assert client.post("/api/skills/link", json={"id": "demo"}).status_code == 401
+    client.headers.update({"Authorization": "Bearer synthetic-app-token"})
+    entry = items(client)[0]
+    guest = TestClient(app, base_url="http://127.0.0.1:47822", client=("127.0.0.1", 7777))
+
+    def generate():
+        link = post(client, "link", id=entry["id"], project_id="sales")
+        assert link["text"] == "下载并安装此Skill " + link["url"]
+        assert (
+            link["url"].startswith("http://127.0.0.1:47822/skills/demo/")
+            and "synthetic-app-token" not in link["url"]
+        )
+        return link["url"]
+
+    url = generate()
+    with zipfile.ZipFile(io.BytesIO(guest.get(url).content)) as z:
+        assert set(z.namelist()) == {"demo/SKILL.md", "demo/scripts/report.py"}
+    assert guest.get(url.replace("/demo/", "/other/")).status_code == 404
+    assert TestClient(app, client=("192.0.2.1", 2222)).get(url).status_code == 404
+    preview = post(client, "preview", source=url, project_id="sales", scope="project")
+    assert preview["name"] == "demo"
+    post(client, "discard", token=preview["token"])
+    post(client, "revoke", id=entry["id"])
+    assert guest.get(url).status_code == 404
+    url = generate()
+    skill(root, "2.0")
+    assert guest.get(url).status_code == 404
+    url = generate()
+    client.post("/api/settings/global", json={"external_skills": False})
+    assert not SkillManager(workspace).list_skills()
+    assert items(client)[0]["configured"] and not items(client)[0]["enabled"]
+    client.post("/api/settings/global", json={"external_skills": True})
+    assert guest.get(url).status_code == 404
+    url = generate()
+    post(client, "change", id=entry["id"], scope="user", action="disable")
+    post(client, "change", id=entry["id"], scope="user", action="enable")
+    assert guest.get(url).status_code == 404
+    url = generate()
+    now = downloads.time.monotonic()
+    monkeypatch.setattr(downloads, "time", SimpleNamespace(monotonic=lambda: now + 601))
+    assert guest.get(url).status_code == 404
+
+
+def test_disable_one_mcp_server_drops_only_its_tools(workspace, monkeypatch):
+    from bi_harness.agent import mcp_client as mcp
+    from bi_harness.core.global_config import load_mcp_servers
+    from bi_harness.core.storage import fingerprint
+
+    client = TestClient(create_app(workspace))
+    client.post("/api/settings/global", json={"mcp_client": True})
+    config = {name: {"command": name, "enabled": True} for name in ["one", "two"]}
+    client.post("/api/mcp/servers", json={"servers": config})
+    monkeypatch.setattr(mcp, "_DISCOVERED_TOOLS", {k: [{"name": "example"}] for k in config})
+    monkeypatch.setattr(mcp, "_CONFIGS", {k: fingerprint(v) for k, v in load_mcp_servers().items()})
+    config["one"]["enabled"] = False
+    result = client.post("/api/mcp/servers", json={"servers": config}).json()
+    assert list(result["cached_tools"]) == ["two"]
+    client.post("/api/settings/global", json={"mcp_client": False})
+    assert not mcp.get_cached_mcp_tools() and len(load_mcp_servers()) == 2

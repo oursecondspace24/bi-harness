@@ -69,7 +69,24 @@ export interface WidgetFoldGroupSpec {
   default_open?: boolean;
 }
 
+export interface CardStyle {
+  margin?: number;
+  padding?: number;
+  gap?: number;
+  background?: string;
+  border?: string;
+  radius?: number;
+  shadow?: 'none' | 'soft' | 'raised';
+  align?: 'start' | 'center' | 'end' | 'stretch';
+  min_height?: number;
+  max_width?: number;
+  mobile_span?: number;
+}
 export interface WidgetSpec {
+  parent_id?: string | null;
+  style?: CardStyle;
+  layout?: 'stack' | 'grid' | 'flex' | 'tabs' | 'fold';
+  fit?: 'contain' | 'cover' | 'fill';
   id: string;
   type: string;
   title: string;
@@ -274,7 +291,7 @@ export interface LineageGraphData {
 
 export interface WidgetQueryResult {
   widget_id: string;
-  kind?: 'query' | 'lineage' | 'markdown' | 'static';
+  kind?: 'query' | 'lineage' | 'markdown' | 'static' | 'missing';
   view?: string;
   columns?: string[];
   rows?: Array<Record<string, unknown>>;
@@ -314,7 +331,10 @@ export interface SourceEntry {
   storage_mode: 'copied' | 'reference';
   size_bytes: number;
   sheets: string[];
-  sheet_summaries?: Record<string, { columns: string[]; column_count: number; row_count: number; suggested_table: string }>;
+  sheet_summaries?: Record<
+    string,
+    { columns: string[]; column_count: number; row_count: number; suggested_table: string }
+  >;
   columns?: string[];
   row_count?: number;
   suggested_table: string;
@@ -518,8 +538,10 @@ export interface ContextUsage {
 }
 
 export interface AgentJobSummary {
-  session_id?:string;
-  source?:string;target_widget_id?:string|null;partial?:boolean;
+  session_id?: string;
+  source?: string;
+  target_widget_id?: string | null;
+  partial?: boolean;
   job_id: string;
   project_id: string;
   project_title: string;

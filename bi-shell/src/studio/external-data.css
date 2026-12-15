@@ -1,0 +1,59 @@
+.bih-dialog:has(.hs-external),
+.ui-dialog:has(.hs-external) {
+  width: min(570px, 94vw);
+}
+.hs-external {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  line-height: 1.6;
+  font-size: 13px;
+}
+.hs-external p {
+  margin: 0;
+}
+.hs-external small,
+.hs-external p {
+  color: inherit;
+  opacity: 0.76;
+  overflow-wrap: anywhere;
+}
+.hs-external-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+.hs-external-line label,
+.hs-external-line strong {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.hs-external-line .cdx-input {
+  flex: 1;
+  min-width: 135px;
+}
+.hs-external section {
+  padding: 12px 14px;
+  display: grid;
+  gap: 6px;
+  grid-template-columns: minmax(0, 1fr);
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+}
+.hs-external .hs-external-empty {
+  padding: 32px 0;
+  text-align: center;
+}
+.hs-external .hs-external-line .cdx-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.hs-external .hs-external-line svg {
+  width: 15px;
+  height: 15px;
+}

@@ -19,6 +19,7 @@ import { modes, UpdatePanel, type Mode } from './Harness';
 import { request } from './canvasStore';
 import { SettingsSkills } from './SettingsSkills';
 import { SettingsModels } from './SettingsModels';
+import { SkillLink } from './SkillLink';
 import { SettingsMcp } from './SettingsMcp';
 import './settings.css';
 
@@ -46,6 +47,7 @@ interface Props {
   onGlobalSaved?: () => void;
 }
 interface Settings {
+  bihx_warning_mb: number;
   mcp_client: boolean;
   mcp_server: boolean;
   swarm_concurrency: number;
@@ -265,6 +267,7 @@ function SettingsPage({
       default_editor,
       swarm_concurrency,
       swarm_limit,
+      bihx_warning_mb,
       mcp_client,
       mcp_server,
       shared_knowledge_dir,
@@ -287,6 +290,13 @@ function SettingsPage({
       report('任务总量上限不能低于最大并发数。');
       return;
     }
+    if (
+      section === 'projects' &&
+      (!Number.isInteger(bihx_warning_mb) || bihx_warning_mb < 1 || bihx_warning_mb > 4096)
+    ) {
+      report('请设置 1 到 4096 MB 之间的整数。');
+      return;
+    }
     const patch =
       section === 'general'
         ? { default_permission_mode, default_editor }
@@ -294,7 +304,7 @@ function SettingsPage({
           ? { swarm_concurrency, swarm_limit }
           : section === 'mcp'
             ? { mcp_client, mcp_server }
-            : { shared_knowledge_dir };
+            : { shared_knowledge_dir, bihx_warning_mb };
     toggle(true);
     report('');
     try {
@@ -396,6 +406,18 @@ function SettingsPage({
               </section>
               {settings && (
                 <section className="pref-card">
+                  <label className="pref-row">
+                    <span>
+                      BIHX 体积提醒（MB）<small>默认 200 MB。解压后最大 4 GiB。</small>
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={4096}
+                      value={settings.bihx_warning_mb ?? 200}
+                      onChange={(e) => change({ bihx_warning_mb: +e.target.value })}
+                    />
+                  </label>
                   <label>
                     团队共享知识库目录
                     <input
@@ -466,7 +488,8 @@ function SettingsPage({
                 </label>
                 {saveButton}
               </section>
-              <SettingsMcp enabled={!!saved?.mcp_client} />
+              <SkillLink key={projectId} projectId={projectId} />
+              <SettingsMcp key={String(saved?.mcp_client)} enabled={!!saved?.mcp_client} />
             </>
           )}
           {section === 'about' && (

@@ -15,6 +15,7 @@ import {
 import { Combobox, Dropdown } from '../components/ui';
 import { ComposerPicker, EffortSlider, modelLabel, type ModelChoice } from './ComposerPicker';
 import './composer.css';
+import { authorizePreview, runPreview, endPreview, usePreviewChat, type Attachment } from './PreviewBridge';
 
 import { draftRefs, Message, useMentions } from './AgentExtras';
 import { modes, type Mode, type Session, type HarnessOverview } from './Harness';
@@ -35,6 +36,7 @@ interface ApprovalRequestView {
   category: string;
   summary: string;
   diff_preview: string;
+  args?: Parameters<typeof authorizePreview>[1];
 }
 
 interface GrillPromptView {
@@ -79,7 +81,7 @@ interface ChatMsg {
   command_mode?: string;
   image_ids?: string[];
   file_refs?: string[];
-  tool_calls?: Array<{ tool: string; error?: boolean; result_preview?: string }>;
+  tool_calls?: Array<{ tool: string; error?: boolean; result_preview?: string; image_ids?: string[] }>;
   at?: string;
 }
 
@@ -158,6 +160,8 @@ interface StreamingChatPanelProps {
   contextBar?: ReactNode;
   onOpenFiles?: () => void;
   onOpenBoard?: () => void;
+  onRevealPreview?: () => void;
+  onCardAttached?: () => void;
   onNewBoard?: () => void;
   onFirstSend?: () => Promise<string>;
   onBeforeSend?: () => Promise<void>;
@@ -236,6 +240,8 @@ export function StreamingChatPanel({
   contextBar,
   onNewBoard,
   onOpenBoard,
+  onRevealPreview,
+  onCardAttached,
   onOpenFiles,
   onFirstSend,
   onBeforeSend,
@@ -331,7 +337,22 @@ export function StreamingChatPanel({
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
   const [compacting, setCompacting] = useState(false);
   const [liveCanvasBadge, setLiveCanvasBadge] = useState<string | null>(null);
-  const [attachedImageIds, setAttachedImageIds] = useState<string[]>([]);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const attachedImageIds = attachments.map((image) => image.asset_id);
+  const afterAttachment = useRef(onCardAttached);
+  afterAttachment.current = onCardAttached;
+  const attachImage = useCallback(
+    (image: Attachment) => {
+      setAttachments((prev) => [...prev, image]);
+      if (image.card) {
+        afterAttachment.current?.();
+        requestAnimationFrame(() => editor.current?.focus());
+      }
+    },
+    [editor],
+  );
+  usePreviewChat(projectId, sid, documentId, attachImage);
+  useEffect(() => setAttachments((prev) => prev.filter((img) => !img.card)), [documentId]);
   const [slashIdx, setSlashIdx] = useState(0);
 
   // A withdrawal can finish after the composer unmounts. Commit it to the
@@ -515,6 +536,10 @@ export function StreamingChatPanel({
             if (Number(ev.seq) !== seq.current + 1) throw Error('需要补发事件');
             seq.current = Number(ev.seq);
             const et = String(ev.type || '');
+            if (et === 'preview_request') {
+              void runPreview(ev);
+              continue;
+            }
             if (et === 'document_created') {
               if (ev.adopted !== false) live.current.onBoard?.(String(ev.document_id));
               continue;
@@ -607,6 +632,7 @@ export function StreamingChatPanel({
               setLiveCanvasBadge(`已实时同步：${targets.join(' / ')} (${toolName})`);
               onLiveCanvasRefresh(targets, toolName);
             } else if (et === 'done' || et === 'cancelled') {
+              endPreview(jobId);
               setStatusLine(null);
               ended.current = jobId;
               setSwarm(undefined);
@@ -681,7 +707,7 @@ export function StreamingChatPanel({
       });
       if (!r.ok) throw Error(`HTTP ${r.status}`);
       const d = await r.json();
-      if (d.asset?.asset_id) setAttachedImageIds((prev) => [...prev, d.asset.asset_id]);
+      if (d.asset?.asset_id) attachImage(d.asset);
     } catch (e) {
       setCompactNotice(`附件上传失败：${String(e)}`);
     }
@@ -827,7 +853,7 @@ export function StreamingChatPanel({
     }
     const latest = live.current;
     if (latest.session?.session_id !== session?.session_id) return;
-    if (target && latest.documentId !== documentId) {
+    if ((target || attachments.some((img) => img.card)) && latest.documentId !== documentId) {
       setCompactNotice('看板已切换，请重新选择引用的组件。');
       return;
     }
@@ -911,7 +937,7 @@ export function StreamingChatPanel({
       }
       if (!alive.current) return;
       clearSent();
-      setAttachedImageIds((prev) => prev.filter((id) => !imgIds.includes(id)));
+      setAttachments((prev) => prev.filter((image) => !imgIds.includes(image.asset_id)));
       setStarting(false);
       live.current.onTurnFinished(); // refresh history to show persisted user turn immediately
       await attachToJobStream(projectId, data.job.job_id, actualSid);
@@ -936,11 +962,35 @@ export function StreamingChatPanel({
     }
   }
   const root = `/api/projects/${encodeURIComponent(projectId)}/agent`;
-  const handleCancelJob = () =>
-    submit(root + '/cancel?' + sessionQuery + '&job_id=' + lastJob.current, {}, () => setStatusLine('正在停止…'));
-  const handleResolveApproval = (decision: string) => {
+  const handleCancelJob = () => {
+    endPreview(lastJob.current);
+    return submit(root + '/cancel?' + sessionQuery + '&job_id=' + lastJob.current, {}, () =>
+      setStatusLine('正在停止…'),
+    );
+  };
+  const handleResolveApproval = async (decision: string) => {
     if (!pendingApproval) return;
     const id = pendingApproval.approval_id;
+    if (pendingApproval.category === 'preview' && decision === 'allow_once') {
+      if (posting.current || !pendingApproval.args) return;
+      posting.current = true;
+      try {
+        if (pendingApproval.args.document_id !== live.current.documentId) throw Error('请切回本轮对应的看板。');
+        if (onRevealPreview) {
+          onRevealPreview();
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+          if (!alive.current) return;
+        }
+        await authorizePreview(id, pendingApproval.args);
+        setPendingApproval((p) => (p?.approval_id === id ? null : p));
+        setRejectFeedback('');
+      } catch (error) {
+        setCompactNotice(String(error));
+      } finally {
+        posting.current = false;
+      }
+      return;
+    }
     return submit(`/api/approvals/${encodeURIComponent(id)}`, { decision, feedback: rejectFeedback.trim() }, () => {
       setPendingApproval((p) => (p?.approval_id === id ? null : p));
       setRejectFeedback('');
@@ -1199,6 +1249,15 @@ export function StreamingChatPanel({
                   @ {ref}
                 </span>
               ))}
+              {[...(m.image_ids || []), ...(m.tool_calls || []).flatMap((t) => t.image_ids || [])].map((id) => (
+                <img
+                  key={id}
+                  className="bih-chat-image"
+                  loading="lazy"
+                  src={apiUrl(`${path(projectId)}/assets/${encodeURIComponent(id)}/file`)}
+                  alt={m.role === 'user' ? '参考图片' : '卡片截图'}
+                />
+              ))}
               {m.role === 'assistant' ? <Message value={m.content} /> : <div className="cdx-msg-body">{m.content}</div>}
               {m.change_group && (m.document_id || '') === documentId && (
                 <button className="cdx-link-btn" onClick={() => void restore(false, m.change_group)}>
@@ -1312,17 +1371,22 @@ export function StreamingChatPanel({
                     className="cdx-btn cdx-btn-dark cdx-btn-sm"
                     onClick={() => void handleResolveApproval('allow_once')}
                   >
-                    允许一次
+                    {pendingApproval.category === 'preview'
+                      ? onRevealPreview
+                        ? '打开看板并仅允许本轮预览'
+                        : '仅允许本轮预览'
+                      : '允许一次'}
                   </button>
-                  {pendingApproval.tool_name !== 'skill_install' && (
-                    <button
-                      type="button"
-                      className="cdx-btn cdx-btn-sm"
-                      onClick={() => void handleResolveApproval('allow_category_session')}
-                    >
-                      本会话同类放行
-                    </button>
-                  )}
+                  {!['skill_install', 'external_pack'].includes(pendingApproval.tool_name) &&
+                    pendingApproval.category !== 'preview' && (
+                      <button
+                        type="button"
+                        className="cdx-btn cdx-btn-sm"
+                        onClick={() => void handleResolveApproval('allow_category_session')}
+                      >
+                        本会话同类放行
+                      </button>
+                    )}
                   <button
                     type="button"
                     className="cdx-btn cdx-btn-sm"
@@ -1497,8 +1561,26 @@ export function StreamingChatPanel({
 
         {attachedImageIds.length > 0 && (
           <div className="cdx-attach-bar">
-            已附带 {attachedImageIds.length} 张参考图
-            <button type="button" className="cdx-link-btn" onClick={() => setAttachedImageIds([])}>
+            {attachments.map((image) => (
+              <button
+                type="button"
+                className="mention-tag"
+                key={image.asset_id}
+                aria-label={'移除附件 ' + (image.card || image.filename)}
+                onClick={() => setAttachments((prev) => prev.filter((item) => item.asset_id !== image.asset_id))}
+              >
+                <img
+                  src={apiUrl(image.url)}
+                  alt={image.filename}
+                  width="46"
+                  height="34"
+                  style={{ objectFit: 'contain', borderRadius: 4 }}
+                />
+                <span>{image.card ? '卡片 ' + image.card : image.filename}</span>
+                <IconClose size={12} />
+              </button>
+            ))}
+            <button type="button" className="cdx-link-btn" onClick={() => setAttachments([])}>
               清空
             </button>
           </div>

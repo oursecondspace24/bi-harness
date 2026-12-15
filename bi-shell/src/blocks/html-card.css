@@ -1,0 +1,27 @@
+.bih-html-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: white;
+}
+.bih-html-pending {
+  display: grid;
+  gap: 10px;
+  padding: 18px;
+  color: inherit;
+  font: 14px/1.6 system-ui;
+  text-align: left;
+}
+.bih-html-pending pre {
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12px/1.6 monospace;
+}
+.bih-html-pending summary {
+  cursor: pointer;
+}
+.bih-html-pending button {
+  justify-self: start;
+}

@@ -22,7 +22,7 @@ import httpx
 import yaml
 
 from bi_harness.core.errors import HarnessError
-from bi_harness.core.global_config import get_bih_home, get_effective_global_skills_dirs
+from bi_harness.core.global_config import get_bih_home, get_effective_global_skills_dirs, load_global_settings
 from bi_harness.core.storage import RevisionConflict, fingerprint, replace_json
 
 _LOCK = threading.RLock()
@@ -56,7 +56,9 @@ def metadata(directory, *, fallback_name=None):
             data = yaml.safe_load(text[4:].split("\n---", 1)[0]) or {}
         if not isinstance(data, dict):
             raise ValueError("Invalid SKILL.md header")
-        data.setdefault("title", next((line[2:].strip() for line in text.splitlines() if line.startswith("# ")), ""))
+        data.setdefault(
+            "title", next((line[2:].strip() for line in text.splitlines() if line.startswith("# ")), "")
+        )
     name = str(data.get("name") or fallback_name or directory.name)
     if not _NAME.fullmatch(name) or name.endswith("."):
         raise ValueError("无效技能名称")
@@ -95,6 +97,7 @@ def inventory(ws, project=None):
     ]
     roots.append(("builtin", ws.skills_dir))
     policies = _read(_policies())
+    allow_external = load_global_settings()["external_skills"]
     seen = set()
     seen_roots = set()
     for scope, root in roots:
@@ -115,7 +118,8 @@ def inventory(ws, project=None):
                 continue
             name = data["name"]
             key = fingerprint([scope, str(d.resolve())])[:24]
-            enabled = policies.get(_scope(project), {}).get(key, policies.get("user", {}).get(key, True))
+            configured = policies.get(_scope(project), {}).get(key, policies.get("user", {}).get(key, True))
+            enabled = configured and (scope == "builtin" or allow_external)
             shadowed = name in seen
             if enabled:
                 seen.add(name)
@@ -126,12 +130,15 @@ def inventory(ws, project=None):
                     "path": str(d),
                     "id": key,
                     "enabled": enabled,
+                    "configured": configured,
                     "shadowed": shadowed,
                     "source": installed.get("source", str(d)),
                     "revision": installed.get("revision", ""),
                     "ref": installed.get("ref", ""),
                     "subdir": installed.get("subdir", ""),
-                    "removable": bool(installed.get("managed")) and scope in ("user", "project") and not d.is_symlink(),
+                    "removable": bool(installed.get("managed"))
+                    and scope in ("user", "project")
+                    and not d.is_symlink(),
                 },
                 data,
             )
@@ -154,6 +161,9 @@ def change(ws, project, key, action, scope):
             replace_json(_policies(), data)
         else:
             raise HarnessError("操作无效")
+        from bi_harness.skills.downloads import revoke
+
+        revoke(key)
         return {"ok": True}
 
 
@@ -192,7 +202,10 @@ def _fetch(source, folder, ref):
     path = unquote(url.path).rstrip("/")
     if path.lower().endswith((".zip", "/skill.md")):
         artifact = folder / "download"
-        with httpx.stream("GET", source, follow_redirects=True, timeout=30) as response, artifact.open("wb") as handle:
+        with (
+            httpx.stream("GET", source, follow_redirects=True, timeout=30) as response,
+            artifact.open("wb") as handle,
+        ):
             response.raise_for_status()
             for chunk in response.iter_bytes(65536):
                 if handle.tell() + len(chunk) > _LIMIT:
@@ -220,7 +233,9 @@ def _fetch(source, folder, ref):
         stdin=subprocess.DEVNULL,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
-    return repo, subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=5).strip()
+    return repo, subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=5
+    ).strip()
 
 
 def _unpack(archive, folder):
@@ -270,7 +285,13 @@ def preview(ws, project, source, scope="user", ref="", subdir=""):
     try:
         with _errors():
             revision = ""
-            if "://" in source:
+            if source.startswith("http://127.0.0.1:"):
+                from bi_harness.skills.downloads import local_archive
+
+                src = base / "download"
+                src.write_bytes(local_archive(ws, source))
+                source = "本机临时技能包"
+            elif "://" in source:
                 src, revision = _fetch(source, base, ref)
             else:
                 src = Path(source).expanduser().resolve()

@@ -72,11 +72,13 @@ from bi_harness.page import changes, documents, models
 from bi_harness.page.catalog import CatalogManager
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
-from bi_harness.server import composer, studio
+from bi_harness.server import composer, html_cards, studio
 from bi_harness.server.canvas import router as canvas_router
 from bi_harness.server.harness import DocumentScope
 from bi_harness.server.harness import router as harness_router
+from bi_harness.server.preview import preview_router
 from bi_harness.skills.manager import SkillManager
+from bi_harness.skills import downloads
 from bi_harness.sources.manager import SourceManager
 from bi_harness.views.manager import list_views
 
@@ -304,12 +306,15 @@ def create_app(
 ) -> FastAPI:
     ws = workspace or Workspace()
     effective_token = auth_token if auth_token is not None else os.environ.get("BIH_AUTH_TOKEN", "").strip()
-    app = FastAPI(title="BI Harness Studio", version="3.1.0")
+    app = FastAPI(title="BI Harness Studio", version="3.2.0")
 
     app.include_router(studio.router(ws, initial_folder))
     app.include_router(composer.router(ws))
+    app.include_router(downloads.router(ws))
     app.include_router(canvas_router(ws))
     app.include_router(harness_router(ws))
+    app.include_router(preview_router())
+    app.include_router(html_cards.router(ws))
     app.add_middleware(DocumentScope)
     app.add_middleware(
         CORSMiddleware,
@@ -733,11 +738,14 @@ def create_app(
         page = insp.get("page")
         if not page:
             return {"results": {}}
+        from bi_harness.page import documents, external
+
+        missing = documents.info(p)["missing"] if p.document_id else []
         results: dict[str, Any] = {}
         with open_project_db(p, read_only=True, attach_scratch=True) as con:
             for w in page.get("widgets", []):
                 try:
-                    results[w["id"]] = pm.query_widget_data(
+                    results[w["id"]] = external.missing_result(w, missing) or pm.query_widget_data(
                         w["id"], body.active_global_filters, con=con, candidate=w, snapshot=page
                     )
                 except Exception as exc:
@@ -949,8 +957,12 @@ def create_app(
     @app.post("/api/settings/global")
     async def api_save_global_settings(request: Request):
         body = await request.json()
-        saved = save_global_settings(body if isinstance(body, dict) else {})
-        get_cached_mcp_tools()
+        body = body if isinstance(body, dict) else {}
+        saved = save_global_settings(body)
+        get_cached_mcp_tools(changed="mcp_client" in body)
+        if "external_skills" in body or "shared_knowledge_dir" in body:
+            downloads.revoke(external_only=True)
+            emit_event(ws, "skills_changed", {})
         return {"status": "ok", "settings": saved, "skills": SkillManager(ws).list_skills()}
 
     @app.get("/api/mcp/servers")
@@ -965,7 +977,7 @@ def create_app(
         body = await request.json()
         servers = body.get("servers", body) if isinstance(body, dict) else {}
         saved = save_mcp_servers(servers if isinstance(servers, dict) else {})
-        return {"status": "ok", "servers": saved}
+        return {"status": "ok", "servers": saved, "cached_tools": get_cached_mcp_tools(changed=True)}
 
     @app.post("/api/mcp/import-local")
     def api_import_local_mcp():

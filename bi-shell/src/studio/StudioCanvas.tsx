@@ -5,15 +5,20 @@ import {
   useSensor,
   useSensors,
   closestCenter,
+  pointerWithin,
+  type CollisionDetection,
+  type DragMoveEvent,
   DragOverlay,
 } from '@dnd-kit/core';
-import { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { cardIndex, cardPath, isContainer } from '../components/CardNodes';
+import { Select } from '../components/ui';
 import { PageCanvas } from '../components/PageCanvas';
 import type { WidgetSpec, CustomComponentSpec, MetricTreeData } from '../types';
 import { WidgetFrame } from './WidgetFrame';
 import { NativeDialog } from './NativeDialog';
 import { AddWidget } from './WidgetInspector';
-import { useCanvas, applyFilters, moveWidget, setCanvas, mutate } from './canvasStore';
+import { useCanvas, applyFilters, moveWidget, editTree, setCanvas, mutate } from './canvasStore';
 import { IconPlus, IconLayers } from '../components/Icons';
 
 const infoKeys = {
@@ -24,6 +29,26 @@ const infoKeys = {
   caliber_note: '口径说明',
 };
 type BoardInfo = Record<keyof typeof infoKeys, string> & { metadata_revision: string };
+
+// A pointer inside overlapping drop targets belongs to the deepest card.
+const cardCollision: CollisionDetection = (args) => {
+  if (!args.pointerCoordinates) return closestCenter(args);
+  const hits = pointerWithin(args);
+  const area = (id: string | number) => {
+    const r = args.droppableRects.get(id);
+    return r ? r.width * r.height : Infinity;
+  };
+  return hits.sort((a, b) => area(a.id) - area(b.id));
+};
+
+export function cardPlacement(event: Pick<DragMoveEvent, 'activatorEvent' | 'delta' | 'over'>, target: WidgetSpec) {
+  const { over, activatorEvent, delta } = event;
+  if (!over || !('clientY' in activatorEvent)) return 'after';
+  const y = Number(activatorEvent.clientY) + delta.y - over.rect.top;
+  const edge = Math.min(20, over.rect.height / 4);
+  if (isContainer(target) && y > edge && y < over.rect.height - edge) return 'inside';
+  return y < over.rect.height / 2 ? 'before' : 'after';
+}
 
 export function StudioCanvas({
   inspect,
@@ -40,10 +65,38 @@ export function StudioCanvas({
   tree?: MetricTreeData | null;
   lock?: string | null;
 }) {
-  const { page, results, loading, filters, editing, focus, history, busy, notice, metadataRevision } = useCanvas();
+  const { page, byId, selected, results, loading, filters, editing, focus, history, busy, notice, metadataRevision } =
+    useCanvas();
+  const current = selected ? byId[selected] : undefined;
+  const path = cardPath(current, byId);
+  const children = useMemo(() => cardIndex(page?.widgets || []), [page?.widgets]);
+  const [insertInto, setInsertInto] = useState('');
+  const toggle = () => setCanvas({ editing: !editing, selected: null });
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (
+        !page ||
+        focus ||
+        e.defaultPrevented ||
+        e.repeat ||
+        e.isComposing ||
+        (e.target as Element)?.closest?.('input,textarea,select,[contenteditable],dialog') ||
+        document.querySelector('dialog[open]')
+      )
+        return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        toggle();
+      }
+      if (editing && e.key === 'Escape') setCanvas(current ? { selected: null } : { editing: false });
+    };
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, [page, focus, editing, current]);
   const [info, setInfo] = useState<BoardInfo | null>(null);
   const [add, setAdd] = useState(false);
   const [drag, setDrag] = useState('');
+  const [placement, setPlacement] = useState('');
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor),
@@ -55,31 +108,67 @@ export function StudioCanvas({
       widgetData={results}
       activeFilters={filters}
       onApplyFilters={applyFilters}
-      studioMode={!focus}
-      lockedWidgetId={lock}
+      studioMode={!focus && editing}
+      selectionPath={!focus && editing ? path.map((w) => w.id) : []}
+      lockedWidgetId={!focus && editing ? lock : undefined}
       metricTree={tree}
       customComponents={custom}
-      loadingWidgetIds={loading}
+      loadingWidgetIds={!focus && editing ? loading : undefined}
       frame={
-        focus
+        focus || !editing
           ? undefined
           : (w, child) => (
-              <WidgetFrame widget={w} inspect={inspect} reference={reference}>
+              <WidgetFrame
+                widget={w}
+                inspect={inspect}
+                reference={reference}
+                placement={placement}
+                inSelection={!!current && current.id !== w.id && cardPath(w, byId).includes(current)}
+                addChild={() => {
+                  setInsertInto(w.id);
+                  setAdd(true);
+                }}
+              >
                 {child}
               </WidgetFrame>
             )
       }
     />
   );
+  if (focus) return <div className="st-dashboard">{node}</div>;
+  function layers(parent: string, level: number): React.ReactNode {
+    return children.get(parent)?.map((w) => (
+      <React.Fragment key={w.id}>
+        <option value={w.id}>
+          {'　'.repeat(level)}
+          {isContainer(w) ? '▧ ' : ''}
+          {w.title || w.id}
+        </option>
+        {layers(w.id, level + 1)}
+      </React.Fragment>
+    ));
+  }
+  function locate(w: WidgetSpec) {
+    setCanvas({ selected: w.id, editing: true });
+    const selector = `[data-widget-id="${CSS.escape(w.id)}"]`;
+    requestAnimationFrame(() => {
+      if (useCanvas.getState().selected === w.id) document.querySelector(selector)?.scrollIntoView({ block: 'center' });
+    });
+  }
   const last = page.widgets.find((w) => w.id === history.widget_id);
   return (
     <div className="st-dashboard">
       {!focus && (
-        <div className="canvas-tools">
-          <button aria-pressed={editing} onClick={() => setCanvas({ editing: !editing, selected: null })}>
+        <div className="canvas-tools" data-editor-only="">
+          <button aria-pressed={editing} title="编辑布局 · ⌘/Ctrl + E" onClick={toggle}>
             {editing ? '完成编辑' : '编辑布局'}
           </button>
-          <button onClick={() => setAdd(true)}>
+          <button
+            onClick={() => {
+              setInsertInto(isContainer(current) ? current!.id : current?.parent_id || '');
+              setAdd(true);
+            }}
+          >
             <IconPlus size={14} />
             组件
           </button>
@@ -102,35 +191,71 @@ export function StudioCanvas({
             组件库
           </button>
           <span />
-          {last && (
-            <button
-              title="定位最近更新的组件"
-              onClick={() => {
-                document
-                  .querySelector(`[data-widget-id="${CSS.escape(last.id)}"]`)
-                  ?.scrollIntoView({ block: 'center' });
-                setCanvas({ selected: last.id });
+          {editing && (
+            <Select
+              aria-label="卡片层级"
+              value={selected || ''}
+              onChange={(e) => {
+                const w = byId[e.target.value];
+                if (w) locate(w);
               }}
             >
+              <option value="">卡片层级</option>
+              {layers('', 0)}
+            </Select>
+          )}
+          {last && !editing && (
+            <button title="定位最近更新的组件" onClick={() => locate(last)}>
               最近更新 · {last.title}
             </button>
           )}
         </div>
       )}
+      {editing && current && (
+        <nav className="card-crumbs" data-editor-only="" aria-label="卡片路径">
+          {path.map((w) => (
+            <button type="button" key={w.id} aria-current={w === current} onClick={() => locate(w)}>
+              {w.title}
+            </button>
+          ))}
+          {current.parent_id && (
+            <button type="button" onClick={() => void editTree(current, 'move', null)}>
+              移到顶层
+            </button>
+          )}
+        </nav>
+      )}
       <DndContext
         sensors={sensors}
-        collisionDetection={closestCenter}
-        onDragStart={(e) => setDrag(String(e.active.id))}
+        collisionDetection={cardCollision}
+        onDragStart={(e) => {
+          setDrag(String(e.active.id));
+          setPlacement('');
+        }}
+        onDragMove={(event) => {
+          const dest = event.over && byId[String(event.over.id)];
+          setPlacement(dest ? cardPlacement(event, dest) : '');
+        }}
         onDragCancel={() => setDrag('')}
-        onDragEnd={({ active, over }) => {
+        onDragEnd={(event) => {
+          const { active, over } = event;
           setDrag('');
-          if (!over) return;
-          const ids = page.widgets.map((w) => w.id);
-          void moveWidget(
-            String(active.id),
-            String(over.id),
-            ids.indexOf(String(active.id)) < ids.indexOf(String(over.id)),
-          );
+          if (!over || active.id === over.id) return;
+          const w = byId[String(active.id)],
+            dest = byId[String(over.id)];
+          if (!w || !dest || cardPath(dest, byId).includes(w)) return;
+          const point = cardPlacement(event, dest);
+          if (point === 'inside') {
+            void editTree(w, 'move', dest.id);
+            return;
+          }
+          const siblings = children.get(dest.parent_id || '') || [];
+          if ((w.parent_id || '') === (dest.parent_id || '')) {
+            const from = siblings.indexOf(w),
+              to = siblings.indexOf(dest);
+            if (to - Number(from < to) + Number(point === 'after') !== from)
+              void moveWidget(w.id, dest.id, point === 'after');
+          } else void editTree(w, 'move', dest.parent_id || null, siblings.indexOf(dest) + Number(point === 'after'));
         }}
       >
         {node}
@@ -167,13 +292,13 @@ export function StudioCanvas({
         {info && notice && <div role="alert">{notice}</div>}
       </NativeDialog>
       <AddWidget
-        key={page.project_id}
+        key={`${page.project_id}:${insertInto}`}
+        parentId={insertInto}
         open={add}
         close={() => setAdd(false)}
         select={inspect}
         componentIds={Object.keys(custom)}
       />
-      {focus && loading.size > 0 && <small>正在刷新…</small>}
     </div>
   );
 }

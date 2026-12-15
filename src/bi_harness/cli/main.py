@@ -26,7 +26,7 @@ from bi_harness.export.exporter import export_page
 from bi_harness.export.verifier import verify_exported_html_in_browser
 from bi_harness.mcp_server.server import create_mcp_server
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
-from bi_harness.page import changes, documents, models
+from bi_harness.page import changes, documents, external, models
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
 from bi_harness.sandbox.runner import run_python_sandbox
@@ -116,6 +116,37 @@ def cmd_board_save(
     )
 
 
+@board_app.command("external")
+def cmd_board_external(
+    document_id: str,
+    project: str = typer.Option(..., "--project", "-p"),
+    inspect: Optional[str] = None,
+    pack: Optional[str] = None,
+    source_id: Optional[list[str]] = typer.Option(None, "--source-id"),
+    relink: Optional[str] = None,
+    directory: Optional[str] = None,
+    refresh: bool = False,
+    revision: Optional[str] = None,
+):
+    """List, inspect, relink, refresh or pack external data (reference, snapshot, file)."""
+
+    def run():
+        ws = Workspace()
+        d = documents.document(ws.get_project(project), document_id)
+        if inspect:
+            return external.inspect_source(ws, d, inspect)
+        if pack:
+            return external.pack(ws, d, pack, source_id, revision)
+        if refresh:
+            return external.refresh(ws, d, source_id, revision)
+        if relink or directory:
+            sid = source_id[0] if source_id and len(source_id) == 1 else None
+            return external.relink(ws, d, source_id=sid, path=relink, directory=directory, revision=revision)
+        return external.status(ws, d)
+
+    _run_guarded(run)
+
+
 @board_app.command("refresh")
 def cmd_board_refresh(document_id: str, project: str = typer.Option(..., "--project", "-p")):
     """Refresh linked sources and rebuild views without overwriting the BIHX file."""
@@ -183,9 +214,11 @@ def cmd_project_use(project_id: str = typer.Argument(...)):
 # --- data ---
 @data_app.command("ingest")
 def cmd_data_ingest(
-    source: str = typer.Argument(..., help="Path to CSV/Parquet/JSON/XLSX/SQL"),
+    source: str = typer.Argument(..., help="Path to CSV/Parquet/JSON/XLSX, or DuckDB/SQLite for BIHX documents"),
     table: str = typer.Option(..., "--table", help="Target table name"),
     sheet: Optional[str] = typer.Option(None, "--sheet", help="Worksheet name for Excel files"),
+    source_table: Optional[str] = typer.Option(None, "--source-table", help="DuckDB / SQLite table or view"),
+    source_schema: Optional[str] = typer.Option(None, "--source-schema", help="DuckDB schema"),
     null_strings: Optional[str] = typer.Option(
         None,
         "--null-strings",
@@ -209,6 +242,8 @@ def cmd_data_ingest(
                 mode,
                 revision,
                 null_strings=parsed_nulls,
+                source_table=source_table,
+                source_schema=source_schema,
             )
         )
     _run_guarded(
@@ -597,6 +632,25 @@ def cmd_widget_patch(
         return changes.edit(PageManager(ws, p), widget_id, patch_obj, revision=revision)
 
     _run_guarded(apply)
+
+
+@widget_app.command("tree")
+def cmd_widget_tree(
+    action: str = typer.Argument(..., help="move, copy, delete"),
+    widget_id: str = typer.Option(..., "--id"),
+    revision: str = typer.Option(..., "--revision"),
+    subtree_revision: Optional[str] = None,
+    parent_id: Optional[str] = None,
+    index: Optional[int] = None,
+    document_id: Optional[str] = None,
+    project: Optional[str] = typer.Option(None, "--project", "-p"),
+):
+    """Use the revision and subtree-revision from widget get. Index starts at zero."""
+    ws = Workspace()
+    _run_guarded(lambda: changes.tree_edit(
+        PageManager(ws, models.scope(ws, project, document_id)), action, widget_id, revision,
+        parent_id=parent_id, index=index, subtree_revision=subtree_revision,
+    ))
 
 
 @widget_app.command("delete")

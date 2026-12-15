@@ -29,7 +29,10 @@ import {
   type Session,
   type HarnessOverview,
 } from './Harness';
+import { StudioHtml } from './StudioHtml';
+import { ExternalDataDialog } from './ExternalDataDialog';
 import { StudioCanvas } from './StudioCanvas';
+import { PreviewBridge } from './PreviewBridge';
 import { WidgetInspector } from './WidgetInspector';
 import {
   checkDisk,
@@ -208,6 +211,7 @@ export function StudioApp() {
   }, []);
   const sid = useRef('new'),
     did = useRef('');
+  const [externalBoard, manageData] = useState<string>();
   const [dialog, boardDialog] = useState<'create' | Board>();
   const [documentAction, setDocumentAction] = useState<'save' | 'refresh'>();
   const [providerList, providers] = useState<Provider[]>([]);
@@ -260,6 +264,7 @@ export function StudioApp() {
       if (
         (e.metaKey || e.ctrlKey) &&
         e.key.toLowerCase() === 'z' &&
+        !useCanvas.getState().focus &&
         uiState.preview_open &&
         activeTabId === 'bi' &&
         !(e.target as HTMLElement)?.closest('input,textarea,select,[contenteditable],dialog')
@@ -450,6 +455,7 @@ export function StudioApp() {
         selectionSeq.current++;
         documentsSeq.current++;
         boardDialog(undefined);
+        manageData(undefined);
         treeSeq.current++;
         currentPid.current = projectId;
         setSelectedProjectId(projectId);
@@ -760,7 +766,7 @@ export function StudioApp() {
     [selectedProjectId, board, documentAction, dialog, readDocuments, recordDocument, showToast],
   );
   useEffect(() => {
-    if (settingsOpen || !uiState.preview_open || activeTabId !== 'bi' || !board) return;
+    if (focus || settingsOpen || !uiState.preview_open || activeTabId !== 'bi' || !board) return;
     const save = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 's') return;
       e.preventDefault();
@@ -769,7 +775,7 @@ export function StudioApp() {
     };
     window.addEventListener('keydown', save);
     return () => window.removeEventListener('keydown', save);
-  }, [activeTabId, board, fileAction, uiState.preview_open, settingsOpen]);
+  }, [activeTabId, board, fileAction, uiState.preview_open, settingsOpen, focus]);
   const switchSession = async (session: string) => {
     const pid = currentPid.current;
     if (!pid || (sid.current === session && session !== 'new')) {
@@ -1486,7 +1492,7 @@ export function StudioApp() {
           正在打开项目…
         </div>
       )}
-      {(bgToast || notice) && (
+      {!focus && (bgToast || notice) && (
         <Toast
           onClose={() => {
             setCanvas({ notice: '' });
@@ -1667,6 +1673,10 @@ export function StudioApp() {
                   queued={overview.queued}
                   documentId={overview.document_id}
                   onBoard={revealAgentDocument}
+                  onRevealPreview={preview && activeTabId === 'bi' ? undefined : () => showPreview('bi')}
+                  onCardAttached={() => {
+                    if (stacked) updateUiState({ preview_open: false, right_open: false });
+                  }}
                   onSession={(patch) => void editSession(overview.session.session_id, patch)}
                   sourceLabel={
                     temporary[sessionKey] ? '会话' : overview.permission_source === 'project' ? '项目' : '全局'
@@ -1705,113 +1715,116 @@ export function StudioApp() {
               hidden={!preview}
               style={{ width: previewWidth }}
             >
-              <header className="hs-pane-head hs-preview-head">
-                <Dropdown
-                  className="hs-preview-name"
-                  title="切换预览内容"
-                  align="start"
-                  label={
-                    <>
-                      <span>
-                        {activeFile?.label ||
-                          (activeTabId === 'bi'
-                            ? board?.title || '看板'
-                            : activeTabId === 'memory'
-                              ? '记忆与口径'
-                              : '数据探查')}
-                      </span>
-                      <Glyph name="down" />
-                    </>
-                  }
-                >
-                  <button onClick={() => showPreview('bi')}>
-                    <IconLayoutGrid />
-                    当前看板
-                  </button>
-                  <button onClick={() => showPanel('boards')}>选择看板…</button>
-                  <button onClick={() => void explore()}>数据探查</button>
-                  <button onClick={() => showPreview('memory')}>记忆与口径</button>
-                  <button onClick={() => showPanel('files')}>文件</button>
-                  <button onClick={() => showPanel('data')}>数据与视图</button>
-                </Dropdown>
-                <span className="hs-spacer" />
-                {activeTabId === 'bi' && canvasPage && (
-                  <>
-                    {!focus && (
+              {(!focus || activeTabId !== 'bi') && (
+                <header className="hs-pane-head hs-preview-head">
+                  <Dropdown
+                    className="hs-preview-name"
+                    title="切换预览内容"
+                    align="start"
+                    label={
                       <>
-                        <button
-                          className="hs-icon hs-history"
-                          title="撤销 ⌘Z"
-                          disabled={!history.undo || !!busy}
-                          onClick={() => void restore()}
-                        >
-                          ↶
-                        </button>
-                        <button
-                          className="hs-icon hs-history"
-                          title="重做 ⇧⌘Z"
-                          disabled={!history.redo || !!busy}
-                          onClick={() => void restore(true)}
-                        >
-                          ↷
-                        </button>
+                        <span>
+                          {activeFile?.label ||
+                            (activeTabId === 'bi'
+                              ? board?.title || '看板'
+                              : activeTabId === 'memory'
+                                ? '记忆与口径'
+                                : '数据探查')}
+                        </span>
+                        <Glyph name="down" />
                       </>
-                    )}
-                    {board && (
-                      <button
-                        className="hs-save"
-                        title="保存看板 (Ctrl/⌘+S)"
-                        disabled={!!documentAction}
-                        onClick={() => void fileAction('save')}
-                      >
-                        <Glyph name="save" />
-                        {documentAction === 'save' ? '保存中' : board.dirty ? '保存 •' : '保存'}
-                      </button>
-                    )}
-                  </>
-                )}
-                <Dropdown title="预览操作" className="hs-icon" label={<IconMore />}>
-                  {board && (
+                    }
+                  >
+                    <button onClick={() => showPreview('bi')}>
+                      <IconLayoutGrid />
+                      当前看板
+                    </button>
+                    <button onClick={() => showPanel('boards')}>选择看板…</button>
+                    <button onClick={() => void explore()}>数据探查</button>
+                    <button onClick={() => showPreview('memory')}>记忆与口径</button>
+                    <button onClick={() => showPanel('files')}>文件</button>
+                    <button onClick={() => showPanel('data')}>数据与视图</button>
+                  </Dropdown>
+                  <span className="hs-spacer" />
+                  {activeTabId === 'bi' && canvasPage && (
                     <>
-                      <button
-                        title="Ctrl/⌘+Shift+S"
-                        disabled={!!documentAction}
-                        onClick={() => void fileAction('saveAs')}
-                      >
-                        看板另存为…
-                      </button>
-                      {board.can_refresh && (
-                        <button disabled={!!documentAction} onClick={() => void fileAction('refresh')}>
-                          <IconRefresh />
-                          刷新数据
+                      {!focus && (
+                        <>
+                          <button
+                            className="hs-icon hs-history"
+                            title="撤销 ⌘Z"
+                            disabled={!history.undo || !!busy}
+                            onClick={() => void restore()}
+                          >
+                            ↶
+                          </button>
+                          <button
+                            className="hs-icon hs-history"
+                            title="重做 ⇧⌘Z"
+                            disabled={!history.redo || !!busy}
+                            onClick={() => void restore(true)}
+                          >
+                            ↷
+                          </button>
+                        </>
+                      )}
+                      {board && (
+                        <button
+                          className="hs-save"
+                          title="保存看板 (Ctrl/⌘+S)"
+                          disabled={!!documentAction}
+                          onClick={() => void fileAction('save')}
+                        >
+                          <Glyph name="save" />
+                          {documentAction === 'save' ? '保存中' : board.dirty ? '保存 •' : '保存'}
                         </button>
                       )}
-                      <button onClick={() => showPanel('data')}>数据与视图</button>
-                      <button onClick={openMaterializeWizard}>导入数据</button>
                     </>
                   )}
-                  {canvasPage && <button onClick={openExport}>导出 HTML</button>}
-                  <button onClick={newBoard}>新建看板</button>
-                  <button onClick={pickBoard}>打开看板…</button>
-                  {board && <button onClick={() => void changeDocument('')}>解除看板绑定</button>}
-                  {dynamicTabs.length > 0 && (
-                    <>
-                      <button onClick={handleCloseOtherTabs}>关闭其他已保存标签</button>
-                      <button onClick={handleCloseAllFileTabs}>关闭全部文件标签</button>
-                    </>
-                  )}
-                </Dropdown>
-                <button
-                  className="hs-icon"
-                  title={focus ? '退出全屏 · Esc' : '全屏预览'}
-                  onClick={() => setCanvas({ focus: !focus })}
-                >
-                  <Glyph name={focus ? 'restore' : 'expand'} />
-                </button>
-                <button className="hs-icon" title="关闭预览" onClick={hidePreview}>
-                  <IconClose size={18} />
-                </button>
-              </header>
+                  <Dropdown title="预览操作" className="hs-icon" label={<IconMore />}>
+                    {board && (
+                      <>
+                        <button
+                          title="Ctrl/⌘+Shift+S"
+                          disabled={!!documentAction}
+                          onClick={() => void fileAction('saveAs')}
+                        >
+                          看板另存为…
+                        </button>
+                        <button onClick={() => manageData(board.document_id)}>管理外部数据…</button>
+                        {board.can_refresh && (
+                          <button disabled={!!documentAction} onClick={() => void fileAction('refresh')}>
+                            <IconRefresh />
+                            刷新数据
+                          </button>
+                        )}
+                        <button onClick={() => showPanel('data')}>数据与视图</button>
+                        <button onClick={openMaterializeWizard}>导入数据</button>
+                      </>
+                    )}
+                    {canvasPage && <button onClick={openExport}>导出 HTML</button>}
+                    <button onClick={newBoard}>新建看板</button>
+                    <button onClick={pickBoard}>打开看板…</button>
+                    {board && <button onClick={() => void changeDocument('')}>解除看板绑定</button>}
+                    {dynamicTabs.length > 0 && (
+                      <>
+                        <button onClick={handleCloseOtherTabs}>关闭其他已保存标签</button>
+                        <button onClick={handleCloseAllFileTabs}>关闭全部文件标签</button>
+                      </>
+                    )}
+                  </Dropdown>
+                  <button
+                    className="hs-icon"
+                    title={focus ? '退出全屏 · Esc' : activeTabId === 'bi' ? '原始看板 · Esc 退出' : '全屏预览'}
+                    onClick={() => setCanvas({ focus: !focus, selected: null, editing: false })}
+                  >
+                    <Glyph name={focus ? 'restore' : 'expand'} />
+                  </button>
+                  <button className="hs-icon" title="关闭预览" onClick={hidePreview}>
+                    <IconClose size={18} />
+                  </button>
+                </header>
+              )}
               {!focus && dynamicTabs.length > 0 && (
                 <div className="hs-file-tabs" role="tablist" aria-label="已打开的文件">
                   <button role="tab" aria-selected={activeTabId === 'bi'} onClick={() => showPreview('bi')}>
@@ -1858,6 +1871,7 @@ export function StudioApp() {
 
                 {activeTabId === 'bi' && (
                   <div role="tabpanel" aria-label="看板预览">
+                    {preview && !settingsOpen && <PreviewBridge />}
                     {overview.patch_lock && !focus && (
                       <div className="st-lock">
                         旧版编辑锁 · {overview.patch_lock.target_widget_id}
@@ -1869,15 +1883,17 @@ export function StudioApp() {
                       </div>
                     )}
                     {canvasPage ? (
-                      <StudioCanvas
-                        key={overview.document_id}
-                        inspect={inspect}
-                        reference={reference}
-                        catalog={() => showPanel('catalog')}
-                        tree={overview.metric_tree}
-                        custom={customComponentsMap}
-                        lock={overview.patch_lock?.target_widget_id}
-                      />
+                      <StudioHtml visible={preview && !settingsOpen}>
+                        <StudioCanvas
+                          key={overview.document_id}
+                          inspect={inspect}
+                          reference={reference}
+                          catalog={() => showPanel('catalog')}
+                          tree={overview.metric_tree}
+                          custom={customComponentsMap}
+                          lock={overview.patch_lock?.target_widget_id}
+                        />
+                      </StudioHtml>
                     ) : (
                       <BlankBoard create={newBoard} open={() => showPanel('boards')} />
                     )}
@@ -2141,6 +2157,14 @@ export function StudioApp() {
             } else void bootstrap();
           }}
           opened={(file, inside) => void openBoard(file, inside)}
+        />
+      )}
+      {board && externalBoard === board.document_id && selectedProjectId && (
+        <ExternalDataDialog
+          pid={selectedProjectId}
+          board={board}
+          close={() => manageData(undefined)}
+          onUpdated={() => void loadProjectOverview(selectedProjectId)}
         />
       )}
       {dialog && selectedProjectId && (

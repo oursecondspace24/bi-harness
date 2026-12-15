@@ -20,6 +20,7 @@ from bi_harness.core.errors import HarnessError, NotFoundError, StaticContractEr
 from bi_harness.core.events import emit_event
 from bi_harness.core.global_config import get_global_catalog_dir
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
+from bi_harness.page.tree import remap_widgets, validate_tree
 from bi_harness.page.schemas import (
     BUILTIN_TEMPLATES,
     BUILTIN_THEMES,
@@ -144,6 +145,7 @@ class CustomTemplateSpec(BaseModel):
         validated: list[dict[str, Any]] = []
         for w in self.widgets:
             validated.append(validate_widget_spec(w))
+        validate_tree({"widgets": validated})
         self.widgets = validated
         return self
 
@@ -170,6 +172,7 @@ class CustomModuleSpec(BaseModel):
     def _v_widgets(self) -> "CustomModuleSpec":
         _check_safe_text(self.params)
         self.widgets = [validate_widget_spec(w) for w in self.widgets]
+        validate_tree({"widgets": self.widgets})
         return self
 
 
@@ -381,10 +384,10 @@ class CatalogManager:
             raw_str = raw_str.replace(f"${{{k}}}", str(v))
         widgets: list[dict[str, Any]] = json.loads(raw_str)
         out: list[dict[str, Any]] = []
+        if id_prefix:
+            widgets = remap_widgets(widgets, {w["id"]: f"{id_prefix}_{w['id']}" for w in widgets})
         for idx, w in enumerate(widgets):
             wc = copy.deepcopy(w)
-            if id_prefix:
-                wc["id"] = f"{id_prefix}_{wc.get('id', idx)}"
             if section:
                 wc["section"] = section
             if section_title and idx == 0:

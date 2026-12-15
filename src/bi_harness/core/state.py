@@ -168,6 +168,11 @@ class StateManager:
         now = utc_now_iso()
         if self.get_patch_lock():
             raise ScopeLockViolationError("已有定向任务正在执行")
+        from bi_harness.page.tree import subtree_ids
+
+        allowed = [target_widget_id]
+        if self.project.page_path.exists():
+            allowed = subtree_ids(json.loads(self.project.page_path.read_text(encoding="utf8")), target_widget_id)
         lock = {
             "turn_id": turn_id,
             "lock_id": f"patch_{uuid.uuid4().hex[:10]}",
@@ -175,7 +180,7 @@ class StateManager:
             "status": "active",
             "created_at": now,
             "target_widget_id": target_widget_id,
-            "allowed_widgets": [target_widget_id],
+            "allowed_widgets": allowed,
             "allowed_views": sorted(set(allowed_views)),
             "current_widget_spec": current_widget_spec,
             "view_schema": view_schema,

@@ -339,6 +339,48 @@ fn url_encode(input: &str) -> String {
     out
 }
 
+// Receive a binary PNG, never a destination path supplied by a webview.
+#[tauri::command]
+async fn save_card_png(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    use tauri::ipc::InvokeBody;
+    use tauri_plugin_dialog::DialogExt;
+
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("截图格式无效".into());
+    };
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("截图格式无效".into());
+    }
+    let name = request
+        .headers()
+        .get("x-card-name")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| {
+            s.ends_with(".png")
+                && s.len() <= 100
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+        .unwrap_or("card.png");
+    if let Some(file) = app
+        .dialog()
+        .file()
+        .set_file_name(name)
+        .add_filter("PNG", &["png"])
+        .blocking_save_file()
+    {
+        let path = file.into_path().map_err(|err| err.to_string())?;
+        if !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("png"))
+        {
+            return Err("请选择 .png 文件名".into());
+        }
+        std::fs::write(path, bytes).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn updates_enabled(app: AppHandle) -> bool {
     app.config()
@@ -363,6 +405,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_backend_connection,
+            save_card_png,
             updates_enabled,
             restart_updated_app,
             open_folder_window,

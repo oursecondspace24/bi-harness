@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.storage import RevisionConflict
 from bi_harness.data.duckdb_conn import open_project_db
-from bi_harness.page import changes, documents, models
+from bi_harness.page import changes, documents, external, models
 from bi_harness.page.manager import PageManager
 from bi_harness.server.app import create_app
 from bi_harness.sources.manager import SourceManager
@@ -88,9 +88,10 @@ def test_model_roundtrip_and_selected_freeze(doc, tmp_path):
         spec={"type": "data_table", "title": "Total", "query": {"view": "mart_sum", "columns": ["total"]}},
     )
     full, compact = tmp_path / "full.bihx", tmp_path / "compact.bihx"
+    external.pack(ws, d, "snapshot")
     documents.save(ws, d, full)
     with zipfile.ZipFile(full) as z:
-        assert json.loads(z.read("manifest.json"))["version"] == 2
+        assert json.loads(z.read("manifest.json"))["version"] == 3
         model = json.loads(z.read("model.json"))
         assert set(model["macros"]) == {"safe_div", "safe_rate_pct"}
         assert "views/stg_values.sql" in z.namelist() and str(p.root) not in z.read("model.json").decode()
@@ -183,16 +184,22 @@ def test_mcp_and_cli_agree_on_doc(doc, monkeypatch):
     assert total(d) == 10
 
 
-def test_v1_snapshot_import_and_cache_rebuild(doc, tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_snapshot_import_and_cache_rebuild(doc, tmp_path, version):
     ws, _, d = doc
     models.ingest(ws, d, "actual.csv", "orders")
     path = tmp_path / "current.bihx"
-    documents.save(ws, d, path)
+    external.pack(ws, d, "snapshot")
+    documents.save(ws, d, path, datasets=["orders"])
     legacy = tmp_path / "old.bihx"
     with zipfile.ZipFile(path) as src, zipfile.ZipFile(legacy, "w") as dest:
         manifest = json.loads(src.read("manifest.json"))
-        manifest["version"] = 1
-        del manifest["sha256"]["model.json"]
+        manifest["version"] = version
+        if version == 1:
+            del manifest["sha256"]["model.json"]
+        del manifest["sha256"]["sources.json"]
+        for table in manifest["datasets"]:
+            del table["embedded"], table["schema"]
         for entry in manifest["sha256"]:
             dest.writestr(entry, src.read(entry))
         dest.writestr("manifest.json", json.dumps(manifest))

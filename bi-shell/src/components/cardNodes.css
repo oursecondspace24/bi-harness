@@ -1,0 +1,98 @@
+.bih-card-frame {
+  min-width: 0;
+  box-sizing: border-box;
+  color: var(--bih-text);
+  text-align: start;
+}
+.bih-node-card {
+  background-color: var(--bih-surface);
+  border: 1px solid var(--bih-border);
+  border-radius: 12px;
+  padding: 16px;
+}
+.bih-card-frame > .bih-widget-shell {
+  height: 100%;
+}
+.bih-card-children {
+  gap: 12px;
+  display: flex;
+  flex-direction: column;
+}
+.bih-card-children.bih-card-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+}
+.bih-card-children.bih-card-flex {
+  flex-flow: row wrap;
+}
+.bih-card-flex > .bih-card-frame {
+  flex: 1 1 140px;
+}
+.bih-card-frame > :is(h3, .bih-widget-sub) + .bih-card-children,
+.bih-card-frame > details > .bih-card-children {
+  margin-top: 12px;
+}
+.bih-card-frame > details > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.bih-card-tabs {
+  display: flex;
+  gap: 12px;
+  border-bottom: 1px solid var(--bih-border);
+  overflow-x: auto;
+}
+.bih-card-tabs button {
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--bih-text-muted);
+  padding: 6px 2px;
+  cursor: pointer;
+  white-space: nowrap;
+  font: inherit;
+}
+.bih-card-tabs button[aria-selected='true'] {
+  border-color: currentColor;
+  color: var(--bih-accent);
+}
+.bih-node-divider > hr {
+  border: 0;
+  border-top: 1px solid var(--bih-border);
+}
+.bih-node-image > img {
+  display: block;
+  width: 100%;
+  border-radius: inherit;
+}
+.bih-card-input {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 13px;
+}
+.bih-card-input input:not(.ui-mark) {
+  border: 1px solid var(--bih-border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bih-surface);
+  color: var(--bih-text);
+}
+.bih-card-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.bih-card-error {
+  padding: 12px;
+  color: var(--bih-negative);
+  font-size: 13px;
+}
+@media (max-width: 760px) {
+  .bih-page-container :is(.bih-grid, .bih-card-grid) > .bih-card-frame {
+    grid-column: span var(--bih-mobile-span, 12) !important;
+  }
+}

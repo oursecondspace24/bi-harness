@@ -22,6 +22,8 @@ export type Session = {
 };
 export type Board = {
   document_id: string;
+  format_version?: number;
+  missing?: string[];
   title: string;
   datasets: string[];
   selected_datasets?: string[];
@@ -117,11 +119,15 @@ export function BoardDialog({
       const root = path(project) + '/documents';
       const result =
         action === 'create'
-          ? await request<Board>(root, 'POST', { title: name.trim() || '未命名看板', datasets: selected, legacy: copy })
+          ? await request<Board>(root, 'POST', {
+              title: name.trim() || '未命名看板',
+              datasets: selected,
+              legacy: copy,
+            })
           : await request<Board>(`${root}/${board!.document_id}/save`, 'POST', {
               path: name.trim(),
               revision: board!.revision,
-              datasets: selected,
+              ...(board?.format_version === 3 ? {} : { datasets: selected }),
             });
       onComplete(result);
     } catch (e) {
@@ -162,7 +168,10 @@ export function BoardDialog({
             disabled={busy}
             onClick={async () => {
               const { save } = await import('@tauri-apps/plugin-dialog');
-              const file = await save({ defaultPath: name, filters: [{ name: 'BI Harness', extensions: ['bihx'] }] });
+              const file = await save({
+                defaultPath: name,
+                filters: [{ name: 'BI Harness', extensions: ['bihx'] }],
+              });
               if (file) setName(file);
             }}
           >
@@ -174,7 +183,10 @@ export function BoardDialog({
             <Checkbox checked={copy} onChange={(e) => setCopy(e.target.checked)} /> 从原 page.json 复制（保留原文件）
           </label>
         )}
-        {(action === 'save' || copy) && (
+        {action === 'save' && board?.format_version === 3 && (
+          <p>按「管理外部数据」中的选择保存。仅引用的数据不会写入文件，接收方需要重新连接。</p>
+        )}
+        {((action === 'save' && board?.format_version !== 3) || copy) && (
           <>
             <b>
               选择数据集 · {selected.length} / {tables.length}

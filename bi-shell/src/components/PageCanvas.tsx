@@ -9,6 +9,7 @@ import type {
   WidgetQueryResult,
   WidgetSpec,
 } from '../types';
+import { CardNode, cardIndex, rawFrame } from './CardNodes';
 import { BlockRenderer } from '../blocks/BlockRenderer';
 import { downloadRowsAsCsv } from '../runtime/format';
 import { resolveDynamicDatePreset } from '../runtime/queryCompiler';
@@ -29,6 +30,7 @@ interface PageCanvasProps {
   metricTree?: MetricTreeData | null;
   customComponents?: Record<string, CustomComponentSpec>;
   loadingWidgetIds?: Set<string>;
+  selectionPath?: string[];
   frame?: (w: WidgetSpec, child: ReactNode) => ReactNode;
 }
 
@@ -46,7 +48,8 @@ export function PageCanvas({
   metricTree = null,
   customComponents,
   loadingWidgetIds,
-  frame = (_w, child) => child,
+  selectionPath = [],
+  frame = rawFrame,
 }: PageCanvasProps) {
   const theme = getThemePalette(page.theme);
   const scopedThemeStyle = buildScopedThemeStyle(theme);
@@ -58,9 +61,10 @@ export function PageCanvas({
     setLocalDraft(activeFilters);
   }, [activeFilters]);
 
+  const children = useMemo(() => cardIndex(page.widgets || []), [page.widgets]);
   const groupedSections = useMemo(() => {
     const map = new Map<string, { code: string; title: string; caliber?: string; widgets: WidgetSpec[] }>();
-    for (const w of page.widgets || []) {
+    for (const w of children.get('') || []) {
       const code = String(w.section || '00');
       if (!map.has(code)) {
         map.set(code, {
@@ -77,7 +81,7 @@ export function PageCanvas({
       entry.widgets.push(w);
     }
     return Array.from(map.values()).sort((a, b) => a.code.localeCompare(b.code));
-  }, [page.widgets]);
+  }, [children]);
 
   const renderControlBarItems = (
     ctls: GlobalFilterSpec[],
@@ -393,7 +397,7 @@ export function PageCanvas({
                       nodes.push({ kind: 'single', w });
                     }
                   }
-                  const renderSingle = (w: WidgetSpec, skipSubhead = false) => {
+                  const renderSingle = (w: WidgetSpec, skipSubhead = false): ReactNode => {
                     const anchoredCtls = anchoredControlsMap.get(w.id);
                     const subEl =
                       !skipSubhead && w.subhead ? (
@@ -429,16 +433,30 @@ export function PageCanvas({
                         {anchoredCtls && renderControlBarItems(anchoredCtls, { inline: true })}
                         {frame(
                           w,
-                          <BlockRenderer
+                          <CardNode
                             widget={w}
-                            data={widgetData[w.id]}
-                            insights={page.insights || {}}
-                            theme={theme}
-                            customComponents={customComponents}
-                            studioMode={studioMode}
-                            isLockedTarget={lockedWidgetId === w.id}
-                            isLoading={Boolean(loadingWidgetIds?.has(w.id))}
-                            onRequestPatch={onRequestPatch}
+                            items={children.get(w.id) || []}
+                            filters={activeFilters}
+                            apply={onApplyFilters}
+                            disabled={filtersDisabled}
+                            results={widgetData}
+                            selected={
+                              selectionPath.includes(w.id) ? selectionPath[selectionPath.indexOf(w.id) + 1] : undefined
+                            }
+                            render={(child) => renderSingle(child, true)}
+                            fallback={
+                              <BlockRenderer
+                                widget={w}
+                                data={widgetData[w.id]}
+                                insights={page.insights || {}}
+                                theme={theme}
+                                customComponents={customComponents}
+                                studioMode={studioMode}
+                                isLockedTarget={lockedWidgetId === w.id}
+                                isLoading={Boolean(loadingWidgetIds?.has(w.id))}
+                                onRequestPatch={onRequestPatch}
+                              />
+                            }
                           />,
                         )}
                       </Fragment>

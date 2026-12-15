@@ -9,6 +9,7 @@ import sys
 
 from bi_harness.core.macros import build_date_macros, expand_date_macros, resolve_dynamic_date_preset
 from bi_harness.core.state import StateManager
+from bi_harness.page import changes
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import validate_widget_spec
 from bi_harness.query.compiler import compile_semantic_query
@@ -206,9 +207,21 @@ def test_cli_governance_loop_commands(saas_project, tmp_path):
     # 4. widget reorder & delete
     r_re = run_bih("widget", "reorder", "--section", "01", "--order", "w_c,w_a,w_b")
     assert r_re["widget_order"] == ["w_c", "w_a", "w_b"]
+    previous_group = changes.history_state(proj)["undo"]
+    before = pm._load_page()
     r_del = run_bih("widget", "delete", "--id", "w_b")
     assert r_del["deleted"] == "w_b"
     assert r_del["remaining_count"] == 2
+    after = pm._load_page()
+    control = before["section_controls"]["01"][0]
+    assert after["section_controls"]["01"] == [{k: v for k, v in control.items() if k != "anchor_before_widget_id"}]
+    assert changes.replay(pm)["undo"] == previous_group
+    restored = pm._load_page()
+    assert restored["widgets"] == before["widgets"]
+    assert restored["section_controls"] == before["section_controls"]
+    changes.replay(pm, redo=True)
+    assert pm._load_page()["section_controls"] == after["section_controls"]
+    assert pm.find_widget("w_b") is None
 
     # 5. view refresh-all
     r_ref = run_bih("view", "refresh-all")
@@ -224,3 +237,31 @@ def test_cli_governance_loop_commands(saas_project, tmp_path):
     r_mt = run_bih("metric-tree", "upsert", "--id", "m_ren_rate", "--file", str(m_file))
     assert r_mt["total_metrics"] == 1
     assert r_mt["non_additive"] == 1
+
+
+def test_subtree_delete_only_unanchors_owned_nodes(isolated_workspace):
+    project = isolated_workspace.init_project("anchors")
+    pm = PageManager(isolated_workspace, project)
+    pm.init_page(template="explore", theme="exec_brief")
+    pm.insert_widgets([
+        {"id": "parent", "type": "card", "title": "Parent"},
+        {"id": "child", "type": "layout", "title": "Nested", "parent_id": "parent"},
+        {"id": "leaf", "type": "text", "title": "Leaf", "parent_id": "child"},
+        {"id": "sibling", "type": "text", "title": "Sibling", "parent_id": "parent"},
+    ])
+    ids = ["parent", "child", "leaf", "sibling"]
+    pm.set_section_controls(section="00", controls=[
+        {"id": f"filter_{key}", "type": "select", "label": key, "anchor_before_widget_id": key}
+        for key in ids
+    ])
+    before = pm._load_page()
+    item = changes.get_widget(pm, "child")
+    changes.tree_edit(pm, "delete", "child", item["revision"], subtree_revision=item["subtree_revision"])
+    after = pm._load_page()
+    assert [w["id"] for w in after["widgets"]] == ["parent", "sibling"]
+    assert [c.get("anchor_before_widget_id") for c in after["section_controls"]["00"]] == ["parent", None, None, "sibling"]
+    changes.replay(pm)
+    assert pm._load_page()["section_controls"] == before["section_controls"]
+    assert pm._load_page()["widgets"] == before["widgets"]
+    changes.replay(pm, redo=True)
+    assert pm._load_page()["section_controls"] == after["section_controls"]

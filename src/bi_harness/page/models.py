@@ -25,7 +25,8 @@ from bi_harness.data.duckdb_conn import (
     validate_ident,
 )
 from bi_harness.data.ingest import ingest_data
-from bi_harness.page import changes, documents
+from bi_harness.data import external as adapter
+from bi_harness.page import changes, documents, external, provenance
 from bi_harness.page.manager import PageManager
 from bi_harness.sources.manager import SourceManager, _suggest_table_name
 from bi_harness.views.manager import (
@@ -146,7 +147,8 @@ def portable(meta, names):
     """Omitted upstream tables are never added implicitly, even for derived views."""
     chosen = set(names)
     source = meta.get("views", {})
-    views = {k: v for k, v in source.items() if k in chosen and chosen.issuperset(v["dependencies"])}
+    dependencies = provenance.dependencies(meta)
+    views = {k: v for k, v in source.items() if k in chosen and chosen.issuperset(dependencies[k])}
     frozen = [n for n in names if n in meta.get("frozen", []) or (n in source and n not in views)]
     return {"views": views, "frozen": frozen, "macros": _macro_subset(views, meta.get("macros", {}))}
 
@@ -196,7 +198,8 @@ def read_package(read, names, page):
 
 def seed(p, names, data_date, legacy):
     if p.document_id:
-        return portable(_local(p), names)
+        meta = _local(p)
+        return {**portable(meta, names), **external.clone_bindings(meta, names)}
     if not legacy:
         return {}
     views = {}
@@ -215,18 +218,19 @@ def seed(p, names, data_date, legacy):
 
 
 def _import(ws, stage, name, spec, append):
-    src = Path(spec["source"])
-    if src.suffix.lower() == ".sql":
-        raise HarnessError("SQL 定义请用视图编辑器，数据导入请选择 CSV、Excel、JSON 或 Parquet")
+    src = adapter.check_file(Path(spec["source"]))
     temp = "incoming_" + uuid.uuid4().hex if append else name
-    result = ingest_data(
-        ws,
-        stage,
-        source=str(src),
-        table_name=temp,
-        sheet_name=spec.get("sheet_name"),
-        null_strings=spec.get("null_strings"),
-    )
+    if src.suffix.lower() in adapter.DATABASES:
+        result = {"profile": adapter.import_database(stage, temp, src, spec)}
+    else:
+        result = ingest_data(
+            ws,
+            stage,
+            source=str(src),
+            table_name=temp,
+            sheet_name=spec.get("sheet_name"),
+            null_strings=spec.get("null_strings"),
+        )
     if append:
         with open_project_db(stage) as con:
             con.execute(f"INSERT INTO {quote_ident(name)} BY NAME SELECT * FROM {quote_ident(temp)}")
@@ -235,7 +239,7 @@ def _import(ws, stage, name, spec, append):
     return result["profile"]
 
 
-def _apply(ws, d, stage, meta, specs, view, refresh, strict):
+def _apply(ws, d, stage, meta, specs, view, refresh, strict, source_ids, relink):
     names = meta["datasets"]
     selected = meta.setdefault("selected_datasets", names.copy())
     views = meta.setdefault("views", {})
@@ -243,10 +247,13 @@ def _apply(ws, d, stage, meta, specs, view, refresh, strict):
     frozen = meta.setdefault("frozen", [])
     bindings = meta.setdefault("bindings", [])
     details = {}
+    missing = set(meta.get("missing", []))
+    affected = set()
+    sources = external._sources(meta)
     if refresh:
         if not (files or bindings or views):
             raise HarnessError("未绑定项目数据源，继续使用文件快照")
-        if bindings:
+        if bindings and source_ids is None:
             documents._copy_tables(replace(d, document_id=""), bindings, stage.root)
             with open_project_db(stage) as con:
                 for name in bindings:
@@ -254,21 +261,44 @@ def _apply(ws, d, stage, meta, specs, view, refresh, strict):
                         f"CREATE OR REPLACE TABLE {quote_ident(name)} AS SELECT * FROM read_parquet(?)",
                         [str(stage.root / f"{name}.parquet")],
                     )
-        for name, sources in files.items():
-            for i, spec in enumerate(sources):
-                _import(ws, stage, name, spec, i != 0)
+        if relink:
+            for rows in files.values():
+                for row in rows:
+                    if row["source_id"] in relink:
+                        src = relink[row["source_id"]]
+                        row.update(source=str(src), filename=src.name)
+        external.capture(
+            d, meta, source_ids if source_ids is not None else {k for k, v in sources.items() if v["path"]}
+        )
+        for name, rows in files.items():
+            if source_ids is not None and not any(row["source_id"] in source_ids for row in rows):
+                continue
+            imports = [external.import_spec(d, meta, row) for row in rows]
+            if not all(row.get("source") for row in imports):
+                if relink:
+                    continue  # An appended dataset can be reconnected one file at a time.
+                if source_ids is None and name not in missing:
+                    continue  # An embedded snapshot on a recipient device is already usable.
+                raise HarnessError(f"请先重新连接 {name} 的全部源文件")
+            for i, row in enumerate(imports):
+                _import(ws, stage, name, row, i != 0)
+            affected.add(name)
+            missing.discard(name)
     if specs:
         details["materialized"] = []
         for spec in specs:
             name = validate_ident(spec["table_name"])
             mode = spec.get("mode", "replace")
-            if mode not in ("replace", "append") or name in views:
-                raise HarnessError("请使用 replace/append 导入基础表，不能覆盖视图")
+            if mode not in ("replace", "append") or name in views or name in meta.get("html_dependencies", {}):
+                raise HarnessError("请使用 replace/append 导入基础表，不能覆盖视图或 HTML 数据集")
             if name not in names and name.lower() in {n.lower() for n in names}:
                 raise HarnessError("同名数据集大小写不一致")
             append = mode == "append" and name in names
-            source = {k: spec.get(k) for k in ("source", "sheet_name", "null_strings", "source_id")}
-            profile = _import(ws, stage, name, source, append)
+            if append and (name in missing or name not in files):
+                raise HarnessError("不能向缺少完整来源的快照追加数据，请先重新连接或替换")
+            source = external.bind(meta, spec)
+            missing.discard(name)
+            profile = _import(ws, stage, name, external.import_spec(d, meta, source), append)
             details["profile"] = profile
             details["row_count"] = profile["row_count"]
             details["materialized"].append(
@@ -276,7 +306,7 @@ def _apply(ws, d, stage, meta, specs, view, refresh, strict):
                     "table_name": name,
                     "row_count": profile["row_count"],
                     "mode": mode,
-                    "source_id": spec.get("source_id"),
+                    "source_id": source["source_id"],
                     "sheet": source["sheet_name"],
                 }
             )
@@ -284,8 +314,6 @@ def _apply(ws, d, stage, meta, specs, view, refresh, strict):
                 files[name] = [source]
             elif name in files:
                 files[name].append(source)
-            # A previously unbound snapshot with appended rows cannot be reconstructed
-            # from the append alone. Keep it unbound until a full replacement is provided.
             if name in bindings:
                 bindings.remove(name)
             if name in frozen:
@@ -301,32 +329,70 @@ def _apply(ws, d, stage, meta, specs, view, refresh, strict):
             names.append(name)
             selected.append(name)
         views[name] = definition(name, view["sql_text"], names, resolve_project_data_date(stage), strict)
-    order = _order(views)
     macros = _local_macros(d, views)
     for name, sql in _macro_subset(views, meta.get("macros", {})).items():
         if macros.get(name) != sql:
             raise HarnessError(f"请先启用与看板匹配的本机宏 {name}，已保留快照")
     meta["macros"] = macros
+    footprints = provenance.footprints(meta, resolve_project_data_date(stage))
+    order = _order({name: {"dependencies": sorted(inputs)} for name, (inputs, _) in footprints.items()})
     if macros:
         with open_project_db(stage) as con:
             con.execute("SET enable_external_access=false")
             for sql in macros.values():
                 con.execute(sql)
-    affected = {spec["table_name"] for spec in specs or []}
+    affected.update(spec["table_name"] for spec in specs or [])
     if view:
         affected.add(view["view"])
     for name in order:
         item = views[name]
-        if (specs or view) and name not in affected and affected.isdisjoint(item["dependencies"]):
+        deps, opaque = footprints[name]
+        explicit = view and name == view["view"]
+        if opaque and name in missing and not explicit:
+            # An omitted view with no reliable footprint must be reviewed explicitly
+            # before rebuilding; do not block reconnecting unrelated known tables.
+            continue
+        if (
+            (specs or view or source_ids is not None)
+            and name not in affected
+            and affected.isdisjoint(deps)
+            and not opaque
+        ):
             continue
         affected.add(name)
+        if missing.intersection(deps) or (opaque and explicit and missing.difference({name})):
+            if explicit:
+                raise HarnessError("依赖的外部数据待重连；请明确写出上游关系后重试")
+            missing.add(name)
+            continue
+        missing.discard(name)
         res = upsert_view(ws, stage, view_name=name, sql_text=item["sql_text"], strict=strict or item["strict"])
         if view and name == view["view"]:
             details["audit"] = res["audit"]
+    meta["missing"] = sorted(missing)
+    if specs:
+        live = external._sources(meta)
+        for key in ("modes", "originals"):
+            if key in meta:
+                meta[key] = {k: v for k, v in meta[key].items() if k in live}
     return details
 
 
-def _mutate(ws, d, *, specs=None, view=None, refresh=False, strict=False, revision=None, page_override=None):
+def _mutate(
+    ws,
+    d,
+    *,
+    specs=None,
+    view=None,
+    refresh=False,
+    strict=False,
+    revision=None,
+    page_override=None,
+    source_ids=None,
+    relink=None,
+    capture_originals=False,
+    html_dataset=None,
+):
     with changes.database(d, write=True) as db:
         StateManager(d).enforce_patch_scope_for_page_init()
         meta = _local(d)
@@ -334,14 +400,20 @@ def _mutate(ws, d, *, specs=None, view=None, refresh=False, strict=False, revisi
         if revision is not None and before["revision"] != revision:
             raise RevisionConflict("文档已更新，请重新读取模型后重试")
         page = page_override or documents._json(d.page_path)
+        if capture_originals:
+            meta.setdefault("modes", {}).update(dict.fromkeys(source_ids, "file"))
         try:
             with tempfile.TemporaryDirectory(dir=d.document_dir) as temp:
                 folder = Path(temp)
                 stage = replace(d, document_id="", root=folder, layout="legacy", model_stage=True)
                 shutil.copyfile(d.duckdb_path, stage.duckdb_path)
                 replace_json(stage.page_path, page)
-                details = _apply(ws, d, stage, meta, specs, view, refresh, strict)
-                names = meta["datasets"]
+                if html_dataset:
+                    from bi_harness.page.html_data import write_rows
+
+                    write_rows(stage, meta, **html_dataset)
+                details = _apply(ws, d, stage, meta, specs, view, refresh, strict, source_ids, relink)
+                names = [n for n in meta["datasets"] if n not in meta["missing"]]
                 data = folder / "datasets"
                 data.mkdir()
                 documents._copy_tables(stage, names, data)
@@ -349,15 +421,16 @@ def _mutate(ws, d, *, specs=None, view=None, refresh=False, strict=False, revisi
                 expected = {r["name"]: r["columns"] for r in documents.schema(d)} if refresh else None
                 staged = documents._materialize(data, names, expected=expected)
                 old = meta.get("dataset_hashes", {})
-                changed = [n for n in names if hashes[n] != old.get(n)]
+                changed = [n for n in meta["datasets"] if hashes.get(n) != old.get(n)]
                 meta["dataset_hashes"] = hashes
-                if not changed and refresh:
+                meta["dataset_sizes"] = {n: (data / (n + ".parquet")).stat().st_size for n in names}
+                if not changed and refresh and before["revision"] == documents._revision(page, meta):
                     return before
                 with duckdb.connect(str(staged), read_only=True, config={"enable_external_access": "false"}) as con:
                     pm = PageManager(ws, d)
                     for widget in page["widgets"]:
                         query = widget.get("query")
-                        if not query:
+                        if not query or external.missing_result(widget, meta["missing"]):
                             continue
                         touched = [query["view"], *(query.get("extra_views") or [])]
                         if page_override or query.get("sql_query") or not set(touched).isdisjoint(changed):
@@ -372,10 +445,24 @@ def _mutate(ws, d, *, specs=None, view=None, refresh=False, strict=False, revisi
             raise
         except (OSError, duckdb.Error, ValueError, KeyError) as exc:
             raise HarnessError(f"数据源或视图不可用，已保留快照：{exc}") from exc
+        finally:
+            if refresh or specs:
+                external.clean_cache(d, _local(d))
         return documents.info(d) if refresh else {**describe(d), **details}
 
 
-def ingest(ws, d, source, table_name, sheet_name=None, mode="replace", revision=None, null_strings=None):
+def ingest(
+    ws,
+    d,
+    source,
+    table_name,
+    sheet_name=None,
+    mode="replace",
+    revision=None,
+    null_strings=None,
+    source_table=None,
+    source_schema=None,
+):
     if str(source).startswith("@"):
         from bi_harness.fs.manager import DirectorySandbox
 
@@ -392,6 +479,8 @@ def ingest(ws, d, source, table_name, sheet_name=None, mode="replace", revision=
                 "sheet_name": sheet_name,
                 "mode": mode,
                 "null_strings": null_strings,
+                "source_table": source_table,
+                "source_schema": source_schema,
             }
         ],
         revision=revision,
@@ -417,7 +506,13 @@ def materialize(ws, d, specs, revision=None):
             sheet = spec.get("sheet")
             name = spec.get("table_name") or _suggest_table_name(source["filename"], sheet)
             tasks.append(
-                {**spec, "table_name": name, "source": str(manager._resolve_source_file(source)), "sheet_name": sheet}
+                {
+                    **spec,
+                    "table_name": name,
+                    "source": str(manager._resolve_source_file(source)),
+                    "sheet_name": sheet,
+                    "filename": source["filename"],
+                }
             )
         return _mutate(ws, d, specs=tasks, revision=revision)
 

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { IconClose, IconCode, IconFolder, IconLayoutGrid, IconPlus, IconRefresh, IconTable } from '../components/Icons';
 import { Dialog } from '../components/ui';
 import type { Board } from './Harness';
+import { ExternalDataDialog } from './ExternalDataDialog';
 import { path, request } from './canvasStore';
 
 interface BoardActions {
@@ -182,6 +183,7 @@ export function DataPanel({ pid, board, openBoards, files, explore, onQuery, onU
     [error, setError] = useState(''),
     [counter, reload] = useState(0);
   const [view, edit] = useState<ViewSpec>();
+  const [external, manage] = useState(false);
   const root = path(pid, board?.document_id);
   const revision = board?.revision;
   useEffect(() => {
@@ -234,6 +236,22 @@ export function DataPanel({ pid, board, openBoards, files, explore, onQuery, onU
           数据探查
         </button>
       </div>
+      <button className="cdx-btn" onClick={() => manage(true)}>
+        管理外部数据
+        {board.missing?.length ? ` · ${board.missing.length} 张待重连` : ''}
+      </button>
+      {external && (
+        <ExternalDataDialog
+          key={board.document_id}
+          pid={pid}
+          board={board}
+          close={() => manage(false)}
+          onUpdated={() => {
+            reload((v) => v + 1);
+            onUpdated();
+          }}
+        />
+      )}
       {error ? (
         <div className="bih-error-box" role="alert">
           {error}
@@ -246,7 +264,7 @@ export function DataPanel({ pid, board, openBoards, files, explore, onQuery, onU
             <b>数据集 · {model.relations.length}</b>
           </div>
           {model.relations.length === 0 && (
-            <p className="hs-help">选择项目中的 CSV、Excel 或 Parquet 文件，一键导入当前看板。</p>
+            <p className="hs-help">在「管理外部数据」中选择数据库、Excel 或其他文件，引用其中的表。</p>
           )}
           {model.relations.map((r) => (
             <details className="hs-relation" key={r.name}>
@@ -255,7 +273,7 @@ export function DataPanel({ pid, board, openBoards, files, explore, onQuery, onU
                 <span>{r.name}</span>
                 <small>
                   {model.frozen?.includes(r.name) ? '冻结快照' : r.kind.toLowerCase() === 'view' ? '视图' : '表'}
-                  {model.selected_datasets?.includes(r.name) ? ' · 已选' : ''}
+                  {model.missing?.includes(r.name) ? ' · 待重连' : ''}
                 </small>
               </summary>
               {r.columns.map((c) => (
@@ -287,7 +305,7 @@ export function DataPanel({ pid, board, openBoards, files, explore, onQuery, onU
               </span>
             </button>
           ))}
-          <p className="hs-help">建模只作用于当前看板。保存时可选择要打包的快照。</p>
+          <p className="hs-help">建模只作用于当前看板。打包范围可在「管理外部数据」中调整。</p>
           {view && (
             <ViewEditor
               root={root}
