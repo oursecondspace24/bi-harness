@@ -1,5 +1,6 @@
 """Run against a bundled server with empty HOME and no Python on PATH."""
 
+import io
 import json
 import os
 import secrets
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -62,8 +64,23 @@ with tempfile.TemporaryDirectory() as tmp:
         sample = api(project + "/documents", {"title": "Monthly totals"})
         scoped = project + "/documents/" + sample["document_id"]
         assert api(scoped + "/files/ingest-to-db", {"path": "orders.csv", "table_name": "orders"})["row_count"] == 2
-        api(scoped + "/views", {"view_name": "mart_total", "sql_text": "SELECT SUM(n) AS n FROM orders"})
+        binding = api(scoped + "/external")
+        assert binding["sources"][0]["mode"] == "reference" and not binding["embedded"]
+        link = api("skills/link", {"id": next(s["id"] for s in api("skills")["skills"] if s["name"] == "gap")})
+        assert link["url"].startswith(f"http://127.0.0.1:{hello['port']}/skills/gap/") and token not in link["url"]
+        with urlopen(link["url"], timeout=12) as response, zipfile.ZipFile(io.BytesIO(response.read())) as z:
+            assert "gap/SKILL.md" in z.namelist() and all(n.startswith("gap/") for n in z.namelist())
+        api(
+            scoped + "/views",
+            {"view_name": "mart_total", "sql_text": "WITH input AS (SELECT n FROM orders) SELECT SUM(n) AS n FROM input"},
+        )
         assert api(scoped + "/files/run-sql", {"sql": "SELECT n FROM mart_total"})["rows"] == [{"n": 7}]
+        reference = root / "by-reference.bihx"
+        api(scoped + "/save", {"path": str(reference), "revision": api(scoped + "/model")["revision"]})
+        with zipfile.ZipFile(reference) as archive:
+            tables = json.loads(archive.read("manifest.json"))["datasets"]
+            assert {t["name"] for t in tables} == {"orders", "mart_total"} and not any(t["embedded"] for t in tables)
+            assert not any(n.endswith(".parquet") for n in archive.namelist())
         assert not (root / ".bih" / "workspace.duckdb").exists()
         assert not api(project + "/overview?session_id=new")["relations"]
         assert api("projects", {"project_id": "smoke", "title": "Smoke"})["project_id"] == "smoke"
@@ -83,13 +100,16 @@ with tempfile.TemporaryDirectory() as tmp:
             "projects/smoke/documents/" + draft["document_id"] + "/save",
             {"path": str(file), "revision": draft["revision"]},
         )
+        with zipfile.ZipFile(file) as archive:
+            assert json.loads(archive.read("manifest.json"))["version"] == 3
+            assert "sources.json" in archive.namelist()
         opened = api("documents/open", {"path": str(file)})
         assert opened["title"] == "report"
         base = f"projects/{opened['project_id']}/documents/{opened['document_id']}"
         wid = api(base + "/overview")["page"]["widgets"][0]["id"]
         assert api(base + f"/widgets/{wid}/query", {})["rows"] == [{"n": 42}]
         print(
-            "PASS: clean startup, project, mentions, skills, Python, isolated BIHX models, save/open and widget query"
+            "PASS: clean startup, project, mentions, skill ZIP, Python, isolated BIHX v3 sources, save/open and widget query"
         )
     finally:
         proc.terminate()

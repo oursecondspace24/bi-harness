@@ -62,5 +62,11 @@ else:
         if not file.is_file() or not file.name.endswith((".app.tar.gz", ".exe", ".dmg", ".AppImage", ".sig")):
             continue
         shutil.copyfile(file, out / (platform + "-" + file.name.replace(" ", "-")))
+        if file.suffix == ".dmg" and file.name.endswith(
+            f"_{version}_{'arm64' if triple.startswith('aarch64') else 'x64'}.dmg"
+        ):
+            releases = ROOT / "releases"
+            releases.mkdir(exist_ok=True)
+            shutil.copyfile(file, releases / file.name.replace(" ", "-"))
     if not list(out.glob(platform + "-*")) or (signed and not list(out.glob(platform + "-*.sig"))):
         raise SystemExit("Missing native artifacts")

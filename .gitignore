@@ -53,3 +53,4 @@ src-tauri/gen/
 .ruff_cache/
 /src-tauri/runtime/
 /src-tauri/binaries/
+/releases/

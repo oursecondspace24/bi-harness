@@ -3,7 +3,7 @@ alias: "BI Harness"
 display_name: "BI Harness"
 status: active
 owners: []
-updated_at: "2026-12-15T18:10:00+08:00"
+updated_at: "2026-12-15T22:22:36+08:00"
 policies: []
 ---
 
@@ -33,7 +33,7 @@ policies: []
 - [开源仓库](https://github.com/oursecondspace24/bi-harness)，Apache-2.0。按根目录 `README.md` 构建，`.venv/bin/bih serve --port 8765` 启动 Web。模型使用独立 API，Claude Code 仅提供本地 API 预设，不调用外部 CLI Agent。MCP 客户端和服务端分别默认关闭，启用服务端后才可运行 `bih mcp`。
 - 普通目录运行时为 `.bih/`，旧项目沿用原目录布局。会话日志 `sessions/<sid>/events.jsonl` 仅追加，SQLite 索引可重建。排队消息可以撤回；运行中停止保留已完成的结果，不自动回滚或重试。
 - 旧 `page.json` 可复制为草稿。每份看板草稿单独保存页面、数据快照和组件变更日志。MCP 使用 `document_read`、`widget_get`、`widget_patch` 和 `document_save`，按文档 ID 和组件 ID 定向编辑，区分组件与文档 revision，不再依赖外部工单。
-- [BIHX v1](../BIHX.md) 采用 ZIP 封装 HTML、CSS、JS、WASM、页面、快照、所引用的自定义主题与组件及所选数据集的全部列；分享前核对范围。刷新只更改草稿，正式文件须显式保存。`examples/actual-vs-budget.bihx` 是本地合成示例，未发布到仓库。
+- [BIHX v3](../BIHX.md) 采用 ZIP 封装 HTML、CSS、JS、WASM、页面及所需资源。外部数据默认仅引用；可逐源选择所用表的完整快照或整个原文件。依赖未附带数据的结果不自动分享，发布前仍须检查手工内容。刷新只更改草稿，正式文件须显式保存。`examples/actual-vs-budget.bihx` 是本地合成示例，未发布到仓库。
 
 ## 4. 项目进度与里程碑
 
@@ -45,8 +45,14 @@ policies: []
 - Studio 3.1.0 已完成项目/会话导航、统一自绘控件、API 服务商/模型/思考强度选择、设置页、路径索引、MCP 默认关闭、BIHX v2、追加式会话日志及撤回处理。项目可含多个会话和 BIHX 文档，资源树默认收起。CLI/MCP 项目发现包含已知项目、最近文件夹和 standalone BIHX。
 - macOS arm64 本地非发布构建包含独立后端，已用空用户目录验证 Python、DuckDB、BIHX 保存/打开/组件查询。更新签名仅做临时签名测试。GitHub 检查与桌面构建仅允许手动触发，当前未运行；未发布 Release 或标签。
 
+### Studio 3.2.0 迭代
+
+- BIHX v3 外部数据引用/快照/完整原文件打包、源表重连、SQLite WAL 一致性备份、HTML 脚本数据依赖和图片资产去重。默认不携带外部行，动态 SQL 或读表宏依赖无法确定时保守省略派生结果。
+- 扁平卡片树 `parent_id`、稳定 ID、父子选择规则、原始看板视图、受信任 HTML 双层隔离、离线 WASM 临时修改、卡片 PNG/浏览器预览和模型视觉能力检查。
+- 外部 Skill 短时本机 ZIP 下载文本、独立 MCP 页面和单服务缓存失效；macOS arm64 本地打包脚本写入 `./releases` 并安装到 `~/Applications`，不自动启动。
+
 ### 验证与下一步
-- 2026-12-15：干净 HOME 全量 Python 回归 146 passed、1 skipped；前端 59 tests 通过、TypeScript 与生产构建通过；项目发现/文档审计定向测试通过。
+- 2026-12-15，3.2.0：隔离 HOME、启用真实 Chrome 的 Python 回归 188 通过，前端 68 项通过；TypeScript、生产构建、Rust 检查通过。macOS arm64 DMG 写入 `./releases`，镜像与安装副本均通过后端冒烟测试，已本地安装、未启动桌面应用。PNG 原生保存对话框和 WKWebView 仍需手动验证。
 - 多服务商真实编排、Finder 文件关联、多窗口退出、Intel macOS / Windows / Linux 安装与回归验证。正式更新需要配置生产签名，另做安装到升级的全链路测试。
 
 ## 5. 当前卡点与跨项目依赖
@@ -60,3 +66,4 @@ policies: []
 | 2026-12-14 | 单组件引用只调整目标实例；涉及共享逻辑须另行确认。Studio 导出以已应用筛选为准，命令行未传覆盖值时保留默认值。 | Studio 2.0 设计与实现 | BI Harness | 2026-12-14 |
 | 2026-12-14 | 采用原生 API，不再兼容外部工单；看板只显式保存，会话撤回与看板撤销分离。 | Studio 3.0 设计与实现 | BI Harness | 2026-12-14 |
 | 2026-12-15 | BIHX v2、项目/会话导航和设置页完成；CLI/MCP 可发现 standalone BIHX；组件 SQL 依赖驱动增量刷新，文档审计隔离快照与 artifacts。 | Studio 3.1 设计与实现 | BI Harness | 2026-12-15 |
+| 2026-12-15 | BIHX v3 外部源默认仅引用，按需打包；卡片用稳定 ID 与树结构选择、引用和定向更新；外部集成可停用。 | Studio 3.2 设计与实现 | BI Harness | 2026-12-15 |
