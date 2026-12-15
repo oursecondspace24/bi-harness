@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Session } from './Harness';
 
 export type ModelChoice = { id: string; label: string; efforts?: string[] };
@@ -38,22 +38,25 @@ export function ComposerPicker({
   const trigger = useRef<HTMLButtonElement>(null);
   const options = useRef<HTMLDivElement>(null);
   const main = session?.planner || models[0]?.id || '';
-  const current = models.find((m) => m.id === main);
   const model = models.find((m) => m.id === main);
   const level = session?.effort && supported(model).includes(session.effort) ? session.effort : 'default';
   const items = models.filter((m) => (m.label + ' ' + m.id).toLowerCase().includes(q.trim().toLowerCase()));
+  const close = useCallback(() => {
+    toggle(false);
+    setEffortOpen(false);
+  }, []);
   useEffect(() => {
     if (!open) return;
-    function close(e: Event) {
-      if (!wrap.current?.contains(e.target as Node)) toggle(false);
+    function dismiss(e: Event) {
+      if (!wrap.current?.contains(e.target as Node)) close();
     }
-    document.addEventListener('pointerdown', close, true);
-    document.addEventListener('focusin', close, true);
+    document.addEventListener('pointerdown', dismiss, true);
+    document.addEventListener('focusin', dismiss, true);
     return () => {
-      document.removeEventListener('pointerdown', close, true);
-      document.removeEventListener('focusin', close, true);
+      document.removeEventListener('pointerdown', dismiss, true);
+      document.removeEventListener('focusin', dismiss, true);
     };
-  }, [open]);
+  }, [open, close]);
   useEffect(() => {
     if (open) options.current?.querySelector('[aria-pressed=true]')?.scrollIntoView?.({ block: 'nearest' });
   }, [open]);
@@ -65,7 +68,7 @@ export function ComposerPicker({
         if (open && e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
-          toggle(false);
+          close();
           trigger.current?.focus();
         }
       }}
@@ -83,8 +86,12 @@ export function ComposerPicker({
             settings();
             return;
           }
+          if (open) {
+            close();
+            return;
+          }
           search('');
-          toggle(!open);
+          toggle(true);
         }}
       >
         <span>{modelLabel(model, main)}</span>
@@ -156,7 +163,7 @@ export function ComposerPicker({
               type="button"
               title="管理模型与服务商"
               onClick={() => {
-                toggle(false);
+                close();
                 settings();
               }}
             >

@@ -313,7 +313,7 @@ def create_app(
 ) -> FastAPI:
     ws = workspace or Workspace()
     effective_token = auth_token if auth_token is not None else os.environ.get("BIH_AUTH_TOKEN", "").strip()
-    app = FastAPI(title="BI Harness Studio", version="3.2.1")
+    app = FastAPI(title="BI Harness Studio", version="3.2.2")
 
     app.include_router(studio.router(ws, initial_folder))
     app.include_router(composer.router(ws))

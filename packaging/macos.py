@@ -11,6 +11,19 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if sys.version_info < (3, 11):
+    venv_python = ROOT / ".venv" / "bin" / "python"
+    if venv_python.is_file():
+        compatible = subprocess.run(
+            [str(venv_python), "-c", "import sys; raise SystemExit(sys.version_info < (3, 11))"],
+            check=False,
+        )
+        if compatible.returncode == 0:
+            os.execv(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
+    raise SystemExit(
+        f"Python 3.11 or newer is required (found {sys.version.split()[0]}). "
+        "Create a compatible .venv or run packaging/macos.py with Python 3.11+."
+    )
 TAURI = ROOT / "src-tauri"
 CONFIG = json.loads((TAURI / "tauri.conf.json").read_text())
 NAME = CONFIG["productName"]

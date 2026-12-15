@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bi-harness"
-version = "3.2.1"
+version = "3.2.2"
 description = "API-first project assistant with independent sessions, local DuckDB analytics and portable BI dashboards."
 license = "Apache-2.0"
 readme = "README.md"
