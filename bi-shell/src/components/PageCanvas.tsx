@@ -311,7 +311,7 @@ export function PageCanvas({
           className="bih-section-card"
           style={{ textAlign: 'center', padding: '40px 24px', color: 'var(--bih-text-muted)' }}
         >
-          {studioMode ? '点击上方「＋ 组件」添加图表，或在右侧告诉 Agent 你想分析的问题。' : '暂无组件。'}
+          {studioMode ? '选择「＋ 组件」添加图表，或在聊天中描述你想分析的问题。' : '暂无组件。'}
         </div>
       ) : (
         groupedSections.map((sec) => {

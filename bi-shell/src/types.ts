@@ -280,6 +280,7 @@ export interface WidgetQueryResult {
   rows?: Array<Record<string, unknown>>;
   row_count?: number;
   compiled_sql?: string;
+  referenced_views?: string[];
   applied_filters?: Record<string, unknown>;
   sparklines?: Record<string, Array<Record<string, unknown>>>;
   lineage?: LineageGraphData;

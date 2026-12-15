@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import uuid
-from typing import Any
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
+from typing import Any, Iterator
 
 import duckdb
 
+from bi_harness.audit import audit_target
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.events import emit_event
+from bi_harness.core.storage import replace_json
 from bi_harness.core.workspace import ProjectPaths, Workspace
 from bi_harness.data.duckdb_conn import (
     attach_scratch_db,
@@ -25,6 +28,29 @@ NORM_MODES = {
     "trim_upper": "UPPER(TRIM(CAST({col} AS VARCHAR)))",
     "normalize_strip_prefix": "REGEXP_REPLACE(UPPER(TRIM(CAST({col} AS VARCHAR))), '^(ORD|PAY|ACC|ENT|CUST|USER|TXN)[-_ ]*', '')",
 }
+
+
+@contextmanager
+def _reconciliation_db(project: ProjectPaths) -> Iterator[duckdb.DuckDBPyConnection]:
+    if not project.document_id:
+        with open_project_db(project, read_only=False) as con:
+            attach_scratch_db(con, project, read_only=False, create_if_missing=True)
+            yield con
+        return
+
+    # Only the materialized inputs live in the snapshot. Keep the writable
+    # scratch catalog and any DuckDB spill files local to this invocation.
+    snapshot = project.duckdb_path
+    if not snapshot.is_file():
+        raise HarnessError("看板缓存不存在，请重新打开已保存的文件")
+    with TemporaryDirectory() as tmp, duckdb.connect(
+        ":memory:", config={"temp_directory": tmp}
+    ) as con:
+        path = str(snapshot).replace("'", "''")
+        con.execute(f"ATTACH '{path}' AS snapshot (READ_ONLY)")
+        con.execute("ATTACH ':memory:' AS scratch")
+        con.execute("USE snapshot")
+        yield con
 
 
 def _parse_composite_keys(raw: str, label: str) -> list[str]:
@@ -75,6 +101,7 @@ def reconcile_metrics(
     if not norm_tpl:
         raise HarnessError(f"Unsupported key_norm '{key_norm}'. Choose from {sorted(NORM_MODES)}.")
 
+    artifacts, scope = audit_target(project)
     run_id = uuid.uuid4().hex[:8]
     scratch_table = f"reconcile_{run_id}"
     dims = [validate_ident(d, "dimension") for d in (dims or [])]
@@ -86,9 +113,7 @@ def reconcile_metrics(
     l_key_label = ",".join(left_keys)
     r_key_label = ",".join(right_keys)
 
-    with open_project_db(project, read_only=False) as con:
-        attach_scratch_db(con, project, read_only=False, create_if_missing=True)
-
+    with _reconciliation_db(project) as con:
         l_cols = {c["name"] for c in get_relation_schema(con, left_relation)}
         r_cols = {c["name"] for c in get_relation_schema(con, right_relation)}
         missing_l = [k for k in left_keys if k not in l_cols]
@@ -172,14 +197,6 @@ def reconcile_metrics(
             FULL OUTER JOIN r_agg r ON l.norm_key = r.norm_key
         """
         con.execute(f"CREATE OR REPLACE TABLE scratch.{quote_ident(scratch_table)} AS {reconcile_sql}")
-
-        # Persist full diff rows to artifacts parquet
-        diff_parquet = project.artifacts_dir / f"{scratch_table}_diffs.parquet"
-        dp_esc = str(diff_parquet).replace("'", "''")
-        con.execute(
-            f"COPY (SELECT * FROM scratch.{quote_ident(scratch_table)} WHERE root_cause <> 'MATCHED') "
-            f"TO '{dp_esc}' (FORMAT PARQUET)"
-        )
 
         # Totals summary
         totals = con.execute(
@@ -288,9 +305,22 @@ def reconcile_metrics(
                     }
                 )
 
+        # Publish diff rows only once every analysis query has succeeded.
+        artifacts.mkdir(parents=True, exist_ok=True)
+        diff_parquet = artifacts / f"{scratch_table}_diffs.parquet"
+        dp_esc = str(diff_parquet).replace("'", "''")
+        try:
+            con.execute(
+                f"COPY (SELECT * FROM scratch.{quote_ident(scratch_table)} WHERE root_cause <> 'MATCHED') "
+                f"TO '{dp_esc}' (FORMAT PARQUET)"
+            )
+        except Exception:
+            diff_parquet.unlink(missing_ok=True)
+            raise
+
     result = {
         "status": "ok",
-        "project_id": project.project_id,
+        **scope,
         "reconcile_id": run_id,
         "left": {"relation": left_relation, "key": l_key_label, "keys": left_keys, "metric": metric},
         "right": {"relation": right_relation, "key": r_key_label, "keys": right_keys, "metric": r_metric},
@@ -311,19 +341,23 @@ def reconcile_metrics(
         "root_cause_breakdown": root_cause_breakdown,
         "top_diff_slices": top_diff_slices,
         "sample_keys_by_cause": sample_keys_by_cause,
-        "scratch_table": f"scratch.{scratch_table}",
+        "scratch_table": None if project.document_id else f"scratch.{scratch_table}",
         "diff_parquet_path": str(diff_parquet),
     }
 
-    report_path = project.artifacts_dir / f"{scratch_table}_report.json"
-    report_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    report_path = artifacts / f"{scratch_table}_report.json"
+    try:
+        replace_json(report_path, result)
+    except Exception:
+        diff_parquet.unlink(missing_ok=True)
+        raise
     result["report_path"] = str(report_path)
 
     emit_event(
         workspace,
         "audit_reconciled",
         {
-            "project_id": project.project_id,
+            **scope,
             "left": left_relation,
             "right": right_relation,
             "total_diff": total_diff,

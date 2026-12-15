@@ -9,6 +9,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -130,7 +131,14 @@ async def _cdp_smoke_session(
             fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
             pending[cid] = fut
             await ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
-            res = await asyncio.wait_for(fut, timeout=15.0)
+            # A cold browser can spend longer than a normal CDP command starting
+            # the network service before the first local request even arrives.
+            timeout = timeout_sec if method == "Page.navigate" else 15.0
+            try:
+                res = await asyncio.wait_for(fut, timeout=timeout)
+            except TimeoutError as exc:
+                pending.pop(cid, None)
+                raise HarnessError(f"Timed out waiting for Chrome {method} ({timeout}s)") from exc
             if "error" in res:
                 raise HarnessError(f"CDP {method} failed: {res['error']}")
             return res.get("result") or {}
@@ -357,6 +365,9 @@ def verify_exported_html_in_browser(
                 "--disable-gpu",
                 "--disable-extensions",
                 "--disable-background-networking",
+                # Keep the temporary test profile independent of the macOS user's
+                # login session, including when the desktop is locked.
+                *(["--use-mock-keychain"] if sys.platform == "darwin" else []),
                 "--window-size=1440,900",
                 f"--remote-debugging-port={cdp_port}",
                 f"--user-data-dir={user_data_dir}",

@@ -166,7 +166,7 @@ def cmd_project_init(
 @project_app.command("list")
 def cmd_project_list():
     ws = Workspace()
-    _run_guarded(lambda: {"projects": ws.list_projects()})
+    _run_guarded(lambda: {"projects": ws.discover_projects()})
 
 
 @project_app.command("use")
@@ -271,10 +271,11 @@ def cmd_view_refresh_all(
 def cmd_audit_discover(
     tables: Optional[str] = typer.Option(None, "--tables", help="Comma-separated list of tables"),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = typer.Option(None, "--document-id", help="BIHX document to audit"),
 ):
     ws = Workspace()
     tbl_list = [t.strip() for t in tables.split(",") if t.strip()] if tables else None
-    _run_guarded(lambda: discover_relationships(ws, ws.get_project(project), tables=tbl_list))
+    _run_guarded(lambda: discover_relationships(ws, models.scope(ws, project, document_id), tables=tbl_list))
 
 
 @audit_app.command("reconcile")
@@ -301,13 +302,14 @@ def cmd_audit_reconcile(
         help="Treat unmatched/orphan keys with |diff_amount| < 0.01 as matched (exclude from diffs)",
     ),
     project: Optional[str] = typer.Option(None, "--project", "-p"),
+    document_id: Optional[str] = typer.Option(None, "--document-id", help="BIHX document to audit"),
 ):
     ws = Workspace()
     dim_list = [d.strip() for d in dims.split(",") if d.strip()] if dims else None
     _run_guarded(
         lambda: reconcile_metrics(
             ws,
-            ws.get_project(project),
+            models.scope(ws, project, document_id),
             left_relation=left,
             right_relation=right,
             key=key,

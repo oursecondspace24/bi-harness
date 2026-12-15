@@ -68,8 +68,8 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
 
     @exposed
     def project_list() -> str:
-        """List all analysis projects in the BI Harness workspace."""
-        return _safe_json(lambda: {"projects": ws.list_projects()})
+        """List known projects, recent folders and standalone BIHX documents for explicit selection."""
+        return _safe_json(lambda: {"projects": ws.discover_projects()})
 
     @exposed
     def project_init(project_id: str, title: str | None = None, description: str = "") -> str:
@@ -129,9 +129,11 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         return _safe_json(lambda: {"views": list_views(models.scope(ws, project_id, document_id))})
 
     @exposed
-    def audit_discover(tables: list[str] | None = None, project_id: str | None = None) -> str:
+    def audit_discover(
+        tables: list[str] | None = None, project_id: str | None = None, document_id: str = ""
+    ) -> str:
         """Run blind multi-table key collision (exact + dirty-key cleaned), cardinality, fan-out, orphan & interval overlap audit."""
-        return _safe_json(lambda: discover_relationships(ws, ws.get_project(project_id), tables=tables))
+        return _safe_json(lambda: discover_relationships(ws, models.scope(ws, project_id, document_id), tables=tables))
 
     @exposed
     def audit_reconcile(
@@ -144,12 +146,13 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         dims: list[str] | None = None,
         ignore_zero_diff: bool = False,
         project_id: str | None = None,
+        document_id: str = "",
     ) -> str:
         """Reconcile metrics across two tables/views and return total diff, top slices, root causes, and sample keys."""
         return _safe_json(
             lambda: reconcile_metrics(
                 ws,
-                ws.get_project(project_id),
+                models.scope(ws, project_id, document_id),
                 left_relation=left_relation,
                 right_relation=right_relation,
                 key=key,

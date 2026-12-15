@@ -265,6 +265,55 @@ def detect_folder_layout(folder_path: Path) -> str:
     return "folder"
 
 
+def _existing_home() -> Path:
+    # get_bih_home() initializes the directory, even for a read. CLI discovery
+    # should leave a fresh installation (and any project folders) untouched.
+    override = os.environ.get("BIH_HOME")
+    return Path(override).expanduser().resolve() if override else Path.home() / ".bi-harness"
+
+
+def _project_metadata(path: Path) -> dict[str, Any]:
+    try:
+        if path.is_file() and not path.is_symlink():
+            data = json.loads(path.read_text(encoding="utf8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _standalone_info(root: Path) -> dict[str, Any] | None:
+    """A successfully opened BIHX already has a durable, application-owned registry entry."""
+    from bi_harness.core.global_config import make_folder_id
+
+    runtime = root / ".bih"
+    docs = runtime / "documents"
+    if not re.fullmatch("[a-f0-9]{24}", root.name) or any(p.is_symlink() for p in (root.parent, root, runtime, docs)):
+        return None
+    state = _project_metadata(runtime / "state.json")
+    pid = make_folder_id(root)
+    if state.get("project_id") != pid or state.get("layout") != "folder":
+        return None
+    # open_file creates the runtime *before* validating the package. Only a
+    # published local.json makes a standalone board discoverable. Never touch
+    # the external archive or inspect its parent, datasets, page or sessions.
+    for folder in sorted(docs.glob("*")):
+        if not re.fullmatch("[a-f0-9]{32}", folder.name) or folder.is_symlink() or (folder / ".creating").exists():
+            continue
+        path = _project_metadata(folder / "local.json").get("path")
+        if isinstance(path, str) and Path(path).suffix.lower() == ".bihx" and (folder / "page.json").is_file():
+            return {
+                "project_id": pid,
+                "title": Path(path).name,
+                "layout": "folder",
+                "standalone": True,
+                "document_id": folder.name,
+                "phase": state.get("phase", "phase_1_discovery"),
+            }
+    return None
+
+
 def ensure_project_runtime_initialized(
     p: ProjectPaths,
     *,
@@ -590,7 +639,16 @@ class Workspace:
                 layout=lay,
                 extra_roots=_read_extra_roots(cand, lay),
             )
-        # 3. Fallback to persisted recent_workspaces.json (~/.bi-harness/)
+        # 3. Standalone BIHX runtimes aren't recent folders. The stable project
+        # ID embeds the runtime's directory name; a cold lookup needs no scan.
+        match = re.fullmatch(r"fld_([0-9a-f]{24})_[0-9a-f]{8}", pid)
+        if match:
+            target = _existing_home() / "standalone" / match[1]
+            info = _standalone_info(target)
+            if info and info["project_id"] == pid:
+                self._folder_registry[pid] = target
+                return ProjectPaths(pid, target, self.root, "folder", _read_extra_roots(target, "folder"))
+        # 4. Fallback to persisted recent_workspaces.json (~/.bi-harness/)
         try:
             from bi_harness.core.global_config import list_recent_workspaces
 
@@ -609,6 +667,63 @@ class Workspace:
         except Exception:
             pass
         raise NotFoundError(f"Project or folder '{pid}' does not exist.")
+
+    def discover_projects(self) -> list[dict[str, Any]]:
+        """Lightweight CLI/MCP listing; Studio merges its own legacy and recent lists."""
+        from bi_harness.core.global_config import list_recent_workspaces
+
+        active = (
+            self.active_project_file.read_text(encoding="utf8").strip() if self.active_project_file.is_file() else ""
+        )
+        items: dict[str, dict[str, Any]] = {}
+        seen: set[Path] = set()
+
+        def add(root: Path, info: dict[str, Any]) -> None:
+            pid = info["project_id"]
+            if pid not in items and root not in seen:
+                items[pid] = {**info, "is_active": pid == active}
+                seen.add(root)
+
+        for root in sorted(self.projects_dir.glob("*")):
+            if not PROJECT_ID_RE.fullmatch(root.name) or root.is_symlink():
+                continue
+            state = _project_metadata(root / "state.json")
+            if state.get("project_id") == root.name:
+                add(
+                    root.resolve(),
+                    {
+                        "project_id": root.name,
+                        "title": state.get("title") or root.name,
+                        "phase": state.get("phase", "phase_1_discovery"),
+                        "layout": "legacy",
+                        "standalone": False,
+                    },
+                )
+
+        home = _existing_home()
+        standalone = home / "standalone"
+        if home.is_dir():
+            for record in list_recent_workspaces():
+                pid = record.get("folder_id")
+                if not isinstance(pid, str) or not PROJECT_ID_RE.fullmatch(pid) or not record.get("exists"):
+                    continue
+                root = Path(record["path"]).resolve()
+                if root.parent != standalone:
+                    add(
+                        root,
+                        {
+                            "project_id": pid,
+                            "title": record.get("name") or root.name,
+                            "phase": record.get("phase", "phase_1_discovery"),
+                            "layout": record.get("layout", "folder"),
+                            "standalone": False,
+                        },
+                    )
+        if not standalone.is_symlink():
+            for root in sorted(standalone.glob("*")):
+                if info := _standalone_info(root):
+                    add(root, info)
+        return list(items.values())
 
     def list_projects(self) -> list[dict[str, Any]]:
         if not self.projects_dir.exists():

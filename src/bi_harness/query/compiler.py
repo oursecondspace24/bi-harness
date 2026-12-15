@@ -13,6 +13,7 @@ from typing import Any
 import duckdb
 import sqlglot
 from sqlglot import exp
+from sqlglot.optimizer.scope import traverse_scope
 
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.macros import (
@@ -52,6 +53,7 @@ class CompiledQuery:
     view: str
     referenced_columns: list[str]
     applied_filters: dict[str, Any]
+    referenced_views: list[str]
 
 
 def _sql_literal(val: Any) -> str:
@@ -301,6 +303,24 @@ def _extract_date_window(
     return _safe_date_literal(None, default_start), _safe_date_literal(None, default_end)
 
 
+def _referenced_views(sql: str) -> list[str]:
+    """Return base relation names in a SELECT, excluding CTE aliases and subqueries."""
+    try:
+        statements = sqlglot.parse(sql, read="duckdb")
+        if len(statements) != 1 or statements[0] is None:
+            return []
+        names: set[str] = set()
+        for scope in traverse_scope(statements[0]):
+            for _, (_, source) in scope.selected_sources.items():
+                if isinstance(source, exp.Table):
+                    name = source.name
+                    if name:
+                        names.add(name.lower())
+        return sorted(names)
+    except Exception:
+        return []
+
+
 def compile_semantic_query(
     query_spec: dict[str, Any],
     view_schema: list[dict[str, str]],
@@ -372,6 +392,7 @@ def compile_semantic_query(
             view=view,
             referenced_columns=sorted(used_cols & valid_cols),
             applied_filters=applied,
+            referenced_views=_referenced_views(rendered),
         )
 
     clauses, _, params, used_cols, applied = _build_where_clauses(
@@ -442,6 +463,7 @@ def compile_semantic_query(
         view=view,
         referenced_columns=sorted(used_cols & valid_cols),
         applied_filters=applied,
+        referenced_views=[view.lower()],
     )
 
 
@@ -468,6 +490,7 @@ def execute_widget_query(
         "compiled_sql": compiled.sql,
         "applied_filters": compiled.applied_filters,
         "referenced_columns": compiled.referenced_columns,
+        "referenced_views": compiled.referenced_views,
     }
 
 

@@ -9,8 +9,10 @@ from typing import Any
 
 import duckdb
 
+from bi_harness.audit import audit_target
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.events import emit_event
+from bi_harness.core.storage import replace_json
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 from bi_harness.data.duckdb_conn import (
     get_relation_schema,
@@ -170,7 +172,6 @@ def _sample_orphans(
 ) -> list[dict[str, Any]]:
     qs = quote_ident(src_table)
     qo = quote_ident(other_table)
-    sc = expr_template.format(col=quote_ident(src_col))
     oc = expr_template.format(col=quote_ident(other_col))
     rows = con.execute(
         f"""
@@ -315,6 +316,7 @@ def discover_relationships(
     min_match_rate: float = 0.05,
 ) -> dict[str, Any]:
     """Discover cross-table candidate joins (exact + dirty-key cleaned) with cardinality, fan-out & orphans."""
+    artifacts, scope = audit_target(project)
     with open_project_db(project, read_only=True) as con:
         all_rels = list_relations(con)
         all_names = [r["name"] for r in all_rels]
@@ -419,22 +421,26 @@ def discover_relationships(
     discovered.sort(
         key=lambda x: -(x["recommended"]["left_match_rate"] + x["recommended"]["right_match_rate"])
     )
-    _update_lineage_with_discoveries(project, discovered)
+    # Document lineage belongs to an immutable model generation. Discovered
+    # links are suggestions in the report, not model dependencies.
+    if not project.document_id:
+        _update_lineage_with_discoveries(project, discovered)
 
-    out_path = project.artifacts_dir / "audit_discover_latest.json"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    out_path = artifacts / "audit_discover_latest.json"
     result = {
         "status": "ok",
-        "project_id": project.project_id,
+        **scope,
         "tables_audited": target_tables,
         "relationship_count": len(discovered),
         "relationships": discovered,
         "time_interval_overlaps": interval_overlaps,
         "artifact_path": str(out_path),
     }
-    out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    replace_json(out_path, result)
     emit_event(
         workspace,
         "audit_discovered",
-        {"project_id": project.project_id, "relationship_count": len(discovered)},
+        {**scope, "relationship_count": len(discovered)},
     )
     return result

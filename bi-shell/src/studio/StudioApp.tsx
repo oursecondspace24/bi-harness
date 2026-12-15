@@ -1104,9 +1104,9 @@ export function StudioApp() {
     const ext = clean.split('.').pop()?.toLowerCase() || '';
     const starter =
       ext === 'sql'
-        ? '-- 在当前项目执行 DuckDB SQL (Cmd+Enter 运行, Cmd+S 保存)\nSHOW TABLES;\n'
+        ? '-- 使用 DuckDB 查询当前看板或本地文件（Ctrl/⌘ + Enter 运行，Ctrl/⌘ + S 保存）\nSHOW TABLES;\n'
         : ext === 'py'
-          ? '# 在当前项目执行 Python (Cmd+Enter 运行, 支持 bih_show & matplotlib)\nimport duckdb\nprint("DB:", BIH_DB_PATH)\n'
+          ? '# 在当前项目执行 Python（Ctrl/⌘ + Enter 运行，支持 bih_show 和 matplotlib）\nimport duckdb\nprint("DB:", BIH_DB_PATH)\n'
           : '';
     const r = await apiFetch(`/api/projects/${encodeURIComponent(selectedProjectId)}/files/write`, {
       method: 'POST',
@@ -2371,7 +2371,7 @@ export function StudioApp() {
                 {selectedProjectId &&
                   typeof exportResult.output_path === 'string' &&
                   (() => {
-                    const name = exportResult.output_path.split('/').pop() || '';
+                    const name = exportResult.output_path.split(/[/\\]/).pop() || '';
                     const exportFile = encodeURIComponent(name);
                     const relativePath = (overview?.layout === 'folder' ? 'exports/' : 'artifacts/exports/') + name;
                     const exportBase = `/api/projects/${encodeURIComponent(selectedProjectId)}/exports/${exportFile}`;
@@ -2403,7 +2403,7 @@ export function StudioApp() {
                               }).catch((e) => setExportResult({ error: true, message: String(e) }))
                             }
                           >
-                            在 Finder 中显示
+                            在文件管理器中显示
                           </button>
                         )}
                       </div>

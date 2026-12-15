@@ -168,6 +168,16 @@ def test_sql_query_typed_placeholders_and_llm_config_masking(saas_project, tmp_p
     assert "'2026-05-31'" in compiled.sql
     assert '"plan_tier" = \'Enterprise\'' in compiled.sql
     assert "{{" not in compiled.sql
+    assert compiled.referenced_views == ["mart_saas_base"]
+
+    dependencies = compile_semantic_query(
+        {
+            "view": "base",
+            'sql_query': 'WITH base AS (SELECT * FROM \"Budget\") SELECT * FROM base JOIN other o ON 1=1',
+        },
+        view_schema=[{"name": "order_date", "type": "DATE"}],
+    )
+    assert dependencies.referenced_views == ["budget", "other"]
 
     # Manual LLM config persists secrets safely and never leaks raw api_key in public status
     ws = Workspace(tmp_path)

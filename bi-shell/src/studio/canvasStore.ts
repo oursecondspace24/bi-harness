@@ -377,14 +377,25 @@ export function applyFilters(next: Filters) {
   }
 }
 export function refreshViews(names?: Set<string>) {
-  for (const w of get().page?.widgets || []) {
+  if (names?.size === 0) return;
+  const changed = names && new Set(Array.from(names, (name) => name.toLowerCase()));
+  const { page, results, loading, errors } = get();
+  for (const w of page?.widgets || []) {
     if (!w.query) continue;
+    // DuckDB resolves even quoted identifiers case-insensitively. Use the
+    // server's SQL scope analysis rather than matching aliases or comments.
+    const inferred = results[w.id]?.referenced_views;
+    // During an edit the displayed rows may still describe the previous SQL.
+    // Older servers also omit dependencies. Only custom SQL needs this fallback.
+    const unknown = w.query.sql_query && (!inferred || loading.has(w.id) || errors[w.id]);
     const views = [
       w.query.view,
       ...(w.query.extra_views || []),
+      ...(inferred || []),
       ...(Array.isArray(w.items) ? w.items : []).map((t) => t?.sparkline_view),
     ];
-    if (!names || views.some((v) => v && names.has(v))) void refreshWidget(w.id);
+    if (!changed || unknown || views.some((v) => typeof v === 'string' && changed.has(v.toLowerCase())))
+      void refreshWidget(w.id);
   }
 }
 export async function mutate<T>(route: string, method: string, body?: unknown): Promise<T | undefined> {
