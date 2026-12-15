@@ -59,7 +59,9 @@ else:
         check=True,
     )
     for file in Path("src-tauri/target/release/bundle").glob("*/*"):
-        if not file.is_file() or not file.name.endswith((".app.tar.gz", ".exe", ".dmg", ".AppImage", ".sig")):
+        if not file.is_file() or not file.name.endswith(
+            (".app.tar.gz", ".AppImage.tar.gz", ".exe", ".dmg", ".AppImage", ".sig")
+        ):
             continue
         shutil.copyfile(file, out / (platform + "-" + file.name.replace(" ", "-")))
         if file.suffix == ".dmg" and file.name.endswith(
