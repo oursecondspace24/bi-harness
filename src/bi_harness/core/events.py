@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+import time
+from contextlib import closing
 from typing import Any
 
 import httpx
@@ -41,6 +44,58 @@ class EventBus:
 
 
 GLOBAL_EVENT_BUS = EventBus()
+
+
+def _preview_db(workspace: Workspace):
+    return workspace.data_dir / ".studio-runtime" / "preview.sqlite3"
+
+
+def request_document_preview(workspace: Workspace, project_id: str, document_id: str, session_id: str | None) -> bool:
+    """Send an ID-only intent from stdio MCP, without sharing a desktop sidecar's connection."""
+    path = _preview_db(workspace)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS previews (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "project TEXT, session TEXT, document TEXT, created REAL)"
+            )
+            now = time.time()
+            db.execute(
+                "DELETE FROM previews WHERE created < ? OR (project=? AND session IS ?)",
+                (now - 15, project_id, session_id),
+            )
+            db.execute(
+                "INSERT INTO previews(project,session,document,created) VALUES (?,?,?,?)",
+                (project_id, session_id, document_id, now),
+            )
+        return True
+    except (OSError, sqlite3.Error):
+        # Importing an existing file still succeeds when no preview can be requested.
+        return False
+
+
+def take_document_preview(workspace: Workspace, project_id: str, session_id: str, connected_at: float):
+    """Only one matching, already connected Studio window may consume the request."""
+    path = _preview_db(workspace)
+    if not path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(path, timeout=0.1)) as db, db:
+            row = db.execute(
+                "SELECT id,document FROM previews WHERE project=? AND (session IS NULL OR session=?) "
+                "AND created>=? ORDER BY id LIMIT 1",
+                (project_id, session_id, max(connected_at, time.time() - 15)),
+            ).fetchone()
+            if row and db.execute("DELETE FROM previews WHERE id=?", (row[0],)).rowcount:
+                return {
+                    "type": "document_open",
+                    "payload": {"project_id": project_id, "session_id": session_id, "document_id": row[1]},
+                }
+    except sqlite3.Error:
+        # A concurrent writer can be retried on the next poll.
+        return None
+    return None
 
 
 def emit_event(workspace: Workspace, event_type: str, payload: dict[str, Any]) -> None:

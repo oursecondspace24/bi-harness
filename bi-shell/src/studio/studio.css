@@ -331,12 +331,16 @@
   font-size: 13px;
 }
 .frame-tools {
-  position: absolute;
-  top: -14px;
-  right: 4px;
+  position: relative;
   z-index: 9;
-  padding: 2px;
-  gap: 0;
+  width: max-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 8px auto;
+  padding: 3px;
+  gap: 2px;
+  justify-content: flex-end;
+  overflow-x: auto;
   white-space: nowrap;
   line-height: 1.2;
 }

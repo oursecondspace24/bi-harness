@@ -8,6 +8,7 @@ import mimetypes
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +42,7 @@ from bi_harness.agent.sessions import Journal, permission
 from bi_harness.assets.manager import VALID_IMAGE_TAGS, AssetManager
 from bi_harness.context.manager import ContextManager
 from bi_harness.core.errors import HarnessError
-from bi_harness.core.events import GLOBAL_EVENT_BUS, emit_event
+from bi_harness.core.events import GLOBAL_EVENT_BUS, emit_event, take_document_preview
 from bi_harness.core.global_config import (
     get_bih_home,
     list_recent_workspaces,
@@ -313,7 +314,7 @@ def create_app(
 ) -> FastAPI:
     ws = workspace or Workspace()
     effective_token = auth_token if auth_token is not None else os.environ.get("BIH_AUTH_TOKEN", "").strip()
-    app = FastAPI(title="BI Harness Studio", version="3.2.2")
+    app = FastAPI(title="BI Harness Studio", version="3.2.3")
 
     app.include_router(studio.router(ws, initial_folder))
     app.include_router(composer.router(ws))
@@ -362,20 +363,33 @@ def create_app(
         return {"ok": True}
 
     @app.get("/api/events")
-    async def sse_events(request: Request):
+    async def sse_events(request: Request, project_id: str = "", session_id: str = ""):
         queue = GLOBAL_EVENT_BUS.subscribe()
+        connected_at = time.time()
 
         async def event_stream():
+            scoped = bool(project_id and session_id)
+            next_preview = time.monotonic()
+            next_keepalive = next_preview + 20
             try:
                 yield f"data: {json.dumps({'type': 'connected', 'at': utc_now_iso()})}\n\n"
                 while True:
                     if await request.is_disconnected():
                         break
+                    if scoped and time.monotonic() >= next_preview:
+                        next_preview = time.monotonic() + 0.5
+                        preview = await asyncio.to_thread(
+                            take_document_preview, ws, project_id, session_id, connected_at
+                        )
+                        if preview:
+                            yield f"data: {json.dumps(preview)}\n\n"
                     try:
-                        ev = await asyncio.wait_for(queue.get(), timeout=20.0)
+                        ev = await asyncio.wait_for(queue.get(), timeout=0.5 if scoped else 20.0)
                         yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
                     except asyncio.TimeoutError:
-                        yield ": keepalive\n\n"
+                        if time.monotonic() >= next_keepalive:
+                            next_keepalive = time.monotonic() + 20
+                            yield ": keepalive\n\n"
             finally:
                 GLOBAL_EVENT_BUS.unsubscribe(queue)
 

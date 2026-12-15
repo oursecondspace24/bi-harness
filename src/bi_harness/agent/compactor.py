@@ -259,7 +259,7 @@ async def compact_chat_history(
     if persist:
         from bi_harness.agent.sessions import Journal
 
-        Journal(project, session_id).append("checkpoint", {"summary": summary_msg, "count": len(older)})
+        compacted_history = Journal(project, session_id).checkpoint(summary_msg, len(older), history)
 
     after_usage = estimate_context_usage(
         system_prompt,

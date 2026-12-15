@@ -24,6 +24,7 @@ type Source = {
   size_bytes: number;
   snapshot_bytes: number;
   original_bytes?: number;
+  original_available?: boolean;
 };
 type Status = {
   sources: Source[];
@@ -36,6 +37,7 @@ type Status = {
 type Picker = { kind: 'add' | 'file' | 'directory'; source?: Source };
 const size = (n: number) => (n < 1024 ** 2 ? `${Math.ceil(n / 1024)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`);
 const label = (t: Table) => [t.source_schema, t.source_table || t.sheet_name].filter(Boolean).join('.');
+const missingOriginal = (s: Source) => s.mode === 'file' && s.original_available === false;
 const extensions = [
   'duckdb',
   'db',
@@ -317,7 +319,11 @@ export function ExternalDataDialog({
               <section key={s.source_id}>
                 <div className="hs-external-line">
                   <strong title={s.path || s.filename}>{s.filename}</strong>
-                  <small>{s.connected ? '已连接' : s.available ? '使用本地快照' : '待重连'}</small>
+                  {missingOriginal(s) ? (
+                    <b>原文件副本缺失</b>
+                  ) : (
+                    <small>{s.connected ? '已连接' : s.available ? '使用本地快照' : '待重连'}</small>
+                  )}
                 </div>
                 <small>
                   {s.tables.map((t) => (label(t) ? `${label(t)} → ${t.table_name}` : t.table_name)).join('、')}
@@ -342,14 +348,25 @@ export function ExternalDataDialog({
                     重连
                   </button>
                 </div>
-                <small>
-                  {s.mode === 'reference'
-                    ? '仅保存文件名和表结构'
-                    : s.tables.some((t) => !status.embedded.includes(t.table_name))
-                      ? '追加表需要一并导入其他来源，才能离线查看'
-                      : `表快照 ${size(s.snapshot_bytes)}`}
-                  {s.mode === 'file' ? ` · 原文件 ${size(s.original_bytes || 0)}` : ''}
-                </small>
+                {missingOriginal(s) ? (
+                  <div className="hs-external-line" role="alert">
+                    <span>无法打包完整原文件。请{s.connected ? '刷新或重连' : '重连'}源文件。</span>
+                    {s.available && (
+                      <button className="cdx-btn" disabled={busy} onClick={() => void pack('snapshot', s)}>
+                        改用表快照
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <small>
+                    {s.mode === 'reference'
+                      ? '仅保存文件名和表结构'
+                      : s.tables.some((t) => !status.embedded.includes(t.table_name))
+                        ? '追加表需要一并导入其他来源，才能离线查看'
+                        : `表快照 ${size(s.snapshot_bytes)}`}
+                    {s.mode === 'file' && s.original_bytes != null && ` · 原文件 ${size(s.original_bytes)}`}
+                  </small>
+                )}
               </section>
             ))}
             {!!sources.length && (
@@ -368,7 +385,7 @@ export function ExternalDataDialog({
               </div>
             )}
             <div className="hs-external-line">
-              <strong>预计打包大小</strong>
+              <strong>预计打包大小{sources.some(missingOriginal) && '（不含缺失副本）'}</strong>
               <b>{size(total)}</b>
             </div>
             {large && (

@@ -1,4 +1,4 @@
-# BI Harness Studio 3.2.2
+# BI Harness Studio 3.2.3
 
 一个以对话为主的本地项目助手。打开文件夹就能开始工作；需要分析数据时，再创建可编辑、可分享的 BI 看板。桌面版使用 Tauri，浏览器版共用 React 界面和 Python 后端。
 

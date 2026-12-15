@@ -65,3 +65,62 @@ test('external sources: explicit whole-file confirmation and a single request fo
   expect(http.mock.calls[1][0]).toBe('/api/projects/p/documents/d/external/pack');
   expect(JSON.parse(String(http.mock.calls[1][1]?.body))).toEqual({ revision: 'r1', mode: 'snapshot' });
 });
+
+const lostCopy = {
+  ...status.sources[0],
+  mode: 'file',
+  original_available: false,
+  original_bytes: 0,
+  snapshot_bytes: 1024,
+};
+
+test('a missing whole-file copy overrides connected status until refresh restores it', async () => {
+  const state = { ...status, embedded: ['orders'], sources: [lostCopy] };
+  http.mockResolvedValueOnce(ok(state)).mockResolvedValueOnce(
+    ok({
+      ...state,
+      sources: [{ ...lostCopy, original_available: true, original_bytes: 2048 }],
+    }),
+  );
+  render(<ExternalDataDialog board={board} pid="p" close={vi.fn()} onUpdated={vi.fn()} />);
+  expect(await screen.findByText('原文件副本缺失')).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain('刷新或重连');
+  expect(screen.queryByText('已连接')).toBeNull();
+  expect(screen.queryByText(/原文件 0 KB/)).toBeNull();
+  expect(screen.getByText(/不含缺失副本/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+  expect(await screen.findByText(/原文件 2 KB/)).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByText('已连接')).toBeTruthy();
+  expect(http.mock.calls[1][0]).toBe('/api/projects/p/documents/d/external/refresh');
+  expect(JSON.parse(String(http.mock.calls[1][1]?.body))).toEqual({ revision: 'r1', source_ids: ['s1'] });
+});
+
+test('an offline source with a missing copy can switch just that source to its cached snapshot', async () => {
+  const source = { ...lostCopy, connected: false };
+  const state = { ...status, embedded: ['orders'], sources: [source] };
+  http
+    .mockResolvedValueOnce(ok(state))
+    .mockResolvedValueOnce(ok({ ...state, sources: [{ ...source, mode: 'snapshot' }] }));
+  render(<ExternalDataDialog board={board} pid="p" close={vi.fn()} onUpdated={vi.fn()} />);
+  expect((await screen.findByRole('alert')).textContent).toContain('请重连源文件');
+  expect(screen.getByRole('button', { name: '刷新' }).hasAttribute('disabled')).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: '改用表快照' }));
+  expect(await screen.findByText('使用本地快照')).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(http.mock.calls[1][0]).toBe('/api/projects/p/documents/d/external/pack');
+  expect(JSON.parse(String(http.mock.calls[1][1]?.body))).toEqual({
+    revision: 'r1',
+    source_ids: ['s1'],
+    mode: 'snapshot',
+  });
+});
+
+test('when neither copy nor table is available, suggest relinking instead of a snapshot shortcut', async () => {
+  http.mockResolvedValueOnce(ok({ ...status, sources: [{ ...lostCopy, connected: false, available: false }] }));
+  render(<ExternalDataDialog board={board} pid="p" close={vi.fn()} onUpdated={vi.fn()} />);
+  expect(await screen.findByText('原文件副本缺失')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '改用表快照' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '重连' }));
+  expect(screen.getByLabelText('数据路径')).toBeTruthy();
+});

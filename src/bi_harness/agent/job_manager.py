@@ -255,34 +255,35 @@ class AgentJobManager:
 
         job = self._jobs.get(key)
         if job and job.status not in TERMINAL_STATUSES and not job.cancel_requested:
-            runtime_queue = self.queue.setdefault(key, [])
-            if not any(entry[3]["id"] == qid for entry in runtime_queue):
-                for record in journal.view()["queued"]:
-                    if any(entry[3]["id"] == record["id"] for entry in runtime_queue):
-                        continue
-                    item_project = (
-                        documents.document(project, record["document_id"])
-                        if record.get("document_id")
-                        else project
-                    )
-                    item = dict(record)
-                    runtime_queue.append((ws, item_project, sid, item))
-            promoted = journal.promote_queued(qid)
-            self.queue[key] = [entry for entry in runtime_queue if entry[3]["id"] == qid] + [
-                entry for entry in runtime_queue if entry[3]["id"] != qid
-            ]
-            for entry in self.queue[key]:
-                if entry[3]["id"] == qid:
-                    entry[3].pop("paused", None)
+            journal.prioritize_queued(qid)
+            runtime_queue = []
+            for record in journal.view()["queued"]:
+                # Keep already-paused work durable, but don't let unrelated
+                # paused items block dispatch of the item explicitly sent now.
+                direct = record["id"] == qid
+                if record.get("paused") and not direct:
+                    continue
+                item_project = (
+                    documents.document(project, record["document_id"])
+                    if record.get("document_id")
+                    else project
+                )
+                item = dict(record)
+                item.pop("paused", None)
+                if direct:
+                    item["_direct_send"] = True
+                runtime_queue.append((ws, item_project, sid, item))
+            self.queue[key] = runtime_queue
             return {"ok": True, "queued": True, "queue_id": qid, "notice": "当前任务结束后优先发送"}
 
-        promoted = journal.promote_queued(qid)
+        # Leave the durable queue entry (including its paused marker) intact
+        # until start_job has completed all validation and consumes it.
         item_project = (
-            documents.document(project, promoted["document_id"])
-            if promoted.get("document_id")
+            documents.document(project, pending["document_id"])
+            if pending.get("document_id")
             else project
         )
-        item = dict(promoted)
+        item = dict(pending)
         item.pop("paused", None)
         started = self.start_job(
             ws,
@@ -298,6 +299,20 @@ class AgentJobManager:
             subtree_revision=item.get("subtree_revision"),
             frozen_options=item.get("options"),
         )
+        runtime_queue = []
+        for record in journal.view()["queued"]:
+            if record.get("paused"):
+                continue
+            queued_project = (
+                documents.document(project, record["document_id"])
+                if record.get("document_id")
+                else project
+            )
+            runtime_queue.append((ws, queued_project, sid, dict(record)))
+        if runtime_queue:
+            self.queue[key] = runtime_queue
+        else:
+            self.queue.pop(key, None)
         return {"ok": True, "queued": False, "job": started.to_summary()}
 
     def steer(self, ws, project, sid, message, *, file_refs=None, document_id=None):
@@ -307,24 +322,25 @@ class AgentJobManager:
         job = self._jobs.get(self.key(project.project_id, sid))
         if not job:
             raise RevisionConflict("当前任务已结束，请直接发送")
-        if document_id:
-            project = documents.document(project, document_id)
-        elif not project.document_id:
-            bound_document = Journal(project, sid).view()["meta"].get("document_id")
-            if bound_document:
-                project = documents.document(project, bound_document)
-        refs = DirectorySandbox(ws, project).file_references(file_refs)
-        text = message.strip()
-        if refs:
-            text += "\n\n引用文件：" + "、".join(refs)
         with job.steering_lock:
             if (
-                not job.accept_steering
+                job.journal is None
+                or not job.accept_steering
                 or job.status in TERMINAL_STATUSES
                 or job.cancel_requested
             ):
                 raise RevisionConflict("当前任务已结束，请直接发送")
-            Journal(project, sid).append(
+            # The session may have switched boards while the job kept running.
+            # An omitted document targets the job; an explicit unbinding ("")
+            # is a distinct destination, not a request to use the session's board.
+            project = job.journal.project
+            if document_id is not None and document_id != project.document_id:
+                raise RevisionConflict("当前看板与运行任务的看板不同，请切回任务看板或改为排队发送。")
+            refs = DirectorySandbox(ws, project).file_references(file_refs)
+            text = message.strip()
+            if refs:
+                text += "\n\n引用文件：" + "、".join(refs)
+            job.journal.append(
                 "message",
                 {
                     "role": "user",
@@ -362,6 +378,7 @@ class AgentJobManager:
                     revision=item["revision"],
                     subtree_revision=item.get("subtree_revision"),
                     frozen_options=item["options"],
+                    queued_direct=bool(item.get("_direct_send")),
                 )
             except QueueConsumed:
                 self.queue[key].pop(0)
@@ -622,7 +639,8 @@ class AgentJobManager:
                     expected_binding = project.document_id
                     project = documents.document(project, ev["document_id"])
                     documents.selected.set((project.project_id, project.document_id))
-                    job.journal = Journal(project, job.session_id)
+                    with job.steering_lock:
+                        job.journal = Journal(project, job.session_id)
                     ev = {**ev, "adopted": job.journal.adopt_document(expected_binding, project.document_id)}
                     self._broadcast_status(workspace, job)
                 if etype == "status" and ev.get("step"):

@@ -14,7 +14,7 @@ from bi_harness.audit.discover import discover_relationships
 from bi_harness.audit.reconcile import reconcile_metrics
 from bi_harness.context.manager import ContextManager
 from bi_harness.core.errors import HarnessError
-from bi_harness.core.events import emit_event
+from bi_harness.core.events import emit_event, request_document_preview
 from bi_harness.core.global_config import load_global_settings
 from bi_harness.core.state import StateManager
 from bi_harness.core.workspace import Workspace
@@ -46,7 +46,14 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
     ws = workspace or Workspace()
     if not load_global_settings()["mcp_server"]:
         raise HarnessError("MCP Server 已关闭，请在设置中开启")
-    mcp = MCPServer("bi-harness-studio")
+    mcp = MCPServer(
+        "bi-harness-studio",
+        instructions=(
+            "Open existing .bihx dashboards inside BI Harness Studio with document_open, not by unzipping, "
+            "hosting or opening index.html in a browser. Use project_list to select the project, then use the "
+            "returned document_id with document_read and widget_get. Save only when explicitly requested."
+        ),
+    )
     from functools import wraps
 
     def exposed(fn):
@@ -254,12 +261,21 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         return _safe_json(lambda: models.describe(documents.document(ws.get_project(project_id), document_id)))
 
     @exposed
-    def document_open(project_id: str, path: str) -> str:
-        """Open a project-relative .bihx from this project or a mounted directory."""
+    def document_open(project_id: str, path: str, session_id: str | None = None, reveal: bool = True) -> str:
+        """Open an existing .bihx in BI Harness Studio, not a browser. Use a project or mounted path.
+
+        Request a preview in one already open window of this project. Pass session_id to target an
+        active chat, or reveal=false to import without switching. preview_requested is not a display
+        confirmation; if Studio is closed, open the file in BI Harness Studio.
+        """
 
         def run():
             p = ws.get_project(project_id)
-            return documents.open_file(ws, DirectorySandbox(ws, p).resolve_safe_path(path), p)
+            opened = documents.open_file(ws, DirectorySandbox(ws, p).resolve_safe_path(path), p)
+            opened["preview_requested"] = reveal and request_document_preview(
+                ws, p.project_id, opened["document_id"], session_id
+            )
+            return opened
 
         return _safe_json(run)
 

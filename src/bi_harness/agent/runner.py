@@ -798,6 +798,11 @@ for name, desc, props in [
     ),
     ("dataset_schema", "获取本地关系、字段及类型，不返回明细", {}),
     (
+        "document_open",
+        "在 BI Harness 当前会话中打开已有 .bihx 文件并显示看板预览。传入文件路径，不要解压、启动 HTTP 服务或用浏览器打开。",
+        {"path": {"type": "string"}},
+    ),
+    (
         "dashboard_draft",
         "Create an interactive BIHX draft from selected existing relations and validated widget specs. Do not save to disk as a final file.",
         {
@@ -860,6 +865,9 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
             if not project.document_id and project.layout == "folder":
                 return {"datasets": []}
             return {"datasets": documents.schema(project)}
+        if name == "document_open":
+            path = DirectorySandbox(workspace, project).resolve_safe_path(args.get("path", ""))
+            return documents.open_file(workspace, path, project)
         if name == "dashboard_draft":
             title = args.get("title")
             if not isinstance(title, str) or not title.strip() or not isinstance(args.get("widgets"), list):
@@ -1160,6 +1168,8 @@ def _build_approval_preview(
         return label, "、".join(filenames)
     if tool_name == "terminal_run":
         return "运行终端命令（系统用户权限）", str(args.get("command", ""))
+    if tool_name == "document_open":
+        return "在此会话中打开 BIHX 看板预览，不修改原文件", str(args.get("path", ""))
     if tool_name == "fs_write":
         path = str(args.get("path") or "")
         summary = f"写入文件 `{path}`"
@@ -1509,7 +1519,7 @@ async def run_agent_turn_stream(
         return
 
     context_ref = context_window_ref(cfg)
-    system_prompt = build_system_prompt(workspace, project, mode=mode, command_mode=command_mode)
+    turn_instructions = ""
     file_versions.set({})
     widget_versions.set(changes.revisions(PageManager(workspace, project)._load_page_or_none()))
     scope = turn_scope.get() if mode == "patch_widget" else None
@@ -1517,11 +1527,16 @@ async def run_agent_turn_stream(
         skill = user_message.split()[0][1:]
         sm = SkillManager(workspace, project)
         if any(s["name"] == skill for s in sm.list_skills()):
-            system_prompt += "\n" + sm.load_skill(skill)["skill_md"]
+            turn_instructions += "\n" + sm.load_skill(skill)["skill_md"]
     if scope:
-        system_prompt += "\n只可修改引用卡片及其子项，不能移动到范围外。定向修改上下文：" + json.dumps(
+        turn_instructions += "\n只可修改引用卡片及其子项，不能移动到范围外。定向修改上下文：" + json.dumps(
             scope, ensure_ascii=False
         )
+
+    def active_prompt():
+        return build_system_prompt(workspace, project, mode=mode, command_mode=command_mode) + turn_instructions
+
+    system_prompt = active_prompt()
     user_message = _with_paths(user_message, file_refs)
     params = effort_parameters(cfg, effort)
     if effort != "default" and not params:
@@ -1571,6 +1586,7 @@ async def run_agent_turn_stream(
     )
     yield {"type": "context_usage", "usage": usage}
     if usage["should_auto_compact"] and len(working_history) >= 2:
+        history_before_compaction = list(working_history)
         yield {
             "type": "status",
             "step": 0,
@@ -1589,11 +1605,18 @@ async def run_agent_turn_stream(
             persist=False,
             model_ref=context_ref,
         )
-        working_history = comp["compacted_history"]
-        Journal(project, current_session.get()).append(
-            "checkpoint", {"summary": working_history[0], "count": comp["archived_count"]}
+        working_history = Journal(project, current_session.get()).checkpoint(
+            comp["compacted_history"][0],
+            comp["archived_count"],
+            history_before_compaction,
         )
-        usage = comp["usage"]
+        usage = estimate_context_usage(
+            system_prompt,
+            working_history,
+            model_id=cfg.model,
+            model_ref=context_ref,
+            auto_compact_threshold=auto_compact_threshold,
+        )
         yield {
             "type": "context_compacted",
             "auto": True,
@@ -2081,14 +2104,24 @@ async def run_agent_turn_stream(
                             result = await _execute_tool_async(workspace, project, fn, fn_args)
                         finally:
                             current_permission.reset(token)
-                        if fn in ("dashboard_draft", "data_ingest", "view_upsert", "source_materialize") and result.get(
-                            "document_id"
-                        ):
+                        if fn in (
+                            "document_open",
+                            "dashboard_draft",
+                            "data_ingest",
+                            "view_upsert",
+                            "source_materialize",
+                        ) and result.get("document_id"):
                             change_doc = project.document_id != result["document_id"]
                             if change_doc:
+                                if preview_turn is not None:
+                                    preview_turn.close()
+                                    preview_turn = None
                                 project = documents.document(project, result["document_id"])
                                 documents.selected.set((project.project_id, project.document_id))
-                            if change_doc or fn == "dashboard_draft":
+                                system_prompt = active_prompt()
+                                if not is_anthropic:
+                                    messages[0] = {"role": "system", "content": system_prompt}
+                            if change_doc or fn in ("dashboard_draft", "document_open"):
                                 widget_versions.set(
                                     changes.revisions(PageManager(workspace, project)._load_page_or_none())
                                 )

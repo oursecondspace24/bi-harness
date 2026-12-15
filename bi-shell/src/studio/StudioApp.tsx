@@ -635,7 +635,7 @@ export function StudioApp() {
     if (!pid || session === 'new' || session !== overview?.session.session_id) return;
     try {
       await writes.current;
-      if (nav !== switching.current || id === did.current) return;
+      if (nav !== switching.current || session !== sid.current || pid !== currentPid.current) return;
       if ((await loadProjectOverview(pid, true, false, nav, false, {})) && did.current === id) {
         setActiveTabId('bi');
         setWorkspaceTab('bi');
@@ -1003,14 +1003,30 @@ export function StudioApp() {
   }, [selectedProjectId, loadFileTree, loadProjectOverview, handleTriggerOpenFolder]);
 
   // Live SSE hot-reload subscription
+  const visibleSessionId = overview?.session.session_id;
   useEffect(() => {
-    const es = new EventSource(apiUrl('/api/events'));
+    const scope =
+      selectedProjectId && visibleSessionId
+        ? '?' + new URLSearchParams({ project_id: selectedProjectId, session_id: visibleSessionId })
+        : '';
+    const es = new EventSource(apiUrl('/api/events' + scope));
     es.onopen = () => setSseConnected(true);
     es.onerror = () => setSseConnected(false);
     es.onmessage = (msg) => {
       try {
         const ev = JSON.parse(msg.data);
         if (ev.type === 'connected') return;
+        if (ev.type === 'document_open') {
+          // The MCP process requests a switch. Only the currently displayed
+          // session may actually perform it, using the normal pending-edit guard.
+          if (
+            ev.payload?.project_id === currentPid.current &&
+            ev.payload.session_id === sid.current &&
+            ev.payload.document_id
+          )
+            void changeDocument(ev.payload.document_id);
+          return;
+        }
         if (ev.type === 'agent_job_changed') {
           void loadJobs();
           return;
@@ -1045,6 +1061,8 @@ export function StudioApp() {
     return () => es.close();
   }, [
     selectedProjectId,
+    visibleSessionId,
+    changeDocument,
     loadJobs,
     loadProjects,
     loadRecentWorkspaces,

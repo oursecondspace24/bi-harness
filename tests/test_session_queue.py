@@ -43,6 +43,51 @@ def test_queue_has_one_durable_transition(isolated_workspace):
 
 
 @pytest.mark.asyncio
+async def test_steering_uses_job_document_after_session_changes_board(isolated_workspace, monkeypatch):
+    import httpx
+
+    from bi_harness.server import app, harness
+
+    ws = isolated_workspace
+    p = ws.init_project("steer-boards")
+    a, b = [documents.create_draft(ws, p, title, [])["document_id"] for title in ("A", "B")]
+    mgr = AgentJobManager()
+    monkeypatch.setattr(harness, "jobs", mgr)
+    journal = Journal(p, "s")
+    journal.update({"document_id": a})
+    release = asyncio.Event()
+    received = []
+
+    async def run(*args, on_steering, **kwargs):
+        await release.wait()
+        received.extend(await on_steering())
+        yield {"type": "done", "assistant_message": "finished"}
+
+    job = mgr.start_job(ws, p, session_id="s", message="first", runner_fn=run)
+    journal.update({"document_id": b})
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app.create_app(ws)), base_url="http://studio.test"
+        ) as api:
+            url = f"/api/projects/{p.project_id}/sessions/s/steer"
+            for doc in (b, ""):
+                res = await api.post(url, json={"message": "wrong board", "document_id": doc})
+                assert res.status_code == 409
+            assert not job.pending_steering
+            assert (await api.post(url, json={"message": "implicit"})).is_success
+            assert (await api.post(url, json={"message": "explicit", "document_id": a})).is_success
+    finally:
+        release.set()
+        await asyncio.wait_for(job.task, timeout=3)
+    assert received == ["implicit", "explicit"]
+    view = journal.view()
+    assert view["meta"]["document_id"] == b
+    assert [(m["content"], m["document_id"]) for m in view["messages"] if m["role"] == "user"] == [
+        ("first", a), ("implicit", a), ("explicit", a)
+    ]
+
+
+@pytest.mark.asyncio
 async def test_steer_after_final_empty_drain_is_rejected_and_not_lost(isolated_workspace):
     ws = isolated_workspace
     p = ws.init_project("late-steer")

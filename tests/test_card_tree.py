@@ -134,6 +134,42 @@ def test_move_and_invalid_structure_no_partial_writes(cards):
     assert pm.find_widget("inner")["parent_id"] == "outer"
 
 
+@pytest.mark.parametrize("route", ["tree", "reorder"])
+def test_cross_section_move_and_replay_publish_final_order(cards, route):
+    pm = cards
+    pm.insert_widgets(
+        [
+            {"id": key, "type": "text", "title": key, "section": "01"}
+            for key in ("first", "last")
+        ]
+    )
+    original = pm._load_page()["widgets"]
+    cursor = changes.cursor(pm.project)
+
+    def assert_feed_matches_page():
+        nonlocal cursor
+        batch = changes.feed(pm.project, cursor)
+        cursor = batch["cursor"]
+        events = batch["events"]
+        assert {e["widget_id"] for e in events} == {"outer", "inner", "data", "link"}
+        assert all(e["refresh"] == "display" for e in events)
+        assert not any(e.get("order") for e in events[:-1])
+        widgets = pm._load_page()["widgets"]
+        assert events[-1]["order"] == [w["id"] for w in widgets]
+        return widgets
+
+    if route == "tree":
+        operate(pm, "outer", "move", parent_id=section_card_id("01"), index=1)
+    else:
+        changes.move(pm, "outer", "first", changes.get_widget(pm, "outer")["revision"], after=True)
+    moved = assert_feed_matches_page()
+    assert [w["id"] for w in moved if w.get("parent_id") == section_card_id("01")] == ["first", "outer", "last"]
+    changes.replay(pm)
+    assert assert_feed_matches_page() == original
+    changes.replay(pm, redo=True)
+    assert assert_feed_matches_page() == moved
+
+
 def test_http_subtree_revision_and_local_display_update(cards, monkeypatch):
     pm = cards
 

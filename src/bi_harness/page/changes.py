@@ -174,13 +174,14 @@ def log_page(p, old, new, *, history=True, moved=None, group=None):
     if len(after) != len(new.get("widgets", [])):
         raise HarnessError("组件 ID 不能重复")
     changed = [k for k in dict.fromkeys([*before, *after]) if before.get(k) != after.get(k) or k == moved]
-    if not changed and list(before) != list(after):
+    order_changed = list(before) != list(after)
+    if not changed and order_changed:
         if history:
             _remember(db, gid, None, {"order": list(before)}, {"order": list(after)})
         _record(db, {"kind": "layout", "order": list(after)})
     # Removing several non-contiguous entries cannot be replayed one at a time:
     # earlier insertions shift later indices. Store a single sparse delta with order.
-    structural = len(changed) > 1 and list(before) != list(after)
+    structural = len(changed) > 1 and order_changed
     if structural and history and old:
 
         def snapshot(values):
@@ -201,7 +202,10 @@ def log_page(p, old, new, *, history=True, moved=None, group=None):
                 "group_id": gid,
                 "revision": fingerprint(b),
                 "refresh": "data" if data_key(a) != data_key(b) else "display",
-                "order": list(after) if pos and (not structural or key == changed[-1]) else None,
+                # A cross-section move also patches descendants. Publish the
+                # final order once, even if the last delta isn't the moved card
+                # or we're replaying a tree snapshot with no explicit mover.
+                "order": list(after) if order_changed and key == changed[-1] else None,
             },
         )
     if not old or metadata_revision(old) != metadata_revision(new):

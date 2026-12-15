@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { apiFetch } from '../platform/bridge';
 import { clearCanvas, useCanvas } from './canvasStore';
 import type { Session } from './Harness';
@@ -77,7 +77,7 @@ function start(configured = true) {
       Object.assign(session, JSON.parse(String(init.body)));
       return ok(session);
     }
-    if (url.startsWith('/api/projects/demo/overview?')) {
+    if (url.startsWith('/api/projects/demo/overview?') || url.startsWith('/api/projects/demo/documents/b1/overview?')) {
       const sid = new URL(url, 'http://studio.test').searchParams.get('session_id');
       const session = sessions.find((s) => s.session_id === sid) || blank;
       const document_id = session.document_id || '';
@@ -225,6 +225,42 @@ test('closing preview keeps binding and changing sessions restores just their ow
   await screen.findByText('记录 sales');
   expect(useCanvas.getState().documentId).toBe(board.document_id);
   expect(sessionWrites()).toEqual([]);
+});
+
+test('MCP document_open binds the displayed session only and reveals a previously hidden preview', async () => {
+  let publish: (project_id: string, session_id: string) => void;
+  vi.stubGlobal(
+    'EventSource',
+    class {
+      onmessage?: (event: { data: string }) => void;
+      constructor(url: string) {
+        if (url === '/api/events?project_id=demo&session_id=notes') {
+          publish = (project_id, session_id) => {
+            const payload = { project_id, session_id, document_id: board.document_id };
+            this.onmessage?.({ data: JSON.stringify({ type: 'document_open', payload }) });
+          };
+        }
+      }
+      close() {}
+    },
+  );
+  start();
+  fireEvent.click(await screen.findByTitle('口径笔记'));
+  await screen.findByText('记录 notes');
+  await act(async () => {
+    publish('other', 'notes');
+    publish('demo', 'sales');
+  });
+  expect(sessionWrites()).toEqual([]);
+  expect(screen.queryByRole('region', { name: '预览' })).toBeNull();
+  await act(async () => publish('demo', 'notes'));
+  await screen.findByRole('region', { name: '预览' });
+  expect(useCanvas.getState().documentId).toBe(board.document_id);
+  expect(sessionWrites()[0][0]).toBe('/api/projects/demo/sessions/notes');
+  fireEvent.click(screen.getByTitle('关闭预览'));
+  await act(async () => publish('demo', 'notes'));
+  await screen.findByRole('region', { name: '预览' });
+  expect(sessionWrites()).toHaveLength(1);
 });
 
 test('archiving the active session returns to empty chat; restoring it keeps its binding', async () => {

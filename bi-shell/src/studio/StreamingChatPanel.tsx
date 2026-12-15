@@ -1060,7 +1060,14 @@ export function StreamingChatPanel({
       if (deliveryMode === 'steer') {
         await submit(
           path(projectId) + '/sessions/' + sid + '/steer',
-          { message: text, file_refs: fileRefs, document_id: latest.documentId },
+          {
+            message: text,
+            file_refs: fileRefs,
+            document_id:
+              activeJob?.project_id === projectId && (activeJob.session_id || 'default') === sid
+                ? activeJob.document_id
+                : undefined,
+          },
           () => {
             clearSent();
             setCompactNotice('已引导当前任务，补充要求会在下一轮模型交互中应用。');

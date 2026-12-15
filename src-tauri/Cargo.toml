@@ -1,6 +1,6 @@
 [package]
 name = "bi-harness-studio"
-version = "3.2.2"
+version = "3.2.3"
 description = "BI Harness Studio — Project assistant and portable BI dashboards"
 authors = ["BI Harness"]
 edition = "2021"

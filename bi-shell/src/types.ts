@@ -603,6 +603,7 @@ export interface ContextUsage {
 
 export interface AgentJobSummary {
   session_id?: string;
+  document_id?: string;
   source?: string;
   target_widget_id?: string | null;
   partial?: boolean;
