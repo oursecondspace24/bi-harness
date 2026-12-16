@@ -29,6 +29,7 @@ from bi_harness.agent.llm_config import (
 from bi_harness.agent.mcp_client import call_external_mcp_tool, get_cached_mcp_tools
 from bi_harness.agent.prompt_builder import build_system_prompt
 from bi_harness.agent.sessions import Journal, current_permission, current_session
+from bi_harness.agent.tool_history import display_text, terminal_result
 from bi_harness.assets.manager import AssetManager
 from bi_harness.audit.discover import discover_relationships
 from bi_harness.audit.reconcile import reconcile_metrics
@@ -1218,6 +1219,25 @@ async def _execute_tool_async(
         raise
 
 
+def _visible_reasoning(message: dict[str, Any]) -> str:
+    """Read only provider-returned display text. Never serialize signatures or opaque blocks."""
+    for key in ("reasoning_summary", "reasoning_content", "reasoning", "thinking"):
+        value = message.get(key)
+        if isinstance(value, str) and value:
+            return value
+    details = message.get("reasoning_details")
+    if not isinstance(details, list):
+        return ""
+    pieces = []
+    for part in details:
+        if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+            continue
+        field = {"reasoning.summary": "summary", "reasoning.text": "text"}.get(part.get("type"))
+        if field and isinstance(part.get(field), str):
+            pieces.append(part[field])
+    return "".join(pieces)
+
+
 async def _stream_anthropic_step(
     client: httpx.AsyncClient,
     url: str,
@@ -1238,7 +1258,11 @@ async def _stream_anthropic_step(
         if "text/event-stream" not in ctype:
             raw_json = json.loads((await resp.aread()).decode("utf-8"))
             for b in raw_json.get("content") or []:
-                if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "thinking" and (text := _visible_reasoning(b)):
+                    yield {"kind": "reasoning_delta", "delta": text}
+                elif b.get("type") == "text" and b.get("text"):
                     yield {"kind": "text_delta", "delta": str(b["text"])}
             yield {"kind": "step_complete", "blocks": raw_json.get("content") or []}
             return
@@ -1258,8 +1282,10 @@ async def _stream_anthropic_step(
             if etype == "content_block_start":
                 cb = ev.get("content_block") or {}
                 if cb.get("type") in ("thinking", "redacted_thinking"):
-                    # Signed blocks belong only to this API tool loop; never publish them to Studio or the journal.
+                    # Keep the signed block intact for the next tool request, not the transcript.
                     blocks_by_idx[idx] = dict(cb)
+                    if cb["type"] == "thinking" and (text := _visible_reasoning(cb)):
+                        yield {"kind": "reasoning_delta", "delta": text}
                 elif cb.get("type") == "text":
                     blk = {"type": "text", "text": str(cb.get("text") or "")}
                     blocks_by_idx[idx] = blk
@@ -1276,10 +1302,16 @@ async def _stream_anthropic_step(
             elif etype == "content_block_delta":
                 delta = ev.get("delta") or {}
                 dtype = delta.get("type")
+                if blocks_by_idx.get(idx, {}).get("type") == "redacted_thinking":
+                    continue
                 if dtype in ("thinking_delta", "signature_delta") and idx in blocks_by_idx:
                     key = dtype.removesuffix("_delta")
                     blk = blocks_by_idx[idx]
-                    blk[key] = blk.get(key, "") + str(delta.get(key) or "")
+                    value = delta.get(key)
+                    if isinstance(value, str) and value:
+                        blk[key] = blk.get(key, "") + value
+                        if key == "thinking" and blk["type"] == "thinking":
+                            yield {"kind": "reasoning_delta", "delta": value}
                 elif dtype == "text_delta" or (dtype is None and "text" in delta):
                     txt = str(delta.get("text") or "")
                     blk = blocks_by_idx.setdefault(idx, {"type": "text", "text": ""})
@@ -1327,6 +1359,8 @@ async def _stream_openai_step(
         if "text/event-stream" not in ctype:
             raw_json = json.loads((await resp.aread()).decode("utf-8"))
             msg = (raw_json.get("choices") or [{}])[0].get("message") or {}
+            if text := _visible_reasoning(msg):
+                yield {"kind": "reasoning_delta", "delta": text}
             content = str(msg.get("content") or "")
             if content:
                 yield {"kind": "text_delta", "delta": content}
@@ -1347,6 +1381,8 @@ async def _stream_openai_step(
             if not choices:
                 continue
             delta = choices[0].get("delta") or {}
+            if text := _visible_reasoning(delta):
+                yield {"kind": "reasoning_delta", "delta": text}
             if delta.get("content"):
                 chunk = str(delta["content"])
                 text_acc += chunk
@@ -1643,6 +1679,7 @@ async def run_agent_turn_stream(
 
     tool_trace: list[dict[str, Any]] = []
     full_assistant_parts: list[str] = []
+    has_reasoning = False
     consecutive_errors = 0
     is_anthropic = cfg.protocol == "anthropic"
     plan_approved = command_mode != "plan"
@@ -1778,6 +1815,7 @@ async def run_agent_turn_stream(
                 "message": f"{mode_badge}中（模型交互第 {turn_label} 轮 · {cfg.model}）...",
             }
             step_text = ""
+            step_reasoning = False
             pending_tool_calls: list[dict[str, Any]] = []
             raw_assistant_blocks: list[dict[str, Any]] = []
 
@@ -1828,6 +1866,11 @@ async def run_agent_turn_stream(
                             "at": utc_now_iso(),
                         }
                         return
+                    elif chunk["kind"] == "reasoning_delta" and chunk.get("delta"):
+                        # A display-only stream, not assistant content or future chat history.
+                        separator = "\n\n" if has_reasoning and not step_reasoning else ""
+                        yield {"type": "reasoning_delta", "delta": separator + chunk["delta"]}
+                        has_reasoning = step_reasoning = True
                     elif chunk["kind"] == "text_delta":
                         step_text += chunk["delta"]
                         yield {"type": "assistant_delta", "delta": chunk["delta"]}
@@ -1910,12 +1953,14 @@ async def run_agent_turn_stream(
                 fn = tc["name"]
                 fn_args = tc["args"] if isinstance(tc["args"], dict) else {}
                 cat = classify_tool_category(fn)
+                display_args = {"command": display_text(fn_args.get("command"))} if fn == "terminal_run" else fn_args
 
                 yield {
                     "type": "tool_start",
                     "tool": fn,
                     "category": cat,
-                    "args_preview": json.dumps(fn_args, ensure_ascii=False)[:240],
+                    "args_preview": json.dumps(display_args, ensure_ascii=False)[:240],
+                    **(display_args if fn == "terminal_run" else {}),
                 }
 
                 # Special Harness Interactive Tools
@@ -2164,7 +2209,8 @@ async def run_agent_turn_stream(
                         is_err = bool(result.get("error")) or result.get("status") == "error"
 
                 consecutive_errors = consecutive_errors + 1 if (is_err and approved) else 0
-                trace = {"tool": fn, "args": fn_args, "error": is_err, "result_preview": str(result)[:300]}
+                display_result = terminal_result(result) if fn == "terminal_run" else result
+                trace = {"tool": fn, "args": display_args, "error": is_err, "result_preview": str(display_result)[:300]}
                 if tool_image:
                     trace["image_ids"] = [result["images"][0]["asset_id"]]
                 tool_trace.append(trace)
@@ -2175,7 +2221,11 @@ async def run_agent_turn_stream(
                     "tool": fn,
                     "category": cat,
                     "ok": not is_err,
-                    "preview": str(result.get("message") or result.get("status") or str(result))[:260],
+                    "preview": str(display_result.get("message") or display_result.get("status") or display_result)[
+                        :260
+                    ],
+                    **(display_result if fn == "terminal_run" else {}),
+                    **({"image_ids": trace["image_ids"]} if tool_image else {}),
                     "images": result.get("images") or [],
                     "tables": result.get("tables")
                     or (

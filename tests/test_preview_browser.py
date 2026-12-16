@@ -7,6 +7,7 @@ import os
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 import uvicorn
@@ -16,6 +17,10 @@ from bi_harness.assets.manager import AssetManager
 from bi_harness.core.global_config import save_global_settings
 from bi_harness.export.verifier import _find_chrome_binary, _free_port, _wait_cdp_ws_url
 from bi_harness.server.app import create_app
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("BIH_TEST_BROWSER") != "1", reason="Requires local Chrome and a built Studio"
+)
 
 
 class StudioBrowser:
@@ -71,10 +76,17 @@ class StudioBrowser:
     def button(self, title):
         self.click(f"[...document.querySelectorAll('button')].find(b=>b.innerText.trim()==='{title}')")
 
+    def choose(self, option):
+        self.click(
+            f"""document.querySelector('.cdx-composer-box .bih-inline-choice [aria-label="{option}"]')?.closest('label')"""
+        )
+
     def key(self, key, modifiers=0):
         code = {"Enter": 13, "Backspace": 8}[key]
         for event in ("keyDown", "keyUp"):
-            self.call("Input.dispatchKeyEvent", type=event, key=key, code=key, windowsVirtualKeyCode=code, modifiers=modifiers)
+            self.call(
+                "Input.dispatchKeyEvent", type=event, key=key, code=key, windowsVirtualKeyCode=code, modifiers=modifiers
+            )
         # The composer restores the caret on the next frame after accepting or removing a token.
         self.js("new Promise(resolve => requestAnimationFrame(() => resolve(true)))")
 
@@ -97,16 +109,10 @@ def exercise_queue(browser, editor):
     browser.wait(f"{rows}.length === 0 && {editor}.value === '先分析差额\\n按月份统计'")
 
 
-@pytest.mark.skipif(os.environ.get("BIH_TEST_BROWSER") != "1", reason="Requires local Chrome and a built Studio")
-def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, monkeypatch):
+@contextmanager
+def studio_browser(ws, root, *, permission):
     from websockets.sync.client import connect
 
-    ws = isolated_workspace
-    root = tmp_path / "synthetic"
-    root.mkdir()
-    p = ws.open_folder(root, initialize=True)
-    for source, number in [("actual", 1234), ("goal", 1357)]:
-        (root / f"{source}.csv").write_text(f"region,sales\nEast,{number}\n")
     llm_config.save_provider(
         {
             "name": "Offline test",
@@ -116,7 +122,144 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
             "base_url": "http://127.0.0.1:1/v1",
         }
     )
-    save_global_settings({"default_permission_mode": "full"})
+    save_global_settings({"default_permission_mode": permission})
+    app = create_app(ws, initial_folder=str(root), auth_token="")
+    port = _free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", timeout_graceful_shutdown=1)
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    proc = None
+    try:
+        until = time.monotonic() + 4
+        while not server.started and time.monotonic() < until:
+            time.sleep(0.02)
+        assert server.started
+        cdp = _free_port()
+        proc = subprocess.Popen(
+            [
+                _find_chrome_binary(),
+                "--headless=new",
+                "--no-first-run",
+                "--disable-background-networking",
+                "--disable-extensions",
+                "--use-mock-keychain",
+                "--window-size=1550,1010",
+                f"--user-data-dir={root.parent}/profile",
+                f"--remote-debugging-port={cdp}",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with connect(_wait_cdp_ws_url(cdp), max_size=None) as socket:
+            browser = StudioBrowser(socket)
+            browser.call("Page.navigate", url=f"http://127.0.0.1:{port}/")
+            yield browser
+    finally:
+        if proc:
+            proc.terminate()
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        server.should_exit = True
+        thread.join(4)
+
+
+def tool_step(index, calls):
+    return {
+        "kind": "step_complete",
+        "content": "",
+        "tool_calls": [
+            {
+                "type": "function",
+                "id": f"{index}-{i}",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+            for i, (name, args) in enumerate(calls)
+        ],
+    }
+
+
+def test_inline_questions_approvals_and_turn_history(isolated_workspace, tmp_path, monkeypatch):
+    root = tmp_path / "trace"
+    root.mkdir()
+    isolated_workspace.open_folder(root, initialize=True)
+    commands = ["echo report", "exit 7", "echo skipped"]
+    calls = [
+        ("ask_user_choice", {"question": "按什么维度分析？", "options": ["地区", "月份"], "allow_multi": True}),
+        *(("terminal_run", {"command": cmd}) for cmd in commands),
+    ]
+
+    async def respond(_client, _url, _headers, payload):
+        if payload["messages"][-1]["role"] == "user":
+            yield {"kind": "reasoning_delta", "delta": "先确认分析维度。"}
+            yield tool_step(0, calls)
+        else:
+            yield {"kind": "text_delta", "delta": "已完成检查。"}
+            yield {"kind": "step_complete", "tool_calls": []}
+
+    monkeypatch.setattr(runner, "_stream_openai_step", respond)
+    with studio_browser(isolated_workspace, root, permission="strict") as browser:
+        editor = "document.querySelector('textarea.cdx-composer-input')"
+        inline = "document.querySelector('.cdx-composer-box .bih-inline-choice')"
+        browser.click(editor)
+        browser.call("Input.insertText", text="/grill-me 销售分析")
+        browser.key("Enter")
+        browser.wait(f"{inline}?.innerText.includes('按什么维度分析？')")
+        assert browser.js(f"!{editor} && !{inline}.closest('[role=dialog]')")
+        assert browser.js(
+            "document.querySelector('.cdx-msg-live .bih-reasoning[open]')?.innerText.includes('先确认分析维度。')"
+        )
+        browser.choose("地区")
+        browser.choose("月份")
+        browser.button("提交并继续")
+        for cmd, decision in zip(commands, ["允许一次", "允许一次", "拒绝"], strict=True):
+            browser.wait(f"{inline}?.querySelector('pre')?.textContent === '{cmd}'")
+            assert browser.js(f"!{inline}.closest('[role=dialog]') && !{inline}.querySelector('input:checked')")
+            browser.choose(decision)
+            browser.button("确认选择")
+
+        # Switch away and return: the checks below must be served from durable history, not the SSE buffer.
+        done = "document.querySelector('.cdx-msg-assistant:not(.cdx-msg-live)')?.innerText.includes('已完成检查。')"
+        browser.wait(done)
+        browser.button("新聊天")
+        browser.wait(f"{editor} && !document.querySelector('.cdx-msg-assistant')")
+        browser.click("document.querySelector('.hs-session .hs-row-main')")
+        browser.wait(done)
+        browser.click("document.querySelector('.bih-reasoning summary')")
+        browser.wait("document.querySelector('.bih-reasoning[open]')?.innerText.includes('先确认分析维度。')")
+        assert browser.js("document.querySelector('.bih-question').textContent") == "按什么维度分析？"
+        assert browser.js("document.querySelector('.bih-answered div').textContent") == "地区 · 月份"
+        assert browser.js("[...document.querySelectorAll('.bih-command')].map(el=>el.textContent)") == commands
+        ok, failed, rejected = browser.js(
+            """[...document.querySelectorAll('[data-tool="terminal_run"] .bih-activity-head')].map(el=>el.innerText)"""
+        )
+        assert "成功" in ok and "退出码 0" in ok
+        assert "失败" in failed and "退出码 7" in failed
+        assert "已拒绝" in rejected and "退出码" not in rejected
+        browser.click("document.querySelector('.bih-output summary')")
+        browser.wait("document.querySelector('.bih-output[open] pre')?.innerText.trim() === 'report'")
+
+        ring = "document.querySelector('.cdx-ctx-ring-btn')"
+        browser.click(ring)
+        assert not browser.js(f"{ring}.textContent.trim()")
+        browser.wait("document.querySelector('.bih-context-info [role=meter]')?.getAttribute('aria-valuenow')")
+        assert "手动压缩" in browser.js("document.querySelector('.bih-context-info').innerText")
+        browser.click("""document.querySelector('.bih-context-info [aria-label="关闭详情"]')""")
+        assert not browser.js("performance.getEntriesByType('resource').some(r=>r.name.includes('/chat/compact'))")
+
+
+def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, monkeypatch):
+    ws = isolated_workspace
+    root = tmp_path / "synthetic"
+    root.mkdir()
+    p = ws.open_folder(root, initialize=True)
+    for source, number in [("actual", 1234), ("goal", 1357)]:
+        (root / f"{source}.csv").write_text(f"region,sales\nEast,{number}\n")
     trusted = threading.Event()
     turns = []
     screenshots = []
@@ -174,53 +317,11 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
             yield {"kind": "text_delta", "delta": "Preview complete"}
             yield {"kind": "step_complete", "content": "Preview complete", "tool_calls": []}
         else:
-            yield {
-                "kind": "step_complete",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "type": "function",
-                        "id": f"{index}-{i}",
-                        "function": {"name": name, "arguments": json.dumps(args)},
-                    }
-                    for i, (name, args) in enumerate(calls[index])
-                ],
-            }
+            yield tool_step(index, calls[index])
 
     monkeypatch.setattr(runner, "_stream_openai_step", respond)
-    app = create_app(ws, initial_folder=str(root), auth_token="")
-    port = _free_port()
-    server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", timeout_graceful_shutdown=1)
-    )
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    proc = None
-    try:
-        until = time.monotonic() + 4
-        while not server.started and time.monotonic() < until:
-            time.sleep(0.02)
-        assert server.started
-        cdp = _free_port()
-        proc = subprocess.Popen(
-            [
-                _find_chrome_binary(),
-                "--headless=new",
-                "--no-first-run",
-                "--disable-background-networking",
-                "--disable-extensions",
-                "--use-mock-keychain",
-                "--window-size=1550,1010",
-                f"--user-data-dir={tmp_path}/profile",
-                f"--remote-debugging-port={cdp}",
-                "about:blank",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        with connect(_wait_cdp_ws_url(cdp), max_size=None) as socket:
-            browser = StudioBrowser(socket)
-            browser.call("Page.navigate", url=f"http://127.0.0.1:{port}/")
+    with studio_browser(ws, root, permission="full") as browser:
+        try:
             editor = "document.querySelector('textarea.cdx-composer-input')"
             browser.click(editor)
             browser.call("Input.insertText", text="请对比销售额 /pl")
@@ -241,7 +342,8 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
             browser.key("Enter")
             browser.wait("!!document.querySelector('.bih-html-pending')")
             assert "actual.csv" in turns[0] and "/plan" not in turns[0]
-            browser.button("仅允许本轮预览")
+            browser.choose("仅允许本轮预览")
+            browser.button("确认选择")
             until = time.monotonic() + 6
             while len(turns) < 2 and time.monotonic() < until:
                 time.sleep(0.03)
@@ -275,7 +377,9 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
             assert browser.js(f"{title}.textContent") == "Two tables"
             browser.click(title, hold=0.65)
             browser.click("""document.querySelector('[data-widget-id="__bih_hero"] [data-card-reference-action]')""")
-            browser.wait("""document.querySelector('.mention-tag[title="解除引用"]')?.innerText.includes('Two tables')""")
+            browser.wait(
+                """document.querySelector('.mention-tag[title="解除引用"]')?.innerText.includes('Two tables')"""
+            )
             browser.click("""document.querySelector('.mention-tag[title="解除引用"]')""")
             browser.button("编辑布局")
             browser.click("""document.querySelector('[data-widget-id="parent"] > .bih-widget-title')""")
@@ -296,6 +400,8 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
                 """document.querySelector('.cdx-attach-bar [aria-label="移除附件 parent"] img')?.naturalWidth"""
             )
             assert width == 2 * browser.js("""document.querySelector('[data-widget-id="parent"]').offsetWidth""")
+        finally:
+            trusted.set()
         assets = AssetManager(ws, p).list_assets()
         assert len(assets) == 3 and len(turns) == 4
         journal = next((p.runtime_dir / "sessions").glob("*/events.jsonl")).read_text()
@@ -308,14 +414,3 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
         assert queue_events[0]["turn_id"] == queue_events[4]["turn_id"]
         assert all(item["asset_id"] in journal for item in assets[1:]) and "iVBORw0KGgo" not in journal
         assert assets[0]["asset_id"] not in journal  # Manual attachment is a draft, pending explicit Send.
-    finally:
-        trusted.set()
-        if proc:
-            proc.terminate()
-            try:
-                proc.wait(3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        server.should_exit = True
-        thread.join(4)

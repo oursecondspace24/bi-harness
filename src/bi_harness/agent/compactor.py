@@ -56,7 +56,15 @@ def estimate_history_tokens(history: list[dict[str, Any]] | None) -> int:
         tcalls = item.get("tool_calls")
         if tcalls:
             try:
-                total += estimate_tokens(json.dumps(tcalls, ensure_ascii=False))
+                # Studio receipts include output, prompts and decisions for display only.
+                # Count actual API tool requests in full, not a duplicate display transcript.
+                calls = [
+                    {k: call[k] for k in ("tool", "error", "image_ids") if k in call}
+                    if isinstance(call, dict) and "tool" in call and "args" not in call
+                    else call
+                    for call in tcalls
+                ]
+                total += estimate_tokens(json.dumps(calls, ensure_ascii=False))
             except Exception:
                 pass
         total += 12  # role + structural framing overhead

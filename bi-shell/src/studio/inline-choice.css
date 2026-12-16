@@ -1,0 +1,145 @@
+/* Part of the normal composer, not a floating panel. Keep the actions reachable
+   even if the question, command or options span several screens. */
+.bih-inline-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(54vh, 460px);
+  min-width: 0;
+  color: var(--ui-fg);
+  overflow-wrap: anywhere;
+}
+.bih-choice-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border-radius: 8px;
+  padding: 2px;
+}
+.bih-choice-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 0 4px;
+}
+.bih-choice-heading strong {
+  flex: 1;
+  font-size: 1.05em;
+  font-weight: 600;
+  white-space: pre-wrap;
+}
+.bih-inline-choice small,
+.bih-choice-body p {
+  color: var(--ui-muted);
+  font-size: var(--hs-sm);
+}
+.bih-choice-body p {
+  margin: 4px 4px 0;
+  white-space: pre-wrap;
+}
+.bih-inline-choice pre {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--ui-fg) 5%, transparent);
+  font-family: var(--bih-font-mono, monospace);
+  max-height: min(17vh, 10em);
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.bih-choice-list {
+  display: grid;
+  gap: 3px;
+  margin-top: 8px;
+}
+.bih-choice-list label {
+  display: flex;
+  cursor: pointer;
+  border-radius: 9px;
+  padding: 7px 9px;
+}
+.bih-choice-list label:hover {
+  background: color-mix(in srgb, var(--ui-fg) 5%, transparent);
+}
+.bih-choice-list label[data-selected='true'] {
+  background: var(--ui-tint);
+}
+.bih-choice-list label span {
+  flex: 1;
+  white-space: pre-wrap;
+}
+.bih-choice-list small {
+  display: block;
+  margin-top: 1px;
+}
+.bih-choice-list kbd {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  color: var(--ui-muted);
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+  font: 500 11px var(--bih-font-mono, monospace);
+}
+.bih-inline-choice textarea {
+  flex: none;
+  box-sizing: border-box;
+  field-sizing: content;
+  min-width: 0;
+  min-height: 36px;
+  max-height: min(12vh, 90px);
+  overflow: auto;
+  resize: none;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  padding: 7px 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: 9px;
+}
+.bih-inline-choice textarea::placeholder {
+  color: var(--ui-muted);
+}
+.bih-choice-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.bih-choice-actions button {
+  font-size: var(--hs-sm, 13px);
+  line-height: 1.4;
+  font-weight: 500;
+  padding: 7px 12px;
+  color: var(--ui-muted);
+  border: 0;
+  background: transparent;
+  border-radius: 18px;
+}
+.bih-choice-actions .bih-choice-clear {
+  margin-right: auto;
+}
+.bih-choice-actions button:hover:not(:disabled) {
+  background: var(--ui-tint);
+  color: var(--ui-fg);
+}
+.bih-choice-actions button:last-child {
+  color: var(--ui-bg);
+  background: var(--ui-fg);
+}
+.bih-choice-actions button:last-child:hover:not(:disabled) {
+  color: var(--ui-bg);
+  background: color-mix(in srgb, var(--ui-fg) 82%, var(--ui-bg));
+}
+@container (max-width: 380px) {
+  .bih-choice-actions button {
+    padding-inline: 8px;
+  }
+  .bih-choice-list label {
+    padding-inline: 6px;
+  }
+}

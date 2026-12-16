@@ -264,20 +264,31 @@ class Journal:
         """Recheck stale overview snapshots under the same lock as the terminal write."""
         if not turn_ids:
             return
+        from bi_harness.agent.tool_history import tool_history
+
         with self._lock() as write:
             requested = set(turn_ids)
-            for tid in self._projection()["unfinished"]:
-                if tid in requested:
-                    write(
-                        "message",
-                        {
-                            "role": "assistant",
-                            "content": "任务因应用退出而中断，未自动重试。",
-                            "status": "interrupted",
-                            "at": utc_now_iso(),
-                        },
-                        tid,
-                    )
+            receipts = {tid: [] for tid in self._projection()["unfinished"] if tid in requested}
+            if not receipts:
+                return
+            # Only a crashed turn needs this additional pass. Do not replay
+            # commands, reissue approvals or mutate an already-finalized turn.
+            for event in self.events():
+                if event["type"] == "activity" and event["turn_id"] in receipts:
+                    receipts[event["turn_id"]].append(event["data"])
+            for tid, activity in receipts.items():
+                write(
+                    "message",
+                    {
+                        "role": "assistant",
+                        "job_id": tid,
+                        "content": "任务因应用退出而中断，未自动重试。",
+                        "status": "interrupted",
+                        "tool_calls": tool_history(activity, [], "interrupted"),
+                        "at": utc_now_iso(),
+                    },
+                    tid,
+                )
 
     def adopt_document(self, previous, document_id):
         """Only move the binding if the user has not selected another board in the meantime."""

@@ -301,6 +301,47 @@ async def test_auto_compaction_delivers_prompt_and_concurrent_steer_once_without
 
 
 @pytest.mark.asyncio
+async def test_large_tool_result_triggers_default_compaction_and_continues_without_replay(
+    isolated_workspace, monkeypatch
+):
+    from bi_harness.core.global_config import save_model_context_window
+
+    ws = isolated_workspace
+    synthetic_provider(ws)
+    p = ws.init_project("auto-compact-tool")
+    save_model_context_window("manual::gpt-5.2", 16_000)
+    monkeypatch.setattr(runner, "build_system_prompt", lambda *a, **kw: "test")
+    requests, tools = [], []
+
+    async def large_result(_ws, _p, tool, _args):
+        tools.append(tool)
+        return {"output": "报" * 12_000, "exit_code": 0}
+
+    def respond(req):
+        body = json.loads(req.content)
+        requests.append(body)
+        if not body.get("stream"):
+            # The local fallback should preserve the goal even if the summary service is unavailable.
+            return httpx.Response(503)
+        if len(requests) == 1:
+            call = {"id": "cmd", "function": {"name": "terminal_run", "arguments": '{"command":"echo report"}'}}
+            return httpx.Response(200, json={"choices": [{"message": {"tool_calls": [call]}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "已核对"}}]})
+
+    monkeypatch.setattr(runner, "_execute_tool_async", large_result)
+    mock_http(monkeypatch, respond)
+    job = AgentJobManager().start_job(ws, p, message="核对月度报表", permission_mode="full")
+    await job.task
+    assert job.status == "done" and tools == ["terminal_run"]
+    [compaction] = [ev for ev in job.events if ev["type"] == "context_compacted"]
+    assert compaction["auto"] and compaction["during_job"]
+    assert compaction["before_tokens"] >= 12_000 > compaction["after_tokens"]
+    assert [bool(body.get("stream")) for body in requests] == [True, False, True]
+    assert "核对月度报表" in requests[-1]["messages"][-1]["content"]
+    assert Journal(p).history()[-1]["tool_calls"][0]["exit_code"] == 0
+
+
+@pytest.mark.asyncio
 async def test_runner_compacts_context_during_an_unbounded_job(isolated_workspace, monkeypatch):
     ws = isolated_workspace
     synthetic_provider(ws)
@@ -373,7 +414,7 @@ async def test_agent_jobs_have_no_fixed_model_interaction_budget(isolated_worksp
 
 
 @pytest.mark.asyncio
-async def test_anthropic_opaque_blocks_remain_in_single_tool_loop(isolated_workspace, monkeypatch):
+async def test_anthropic_shares_only_display_text_not_opaque_blocks(isolated_workspace, monkeypatch):
     ws = isolated_workspace
     synthetic_provider(ws, "claude-opus-4-6", "anthropic")
     p = ws.init_project("tool")
@@ -393,9 +434,15 @@ async def test_anthropic_opaque_blocks_remain_in_single_tool_loop(isolated_works
         {
             "type": "content_block_start",
             "index": 1,
-            "content_block": {"type": "tool_use", "id": "test", "name": "schema_list", "input": {}},
+            "content_block": {"type": "redacted_thinking", "data": "opaque-value"},
         },
         {"type": "content_block_stop", "index": 1},
+        {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {"type": "tool_use", "id": "test", "name": "schema_list", "input": {}},
+        },
+        {"type": "content_block_stop", "index": 2},
     ]
 
     def respond(req):
@@ -412,15 +459,78 @@ async def test_anthropic_opaque_blocks_remain_in_single_tool_loop(isolated_works
             "thinking": "synthetic-marker",
             "signature": "synthetic-signature",
         }
-        return httpx.Response(200, json={"content": [{"type": "text", "text": "done"}]})
+        assert body["messages"][-2]["content"][1] == {"type": "redacted_thinking", "data": "opaque-value"}
+        return httpx.Response(
+            200,
+            json={
+                "content": [
+                    {"type": "thinking", "thinking": "second step", "signature": "more-opaque-data"},
+                    {"type": "redacted_thinking", "data": "opaque-value", "thinking": "not-visible"},
+                    {"type": "text", "text": "done"},
+                ]
+            },
+        )
 
     mock_http(monkeypatch, respond)
     mgr = AgentJobManager()
     job = mgr.start_job(ws, p, message="hello", effort="high")
     await job.task
     assert job.status == "done" and job.events[-1]["assistant_message"] == "done"
+    visible = "synthetic-marker\n\nsecond step"
+    assert "".join(ev["delta"] for ev in job.events if ev["type"] == "reasoning_delta") == visible
+    assert Journal(p).view()["messages"][-1]["reasoning_summary"] == visible
     for output in [str(job.events), Journal(p).path.read_text()]:
-        assert "synthetic-marker" not in output and "synthetic-signature" not in output
+        for hidden in ("synthetic-signature", "opaque-value", "not-visible", "more-opaque-data"):
+            assert hidden not in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_returned_reasoning_is_visible_but_not_part_of_future_prompts(isolated_workspace, monkeypatch, stream):
+    ws = isolated_workspace
+    p = ws.init_project("visible")
+    synthetic_provider(ws)
+    calls = []
+
+    def respond(req):
+        calls.append(json.loads(req.content)["messages"])
+        if len(calls) > 1:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "next"}}]})
+        if stream:
+            chunks = [
+                {"reasoning_content": "检查"},
+                {"reasoning": "粒度"},
+                {"reasoning_details": [{"type": "reasoning.encrypted", "data": "opaque-marker"}]},
+                {"reasoning_summary": "。", "reasoning_content": "duplicate", "content": "结果"},
+            ]
+            data = "".join("data: " + json.dumps({"choices": [{"delta": d}]}) + "\n\n" for d in chunks)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=data + "data: [DONE]\n\n")
+        msg = {
+            "reasoning_details": [
+                {"type": "reasoning.summary", "summary": "检查粒度。", "signature": "opaque-marker"},
+                {"type": "reasoning.encrypted", "data": "opaque-marker"},
+            ],
+            "content": "结果",
+        }
+        return httpx.Response(200, json={"choices": [{"message": msg}]})
+
+    mock_http(monkeypatch, respond)
+    mgr = AgentJobManager()
+    job = mgr.start_job(ws, p, message="分析")
+    await job.task
+    assert job.status == "done"
+    replay = [event async for event in mgr.subscribe(p.project_id)]
+    assert "".join(e["delta"] for e in replay if e["type"] == "reasoning_delta") == "检查粒度。"
+    log = Journal(p)
+    msg = log.view()["messages"][-1]
+    assert msg["content"] == "结果" and msg["reasoning_summary"] == "检查粒度。"
+    assert "opaque-marker" not in str(replay) + log.path.read_text("utf8")
+    assert not any(e["data"].get("type") == "reasoning_delta" for e in log.events() if e["type"] == "activity")
+    job2 = mgr.start_job(ws, p, message="继续")
+    await job2.task
+    assert job2.status == "done" and calls[-1][-2] == {"role": "assistant", "content": "结果"}
+    assert "检查粒度。" not in str(calls[-1])
+    assert "reasoning_summary" not in Journal(p).view()["messages"][-1]
 
 
 def test_mentions_primary_and_mounted_roots(isolated_workspace, tmp_path):

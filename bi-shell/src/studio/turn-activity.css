@@ -1,0 +1,131 @@
+.bih-reasoning,
+.bih-activity {
+  color: var(--ui-muted);
+  font-size: 13px;
+  line-height: 1.55;
+  margin-block: 4px 10px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.bih-reasoning summary,
+.bih-activity summary {
+  cursor: pointer;
+  width: fit-content;
+  font-size: 12px;
+}
+.bih-reasoning summary:hover,
+.bih-activity summary:hover {
+  color: var(--ui-fg);
+}
+.bih-reasoning summary {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  list-style-position: inside;
+}
+.bih-reasoning:not([open]) summary::after {
+  margin-left: 10px;
+  content: attr(data-preview);
+}
+.bih-reasoning > div {
+  margin-top: 6px;
+  padding-inline: 12px 4px;
+  white-space: pre-wrap;
+  border-inline-start: 2px solid var(--ui-border);
+}
+.bih-activity-row {
+  padding-block: 5px;
+  min-width: 0;
+}
+.bih-activity-row + .bih-activity-row {
+  border-top: 1px solid var(--ui-border);
+}
+.bih-activity-head {
+  display: flex;
+  gap: 2px 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.bih-activity-head strong {
+  color: var(--ui-fg);
+  font-weight: 550;
+}
+.bih-activity-head [data-tone]::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 2px;
+  margin-inline-end: 5px;
+}
+.bih-activity-head [data-tone='ok']::before {
+  background: #20a476;
+}
+.bih-activity-head [data-tone='error']::before {
+  background: #e25b50;
+}
+.bih-activity-row img {
+  max-width: 100%;
+  max-height: 150px;
+  border-radius: 8px;
+}
+.bih-activity pre {
+  padding: 8px 10px;
+  border-radius: 8px;
+  color: var(--ui-fg);
+  background: var(--ui-tint);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  max-height: 240px;
+  overflow: auto;
+  margin: 5px 0;
+}
+.bih-activity .bih-command {
+  border-inline-start: 2px solid var(--ui-border);
+}
+.bih-activity .bih-command code {
+  color: inherit;
+  background: transparent;
+  padding: 0;
+  white-space: inherit;
+}
+.bih-activity .bih-question {
+  margin-top: 4px;
+  white-space: pre-wrap;
+  color: var(--ui-fg);
+}
+.bih-answered {
+  display: flex;
+  gap: 10px;
+  padding-block: 4px;
+}
+.bih-answered span {
+  flex-shrink: 0;
+}
+.bih-answered div {
+  color: var(--ui-fg);
+  font-weight: 500;
+  white-space: pre-wrap;
+}
+.bih-activity ol {
+  margin-block: 5px;
+  padding-inline-start: 22px;
+}
+.bih-plan-card {
+  display: grid;
+  gap: 5px;
+  margin: 6px 4px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.bih-plan-card :is(ol, ul) {
+  margin: 0;
+  padding-left: 20px;
+}

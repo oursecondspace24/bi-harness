@@ -93,7 +93,6 @@ def test_document_roundtrip_and_index(isolated_workspace, tmp_path, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_legacy_orchestration_settings_are_ignored(isolated_workspace, monkeypatch):
-    from bi_harness.agent import runner
     from bi_harness.agent.llm_config import save_llm_settings
 
     ws = isolated_workspace

@@ -18,6 +18,7 @@ from bi_harness.agent.sessions import (
     current_session,
     permission,
 )
+from bi_harness.agent.tool_history import display_text, recovery_fields, tool_history
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.events import emit_event
 from bi_harness.core.state import StateManager
@@ -135,7 +136,14 @@ class AgentJob:
             "at": ev.get("at") or utc_now_iso(),
         }
         stamped["session_id"] = self.session_id
-        if self.journal and ev.get("type") not in {"assistant_delta", "context_usage", "status", "done", "cancelled"}:
+        if self.journal and ev.get("type") not in {
+            "assistant_delta",
+            "reasoning_delta",
+            "context_usage",
+            "status",
+            "done",
+            "cancelled",
+        }:
             fields = (
                 "type",
                 "tool",
@@ -143,7 +151,6 @@ class AgentJob:
                 "category",
                 "prompt_id",
                 "kind",
-                "answer",
                 "decision",
                 "state",
                 "model",
@@ -151,7 +158,9 @@ class AgentJob:
                 "message",
                 "effort",
             )
-            self.journal.append("activity", {k: ev[k] for k in fields if k in ev}, self.job_id)
+            activity = {k: ev[k] for k in fields if k in ev}
+            activity.update(recovery_fields(ev))
+            self.journal.append("activity", activity, self.job_id)
         self.events.append(stamped)
         self.changed.set()
         return stamped
@@ -556,14 +565,6 @@ class AgentJobManager:
                 self._broadcast_status(workspace, job)
             if job.cancel_requested:
                 raise asyncio.CancelledError()
-            job.push_event(
-                {
-                    "type": "user_prompt_resolved",
-                    "prompt_id": pid,
-                    "kind": kind,
-                    "answer": prompt.answer or {},
-                }
-            )
             return prompt.answer or {}
 
         async def _on_steering(*, final: bool = False) -> list[str]:
@@ -679,6 +680,16 @@ class AgentJobManager:
                 job.status = "error"
                 final_msg += f" 检查变更失败：{exc}"
             try:
+                final_tools = tool_history(job.events, final_tools, job.status)
+                # Append once per turn, including stopped turns. Deltas remain replayable via SSE.
+                # Mask after joining: a credential and even its key can span several chunks.
+                summary = display_text(
+                    "".join(
+                        e["delta"]
+                        for e in job.events
+                        if e.get("type") == "reasoning_delta" and isinstance(e.get("delta"), str)
+                    ).strip()
+                )
                 job.journal.append(
                     "message",
                     {
@@ -688,9 +699,8 @@ class AgentJobManager:
                         "document_id": project.document_id,
                         "target_widget_id": job.target_widget_id,
                         "content": final_msg,
-                        "tool_calls": [
-                            {k: t[k] for k in ("tool", "error", "image_ids") if k in t} for t in final_tools
-                        ],
+                        **({"reasoning_summary": summary} if summary else {}),
+                        "tool_calls": final_tools,
                         "status": job.status,
                         "command_mode": job.command_mode,
                         "goal_checklist": job.goal_checklist or None,
@@ -749,13 +759,19 @@ class AgentJobManager:
         answer: dict[str, Any],
     ) -> dict[str, Any]:
         job = self._jobs.get(self.key(project_id, session_id))
-        if not job or not job.pending_prompt or job.pending_prompt.event.is_set():
+        if not job or job.cancel_requested or not job.pending_prompt or job.pending_prompt.event.is_set():
             return {"ok": False, "error": "当前没有等待回复的交互卡片。"}
-        if prompt_id and job.pending_prompt.prompt_id != prompt_id:
+        prompt = job.pending_prompt
+        if prompt_id and prompt.prompt_id != prompt_id:
             return {"ok": False, "error": f"Prompt ID mismatch ({prompt_id})."}
-        job.pending_prompt.answer = answer
-        job.pending_prompt.event.set()
-        return {"ok": True, "prompt_id": job.pending_prompt.prompt_id}
+        # Persist acceptance before waking the runner. A stop in the same
+        # event-loop tick can cancel the waiter before it gets to resume.
+        job.push_event(
+            {"type": "user_prompt_resolved", "prompt_id": prompt.prompt_id, "kind": prompt.kind, "answer": answer}
+        )
+        prompt.answer = answer
+        prompt.event.set()
+        return {"ok": True, "prompt_id": prompt.prompt_id}
 
     def cancel_job(self, project_id: str, session_id="default", job_id=None) -> dict[str, Any]:
         job = self._jobs.get(self.key(project_id, session_id))

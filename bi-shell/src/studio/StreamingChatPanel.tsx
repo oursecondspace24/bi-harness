@@ -12,7 +12,18 @@ import {
   IconLayoutGrid,
   IconFilePlus,
 } from '../components/Icons';
-import { AnchoredPanel, Checkbox, Dialog, Dropdown, Radio } from '../components/ui';
+import { AnchoredPanel, Dropdown } from '../components/ui';
+import { ContextRing } from './ContextRing';
+import { InlineChoice, type GrillPromptView } from './InlineChoice';
+import {
+  PlanDetails,
+  planFromEvent,
+  Reasoning,
+  ToolFeed,
+  updateTools,
+  type PlanData,
+  type ToolRecord,
+} from './TurnActivity';
 import { ComposerPicker, modelLabel, type ModelChoice } from './ComposerPicker';
 import './composer.css';
 import { authorizePreview, runPreview, endPreview, usePreviewChat, type Attachment } from './PreviewBridge';
@@ -20,16 +31,6 @@ import { authorizePreview, runPreview, endPreview, usePreviewChat, type Attachme
 import { draftRefs, Message, useMentions } from './AgentExtras';
 import { modes, type Mode, type Session, type HarnessOverview } from './Harness';
 import { path, request, restore, setCanvas, useCanvas } from './canvasStore';
-interface ToolStepView {
-  tool: string;
-  category: string;
-  status: 'running' | 'waiting_approval' | 'ok' | 'error';
-  argsPreview?: string;
-  resultPreview?: string;
-  images?: Array<{ asset_id: string; filename: string; url: string }>;
-  tables?: Array<{ title: string; columns: string[]; rows: Array<Record<string, unknown>>; row_count: number }>;
-}
-
 interface ApprovalRequestView {
   approval_id: string;
   tool_name: string;
@@ -39,21 +40,34 @@ interface ApprovalRequestView {
   args?: Parameters<typeof authorizePreview>[1];
 }
 
-interface GrillPromptView {
-  prompt_id: string;
-  question: string;
-  options: string[];
-  allow_multi?: boolean;
-  context_note?: string;
-}
+type ComposerChoice = GrillPromptView &
+  ({ kind: 'grill' } | { kind: 'plan'; plan: PlanData } | { kind: 'approval'; request: ApprovalRequestView });
 
-interface PlanPromptView {
-  prompt_id: string;
-  title: string;
-  summary?: string;
-  steps: string[];
-  affected_files?: string[];
-  verification_items?: string[];
+function approvalOptions(choice: ComposerChoice, canReveal: boolean) {
+  if (choice.kind === 'grill') return;
+  if (choice.kind === 'plan') {
+    return {
+      detail: <PlanDetails plan={choice.plan} />,
+      decisions: [
+        { value: 'approve', label: '批准并执行' },
+        { value: 'adjust', label: '调整计划' },
+      ],
+      noteLabel: '计划反馈',
+    };
+  }
+  const approval = choice.request;
+  const preview = approval.category === 'preview';
+  const label = preview ? (canReveal ? '打开看板并仅允许本轮预览' : '仅允许本轮预览') : '允许一次';
+  const decisions: Array<{ value: string; label: string; hint?: string }> = [{ value: 'allow_once', label }];
+  if (!preview && !['skill_install', 'external_pack'].includes(approval.tool_name)) {
+    const hint =
+      approval.category === 'exec'
+        ? '本会话后续的终端、Python、SQL 等执行操作可免审批'
+        : '本会话后续同类操作可直接执行';
+    decisions.push({ value: 'allow_category_session', label: '本会话同类放行', hint });
+  }
+  decisions.push({ value: 'reject', label: '拒绝' });
+  return { detail: approval.diff_preview, decisions };
 }
 
 type GoalItems = NonNullable<AgentJobSummary['goal_checklist']>;
@@ -66,7 +80,7 @@ interface BtwCardView {
   loading?: boolean;
 }
 
-interface ChatMsg {
+export interface ChatMsg {
   job_id?: string;
   document_id?: string;
   target_widget_id?: string;
@@ -78,7 +92,8 @@ interface ChatMsg {
   goal_checklist?: GoalItems | null;
   image_ids?: string[];
   file_refs?: string[];
-  tool_calls?: Array<{ tool: string; error?: boolean; result_preview?: string; image_ids?: string[] }>;
+  tool_calls?: ToolRecord[];
+  reasoning_summary?: string;
   at?: string;
 }
 
@@ -234,81 +249,6 @@ function GoalChecklist({ items, live = false }: { items: GoalItems; live?: boole
   );
 }
 
-function ContextRing({
-  usage,
-  model,
-  busy,
-  onCompactClick,
-}: {
-  usage: ContextUsage | null;
-  model?: ComposerModel;
-  busy: boolean;
-  onCompactClick: () => void;
-}) {
-  // Draft model choices are local until the first send. The token estimate is
-  // shared across models, but the capacity in the last overview may be stale.
-  const selectedWindow = model?.id !== usage?.model_ref ? model?.contextWindow : undefined;
-  const capacity = selectedWindow || usage?.max_tokens || 0;
-  const pct = Math.max(
-    0,
-    Math.min(100, usage && selectedWindow ? (usage.used_tokens / selectedWindow) * 100 : usage?.usage_pct ?? 0),
-  );
-  const compactTokens = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n.toLocaleString());
-  const source = selectedWindow
-    ? model?.contextWindowConfigured ? 'override' : model?.contextWindowAdvertised ? 'provider' : 'estimate'
-    : usage?.max_tokens_source ?? 'estimate';
-  const estimated = source === 'estimate';
-  const windowLabel = estimated ? '窗口容量按模型名称估算' : source === 'provider' ? '窗口容量由服务商提供' : '窗口容量为手动配置';
-  const prefix = estimated ? '≈' : '';
-  const visibleUsage = usage
-    ? `${Math.round(pct)}% · ${prefix}${compactTokens(usage.used_tokens)}/${compactTokens(capacity)}`
-    : capacity
-      ? `上下文 · ${prefix}${compactTokens(capacity)}`
-      : '上下文';
-  const pendingLabel = capacity
-    ? `上下文窗口：${estimated ? '约 ' : ''}${capacity.toLocaleString()} tokens，使用量尚未计算；点击压缩`
-    : '上下文窗口占比尚未计算；点击压缩';
-  const r = 7;
-  const c = 2 * Math.PI * r;
-  const dash = c - (pct / 100) * c;
-  const strokeColor = pct >= 75 ? '#c2410c' : pct >= 50 ? '#b45309' : '#52525b';
-  const titleText = usage
-    ? `上下文占用约 ${pct.toFixed(1)}%（${usage.used_tokens.toLocaleString()} / ${capacity.toLocaleString()} tokens；${windowLabel}，使用量为估算 · 满 ${usage.auto_compact_threshold}% 自动压缩）。点击立即 /compact`
-    : pendingLabel;
-
-  return (
-    <button
-      type="button"
-      className="cdx-ctx-ring-btn"
-      title={titleText}
-      aria-label={
-        usage
-          ? `上下文窗口：约占用 ${pct.toFixed(0)}%，${usage.used_tokens.toLocaleString()} / ${capacity.toLocaleString()} tokens，${windowLabel}；点击压缩`
-          : pendingLabel
-      }
-      disabled={busy}
-      onClick={onCompactClick}
-    >
-      <svg width="18" height="18" viewBox="0 0 18 18">
-        <circle cx="9" cy="9" r={r} fill="none" stroke="#e4e4e7" strokeWidth="2.2" />
-        <circle
-          cx="9"
-          cy="9"
-          r={r}
-          fill="none"
-          stroke={strokeColor}
-          strokeWidth="2.2"
-          strokeDasharray={c}
-          strokeDashoffset={dash}
-          strokeLinecap="round"
-          transform="rotate(-90 9 9)"
-        />
-      </svg>
-      <span className="cdx-ctx-label">{visibleUsage}</span>
-    </button>
-  );
-}
-
 export function StreamingChatPanel({
   skills = [],
   contextBar,
@@ -366,8 +306,7 @@ export function StreamingChatPanel({
       setSendMode(mode);
     };
     const onStorage = (event: StorageEvent) => {
-      if (event.key === 'bih:default-send-mode')
-        setSendMode(event.newValue === 'queue' ? 'queue' : 'steer');
+      if (event.key === 'bih:default-send-mode') setSendMode(event.newValue === 'queue' ? 'queue' : 'steer');
     };
     window.addEventListener(sendModeChangedEvent, onModeChanged);
     window.addEventListener('storage', onStorage);
@@ -418,15 +357,14 @@ export function StreamingChatPanel({
   const [streaming, setStreaming] = useState(false);
   const [statusLine, setStatusLine] = useState<string | null>(null);
   const [liveAssistantText, setLiveAssistantText] = useState('');
-  const [liveTools, setLiveTools] = useState<ToolStepView[]>([]);
-  const [pendingApproval, setPendingApproval] = useState<ApprovalRequestView | null>(null);
-  const [rejectFeedback, setRejectFeedback] = useState('');
-  const [pendingGrill, setPendingGrill] = useState<GrillPromptView | null>(null);
-  const [grillCustomText, setGrillCustomText] = useState('');
-  const [grillMultiSel, setGrillMultiSel] = useState<string[]>([]);
-  const [grillSubmitting, setGrillSubmitting] = useState(false);
-  const [pendingPlan, setPendingPlan] = useState<PlanPromptView | null>(null);
-  const [planFeedback, setPlanFeedback] = useState('');
+  const [liveTools, setLiveTools] = useState<ToolRecord[]>([]);
+  const [reasoning, setReasoning] = useState('');
+  const [choice, setChoice] = useState<ComposerChoice | null>(null);
+  // An HTTP acknowledgement can arrive after SSE has already opened the next prompt.
+  const clearChoice = useCallback((id: string) => {
+    setChoice((current) => (current?.prompt_id === id ? null : current));
+  }, []);
+  const [answering, setAnswering] = useState(false);
   const [goalItems, setGoalItems] = useState<GoalItems>([]);
   const [btwCards, setBtwCards] = useState<BtwCardView[]>([]);
   const [liveUsage, setLiveUsage] = useState<ContextUsage | null>(contextUsage);
@@ -598,7 +536,7 @@ export function StreamingChatPanel({
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [chatHistory, liveAssistantText, liveTools, pendingApproval, pendingGrill, pendingPlan, goalItems, btwCards]);
+  }, [chatHistory, liveAssistantText, reasoning, liveTools, choice, goalItems, btwCards]);
 
   // Detach cleanly when switching workbenches (NEVER cancels backend job!)
   useEffect(() => {
@@ -609,9 +547,8 @@ export function StreamingChatPanel({
     setStatusLine(null);
     setLiveAssistantText('');
     setLiveTools([]);
-    setPendingApproval(null);
-    setPendingGrill(null);
-    setPendingPlan(null);
+    setReasoning('');
+    setChoice(null);
     setGoalItems([]);
     setLiveCanvasBadge(null);
     setCompactNotice(null);
@@ -631,9 +568,8 @@ export function StreamingChatPanel({
         seq.current = 0;
         setLiveAssistantText('');
         setLiveTools([]);
-        setPendingApproval(null);
-        setPendingGrill(null);
-        setPendingPlan(null);
+        setReasoning('');
+        setChoice(null);
         setGoalItems(activeJob?.job_id === jobId ? activeJob.goal_checklist || [] : []);
         setStatusLine('正在同步后台任务…');
       }
@@ -646,9 +582,17 @@ export function StreamingChatPanel({
             signal: ctrl.signal,
           },
         );
+        if (ctrl.signal.aborted) return;
         if (resp.status === 409) {
+          endPreview(jobId);
           ended.current = jobId;
           setStreaming(false);
+          setChoice(null);
+          setStatusLine(null);
+          setLiveAssistantText('');
+          setLiveTools([]);
+          setReasoning('');
+          setGoalItems([]);
           live.current.onTurnFinished();
           return;
         }
@@ -690,7 +634,24 @@ export function StreamingChatPanel({
               if (ev.adopted !== false) live.current.onBoard?.(String(ev.document_id));
               continue;
             }
-            if (et === 'status') {
+            if (
+              [
+                'tool_start',
+                'tool_result',
+                'approval_required',
+                'approval_resolved',
+                'grill_question',
+                'plan_approval',
+                'plan_card',
+                'user_prompt_resolved',
+              ].includes(et)
+            ) {
+              setLiveTools((prev) => updateTools(prev, ev));
+            }
+            if (et === 'reasoning_delta') {
+              const text = typeof ev.delta === 'string' ? ev.delta : '';
+              setReasoning((prev) => prev + text);
+            } else if (et === 'status') {
               setStatusLine(String(ev.message || ''));
             } else if (et === 'effort_fallback') {
               setCompactNotice(String(ev.message));
@@ -701,51 +662,37 @@ export function StreamingChatPanel({
             } else if (et === 'assistant_delta') {
               setLiveAssistantText((prev) => prev + String(ev.delta || ''));
             } else if (et === 'tool_start') {
-              setLiveTools((prev) => [
-                ...prev,
-                {
-                  tool: String(ev.tool || ''),
-                  category: String(ev.category || 'read'),
-                  status: 'running',
-                  argsPreview: String(ev.args_preview || ''),
-                },
-              ]);
+              if (ev.tool === 'terminal_run') setStatusLine('准备执行命令…');
             } else if (et === 'approval_required') {
               const apr = ev.approval as ApprovalRequestView;
-              setPendingApproval(apr);
-              setStatusLine(`等待审批：${apr.summary}`);
-              setLiveTools((prev) =>
-                prev.map((t, i) => (i === prev.length - 1 ? { ...t, status: 'waiting_approval' } : t)),
-              );
+              setChoice({
+                kind: 'approval',
+                prompt_id: apr.approval_id,
+                question: apr.summary,
+                options: [],
+                request: apr,
+              });
+              setStatusLine('等待你的审批…');
             } else if (et === 'approval_resolved') {
-              setPendingApproval(null);
-              setStatusLine('审批完成，继续执行...');
+              clearChoice(String(ev.approval_id));
+              setStatusLine(ev.decision === 'reject' ? '已拒绝操作。' : '审批完成，继续执行…');
             } else if (et === 'grill_question') {
-              setPendingGrill({
+              setChoice({
+                kind: 'grill',
                 prompt_id: String(ev.prompt_id || ''),
                 question: String(ev.question || ''),
                 options: Array.isArray(ev.options) ? ev.options.map(String) : [],
                 allow_multi: Boolean(ev.allow_multi),
                 context_note: String(ev.context_note || ''),
               });
-              setGrillCustomText('');
-              setGrillMultiSel([]);
-              setStatusLine('等待你的选项确认 (/grill-me)...');
+              setStatusLine('等待你的回答…');
             } else if (et === 'plan_approval' || et === 'plan_card') {
-              setPendingPlan({
-                prompt_id: String(ev.prompt_id || ''),
-                title: String(ev.title || '实施计划'),
-                summary: String(ev.summary || ''),
-                steps: Array.isArray(ev.steps) ? ev.steps.map(String) : [],
-                affected_files: Array.isArray(ev.affected_files) ? ev.affected_files.map(String) : [],
-                verification_items: Array.isArray(ev.verification_items) ? ev.verification_items.map(String) : [],
-              });
-              setPlanFeedback('');
-              setStatusLine('计划已生成，等待你批准执行 (/plan)...');
+              const plan = planFromEvent(ev);
+              setChoice({ kind: 'plan', prompt_id: String(ev.prompt_id), question: plan.title, options: [], plan });
+              setStatusLine('等待确认实施计划…');
             } else if (et === 'user_prompt_resolved') {
-              setPendingGrill(null);
-              setPendingPlan(null);
-              setStatusLine('收到回复，继续执行...');
+              clearChoice(String(ev.prompt_id));
+              setStatusLine('收到回复，继续执行…');
             } else if (et === 'steering_applied') {
               setStatusLine('已应用补充要求，继续执行…');
             } else if (et === 'steering_deferred') {
@@ -753,20 +700,7 @@ export function StreamingChatPanel({
             } else if (et === 'goal_checklist') {
               if (Array.isArray(ev.items)) setGoalItems(ev.items);
             } else if (et === 'tool_result') {
-              const ok = Boolean(ev.ok);
-              setLiveTools((prev) =>
-                prev.map((t, i) =>
-                  i === prev.length - 1
-                    ? {
-                        ...t,
-                        status: ok ? 'ok' : 'error',
-                        resultPreview: String(ev.preview || ''),
-                        images: (ev.images as ToolStepView['images']) || [],
-                        tables: (ev.tables as ToolStepView['tables']) || [],
-                      }
-                    : t,
-                ),
-              );
+              setStatusLine(null);
             } else if (et === 'canvas_refresh') {
               const targets = (ev.targets as string[]) || [];
               const toolName = String(ev.tool || '');
@@ -777,11 +711,9 @@ export function StreamingChatPanel({
               setStatusLine(null);
               ended.current = jobId;
               setStreaming(false);
-              setPendingApproval(null);
-              setPendingGrill(null);
-              setPendingPlan(null);
-              setLiveAssistantText('');
-              setLiveTools([]);
+              setChoice(null);
+              setLiveAssistantText(String(ev.assistant_message || ''));
+              setLiveTools(Array.isArray(ev.tool_calls) ? ev.tool_calls : []);
               attachedJobIdRef.current = null;
               live.current.onTurnFinished();
               return;
@@ -802,7 +734,7 @@ export function StreamingChatPanel({
         }
       }
     },
-    [activeJob, onLiveCanvasRefresh, onTurnFinished, sid],
+    [activeJob, clearChoice, onLiveCanvasRefresh, sid],
   );
 
   // Auto re-attach if switching back to a workbench with a running background job!
@@ -858,12 +790,15 @@ export function StreamingChatPanel({
     () => new Set(slashChoices.map((choice) => choice.cmd.toLowerCase())),
     [slashChoices],
   );
-  const isSlashCommandAllowedAt = useCallback((cmd: string, start: number) => {
-    const normalized = cmd.toLowerCase();
-    if (!knownSlashCommands.has(normalized) || followsUriScheme(input.slice(0, start))) return false;
-    if (INLINE_SLASH_COMMANDS.has(normalized)) return true;
-    return !input.slice(0, start).trim();
-  }, [input, knownSlashCommands]);
+  const isSlashCommandAllowedAt = useCallback(
+    (cmd: string, start: number) => {
+      const normalized = cmd.toLowerCase();
+      if (!knownSlashCommands.has(normalized) || followsUriScheme(input.slice(0, start))) return false;
+      if (INLINE_SLASH_COMMANDS.has(normalized)) return true;
+      return !input.slice(0, start).trim();
+    },
+    [input, knownSlashCommands],
+  );
   const commandTokens = useMemo(() => {
     const tokens: Array<{ cmd: string; start: number }> = [];
     const pattern = /(^|[\s([{,，:：;；!?！？])(\/[a-z\d_-]+)(?=$|[\s)\]},.!?:;，：；！？])/gi;
@@ -1216,8 +1151,7 @@ export function StreamingChatPanel({
       setStatusLine('正在停止…'),
     );
   };
-  const handleResolveApproval = async (decision: string) => {
-    if (!pendingApproval) return;
+  const handleResolveApproval = async (pendingApproval: ApprovalRequestView, decision: string, feedback = '') => {
     const id = pendingApproval.approval_id;
     if (pendingApproval.category === 'preview' && decision === 'allow_once') {
       if (posting.current || !pendingApproval.args) return;
@@ -1230,8 +1164,7 @@ export function StreamingChatPanel({
           if (!alive.current) return;
         }
         await authorizePreview(id, pendingApproval.args);
-        setPendingApproval((p) => (p?.approval_id === id ? null : p));
-        setRejectFeedback('');
+        clearChoice(id);
       } catch (error) {
         setCompactNotice(String(error));
       } finally {
@@ -1239,41 +1172,33 @@ export function StreamingChatPanel({
       }
       return;
     }
-    return submit(`/api/approvals/${encodeURIComponent(id)}`, { decision, feedback: rejectFeedback.trim() }, () => {
-      setPendingApproval((p) => (p?.approval_id === id ? null : p));
-      setRejectFeedback('');
-    });
-  };
-  const hasGrillAnswer = !!grillCustomText.trim() || grillMultiSel.length > 0;
-  const handleSubmitGrill = () => {
-    if (!pendingGrill || grillSubmitting || !hasGrillAnswer) return;
-    const selected = pendingGrill.allow_multi ? grillMultiSel : grillMultiSel[0] || grillCustomText.trim();
-    const prompt_id = pendingGrill.prompt_id;
-    setGrillSubmitting(true);
     return submit(
-      root + '/answer?' + sessionQuery,
-      { prompt_id, answer: { selected, custom: grillCustomText.trim() || undefined } },
-      () => setPendingGrill((p) => (p?.prompt_id === prompt_id ? null : p)),
-    ).finally(() => setGrillSubmitting(false));
-  };
-  const handleCancelGrill = () => {
-    if (!pendingGrill || grillSubmitting) return;
-    const prompt_id = pendingGrill.prompt_id;
-    setGrillSubmitting(true);
-    return submit(
-      root + '/answer?' + sessionQuery,
-      { prompt_id, answer: { cancelled: true, text: '用户取消了需求确认。' } },
-      () => setPendingGrill((p) => (p?.prompt_id === prompt_id ? null : p)),
-    ).finally(() => setGrillSubmitting(false));
-  };
-  const handleSubmitPlan = (approved: boolean) => {
-    if (!pendingPlan) return;
-    const prompt_id = pendingPlan.prompt_id;
-    return submit(
-      root + '/answer?' + sessionQuery,
-      { prompt_id, answer: { approved, note: planFeedback.trim() } },
-      () => setPendingPlan((p) => (p?.prompt_id === prompt_id ? null : p)),
+      `/api/approvals/${encodeURIComponent(id)}`,
+      { decision, feedback: decision === 'reject' ? feedback.trim() : '' },
+      () => clearChoice(id),
     );
+  };
+  const handleChoice = async (answer?: { selected: string | string[]; custom?: string }) => {
+    if (!choice || answering || posting.current) return;
+    setCompactNotice(null);
+    setAnswering(true);
+    try {
+      if (!answer && choice.kind !== 'grill') {
+        await handleCancelJob();
+      } else if (choice.kind === 'approval') {
+        if (typeof answer?.selected === 'string')
+          await handleResolveApproval(choice.request, answer.selected, answer.custom);
+      } else {
+        const { prompt_id } = choice;
+        const reply =
+          choice.kind === 'plan'
+            ? { approved: answer?.selected === 'approve', note: answer?.custom || '' }
+            : (answer ?? { cancelled: true, text: '用户取消了需求确认。' });
+        await submit(root + '/answer?' + sessionQuery, { prompt_id, answer: reply }, () => clearChoice(prompt_id));
+      }
+    } finally {
+      setAnswering(false);
+    }
   };
 
   async function chooseModel(id: string) {
@@ -1293,89 +1218,20 @@ export function StreamingChatPanel({
     else onQuickSwitchModel(id);
   }
 
-  // A chat refresh can arrive before the stream's final event. Only one copy
-  // of the checklist should be visible during the handoff to saved history.
-  const showLiveGoals =
-    goalItems.length > 0 && !chatHistory.some((m) => m.job_id === lastJob.current && m.goal_checklist?.length);
+  // The final SSE frame and saved history can arrive in either order. Keep the
+  // result visible during the handoff without showing the same turn twice.
+  const savedTurn = chatHistory.some((m) => m.role === 'assistant' && m.job_id === lastJob.current);
+  const showLiveTurn = !savedTurn && (streaming || !!liveAssistantText || !!reasoning || liveTools.length > 0);
+  useEffect(() => {
+    if (!savedTurn || streaming) return;
+    setLiveAssistantText('');
+    setLiveTools([]);
+    setReasoning('');
+    setGoalItems([]);
+  }, [savedTurn, streaming]);
 
   return (
     <div className="cdx-agent-panel" aria-label="会话与任务">
-      <Dialog
-        open={!!pendingGrill}
-        title="/grill-me · 需求确认"
-        onClose={handleCancelGrill}
-        busy={grillSubmitting}
-        footer={
-          pendingGrill && (
-            <div className="grill-dialog-actions">
-              <button type="button" className="cdx-btn" disabled={grillSubmitting} onClick={handleCancelGrill}>
-                取消本轮
-              </button>
-              <button
-                type="button"
-                className="cdx-btn cdx-btn-dark"
-                disabled={grillSubmitting || !hasGrillAnswer}
-                onClick={() => void handleSubmitGrill()}
-              >
-                {grillSubmitting ? '提交中…' : '提交并继续'}
-              </button>
-            </div>
-          )
-        }
-      >
-        {pendingGrill && (
-          <div className="grill-dialog-body">
-            {pendingGrill.context_note && <p className="grill-context">{pendingGrill.context_note}</p>}
-            <p className="grill-question">{pendingGrill.question}</p>
-            <div className="grill-options">
-              {pendingGrill.options.map((option, index) => {
-                const checked = grillMultiSel.includes(option);
-                return (
-                  <label className={`grill-option ${checked ? 'selected' : ''}`} key={`${index}:${option}`}>
-                    {pendingGrill.allow_multi ? (
-                      <Checkbox
-                        checked={checked}
-                        disabled={grillSubmitting}
-                        onChange={(e) =>
-                          setGrillMultiSel((prev) =>
-                            e.target.checked ? [...prev, option] : prev.filter((item) => item !== option),
-                          )
-                        }
-                      />
-                    ) : (
-                      <Radio
-                        name={`grill-${pendingGrill.prompt_id}`}
-                        checked={checked}
-                        disabled={grillSubmitting}
-                        onChange={() => setGrillMultiSel([option])}
-                      />
-                    )}
-                    <span>{option}</span>
-                  </label>
-                );
-              })}
-            </div>
-            <label className="grill-custom">
-              <span>补充说明（可选）</span>
-              <textarea
-                className="cdx-input"
-                rows={3}
-                disabled={grillSubmitting}
-                placeholder="补充你的口径或选择其他答案"
-                value={grillCustomText}
-                onChange={(e) => setGrillCustomText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                    e.preventDefault();
-                    void handleSubmitGrill();
-                  }
-                }}
-              />
-            </label>
-          </div>
-        )}
-      </Dialog>
       {liveCanvasBadge && <div className="cdx-sync-banner">{liveCanvasBadge}</div>}
       {compactNotice && (
         <div className="cdx-sync-banner" style={{ justifyContent: 'space-between' }}>
@@ -1386,7 +1242,7 @@ export function StreamingChatPanel({
         </div>
       )}
 
-      {showLiveGoals && <GoalChecklist key={lastJob.current} items={goalItems} live />}
+      {!savedTurn && goalItems.length > 0 && <GoalChecklist key={lastJob.current} items={goalItems} live />}
 
       {/* Floating Isolated /btw Side Answer Cards */}
       {btwCards.length > 0 && (
@@ -1423,7 +1279,7 @@ export function StreamingChatPanel({
 
       {/* Scrollable Conversation History (ONLY this inner feed scrolls!) */}
       <div className="cdx-chat-scroll" ref={scrollRef}>
-        {chatHistory.length === 0 && !streaming && (
+        {chatHistory.length === 0 && !showLiveTurn && (
           <div className="cdx-chat-welcome">
             <h2>今天想完成什么？</h2>
             <div>
@@ -1477,6 +1333,8 @@ export function StreamingChatPanel({
                   @ {ref}
                 </span>
               ))}
+              {m.reasoning_summary && <Reasoning text={m.reasoning_summary} />}
+              {!!m.tool_calls?.length && <ToolFeed tools={m.tool_calls} />}
               {[...(m.image_ids || []), ...(m.tool_calls || []).flatMap((t) => t.image_ids || [])].map((id) => (
                 <img
                   key={id}
@@ -1493,185 +1351,17 @@ export function StreamingChatPanel({
                   撤销本轮画布修改
                 </button>
               )}
-              {m.tool_calls && m.tool_calls.length > 0 && (
-                <div className="cdx-tool-pills">
-                  {m.tool_calls.map((tc, ti) => (
-                    <span key={ti} className={`cdx-tool-pill ${tc.error ? 'err' : ''}`}>
-                      {tc.error ? '✗' : '✓'} {tc.tool}
-                    </span>
-                  ))}
-                </div>
-              )}
             </div>
           );
         })}
 
         {/* Active Live Streaming Turn */}
-        {streaming && (
+        {showLiveTurn && (
           <div className="cdx-msg cdx-msg-assistant cdx-msg-live">
             {statusLine && <div className="cdx-live-status">{statusLine}</div>}
 
-            {liveTools.length > 0 && (
-              <details open className="tool-feed">
-                <summary>执行过程 · {liveTools.length}</summary>
-                {liveTools.map((t, i) => (
-                  <div key={i} className="cdx-tool-step">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px' }}>
-                      <strong>
-                        {t.status === 'running'
-                          ? '⋯'
-                          : t.status === 'waiting_approval'
-                            ? '!'
-                            : t.status === 'ok'
-                              ? '✓'
-                              : '✗'}{' '}
-                        {t.tool}
-                      </strong>
-                      <span style={{ color: '#71717a' }}>{t.category}</span>
-                    </div>
-                    {t.tables?.map((table, idx) => (
-                      <details key={idx}>
-                        <summary>
-                          {table.title} · {table.row_count} 行
-                        </summary>
-                        <div style={{ overflow: 'auto' }}>
-                          <table>
-                            <thead>
-                              <tr>
-                                {table.columns.map((c) => (
-                                  <th key={c}>{c}</th>
-                                ))}
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {table.rows.slice(0, 20).map((r, i) => (
-                                <tr key={i}>
-                                  {table.columns.map((c) => (
-                                    <td key={c}>{String(r[c] ?? '—')}</td>
-                                  ))}
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </details>
-                    ))}
-                    {t.resultPreview && <div className="cdx-tool-preview">{t.resultPreview}</div>}
-                    {t.images && t.images.length > 0 && (
-                      <div style={{ display: 'flex', gap: '6px', marginTop: '6px', flexWrap: 'wrap' }}>
-                        {t.images.map((im) => (
-                          <img
-                            key={im.asset_id}
-                            src={apiUrl(im.url)}
-                            alt={im.filename}
-                            style={{
-                              maxWidth: '100%',
-                              maxHeight: '150px',
-                              borderRadius: '8px',
-                              border: '1px solid #e4e4e7',
-                            }}
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </details>
-            )}
-
-            {/* HITL Tool Approval Card */}
-            {pendingApproval && (
-              <div className="cdx-interactive-card warn">
-                <div style={{ fontWeight: 600, fontSize: '12px', color: '#9a3412' }}>
-                  待审批 · {pendingApproval.summary}
-                </div>
-                {pendingApproval.diff_preview && <pre className="cdx-diff-pre">{pendingApproval.diff_preview}</pre>}
-                <input
-                  type="text"
-                  className="cdx-input"
-                  style={{ fontSize: '11.5px', padding: '5px 8px' }}
-                  placeholder="可选：若拒绝，写明修改意见"
-                  value={rejectFeedback}
-                  onChange={(e) => setRejectFeedback(e.target.value)}
-                />
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="cdx-btn cdx-btn-dark cdx-btn-sm"
-                    onClick={() => void handleResolveApproval('allow_once')}
-                  >
-                    {pendingApproval.category === 'preview'
-                      ? onRevealPreview
-                        ? '打开看板并仅允许本轮预览'
-                        : '仅允许本轮预览'
-                      : '允许一次'}
-                  </button>
-                  {!['skill_install', 'external_pack'].includes(pendingApproval.tool_name) &&
-                    pendingApproval.category !== 'preview' && (
-                      <button
-                        type="button"
-                        className="cdx-btn cdx-btn-sm"
-                        onClick={() => void handleResolveApproval('allow_category_session')}
-                      >
-                        本会话同类放行
-                      </button>
-                    )}
-                  <button
-                    type="button"
-                    className="cdx-btn cdx-btn-sm"
-                    onClick={() => void handleResolveApproval('reject')}
-                  >
-                    拒绝
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Interactive /plan Approval Gate Card */}
-            {pendingPlan && (
-              <section className="cdx-interactive-card bih-plan-card" aria-label="实施计划">
-                <small>/plan 实施计划 · 待批准</small>
-                <strong>{pendingPlan.title}</strong>
-                {pendingPlan.summary && <div>{pendingPlan.summary}</div>}
-                <ol aria-label="实施步骤">
-                  {pendingPlan.steps.map((s, i) => (
-                    <li key={i}>{s}</li>
-                  ))}
-                </ol>
-                {!!pendingPlan.affected_files?.length && <small>涉及文件：{pendingPlan.affected_files.join('、')}</small>}
-                {!!pendingPlan.verification_items?.length && (
-                  <>
-                    <strong>验证项</strong>
-                    <ul aria-label="验证项">
-                      {pendingPlan.verification_items.map((item, index) => (
-                        <li key={index}>{item}</li>
-                      ))}
-                    </ul>
-                  </>
-                )}
-                <input
-                  type="text"
-                  className="cdx-input"
-                  aria-label="计划反馈"
-                  placeholder="可选：补充要求或修改意见"
-                  value={planFeedback}
-                  onChange={(e) => setPlanFeedback(e.target.value)}
-                />
-                <div style={{ display: 'flex', gap: '6px' }}>
-                  <button
-                    type="button"
-                    className="cdx-btn cdx-btn-dark cdx-btn-sm"
-                    onClick={() => void handleSubmitPlan(true)}
-                  >
-                    批准并执行
-                  </button>
-                  <button type="button" className="cdx-btn cdx-btn-sm" onClick={() => void handleSubmitPlan(false)}>
-                    调整计划
-                  </button>
-                </div>
-              </section>
-            )}
-
+            {reasoning && <Reasoning text={reasoning} live={streaming} />}
+            {liveTools.length > 0 && <ToolFeed tools={liveTools} live={streaming} />}
             <div className="cdx-msg-body">{liveAssistantText}</div>
           </div>
         )}
@@ -1719,8 +1409,8 @@ export function StreamingChatPanel({
         </div>
       )}
       <div className="cdx-composer-wrap bih-composer" ref={composerRef}>
-        {popup}
-        {slashMenuOpen && (
+        {!choice && popup}
+        {!choice && slashMenuOpen && (
           <AnchoredPanel
             anchor={composerRef}
             close={() => setSlashDismissed(true)}
@@ -1745,7 +1435,7 @@ export function StreamingChatPanel({
           </AnchoredPanel>
         )}
 
-        {attachedImageIds.length > 0 && (
+        {!choice && attachedImageIds.length > 0 && (
           <div className="cdx-attach-bar">
             {attachments.map((image) => (
               <button
@@ -1774,269 +1464,281 @@ export function StreamingChatPanel({
 
         {contextBar}
         <div className="cdx-composer-box">
-          {!!fileRefs.length && (
-            <div className="bih-ref-chips">
-              {fileRefs.map((ref) => (
-                <button
-                  type="button"
-                  title={ref}
-                  aria-label={'移除引用 ' + ref}
-                  className="mention-tag"
-                  key={ref}
-                  onClick={() => setFileRefs((prev) => prev.filter((r) => r !== ref))}
-                >
-                  <IconFile />
-                  <span>{ref}</span>
-                  <IconClose size={12} />
+          {choice ? (
+            <InlineChoice
+              key={choice.prompt_id}
+              prompt={choice}
+              approval={approvalOptions(choice, !!onRevealPreview)}
+              busy={answering}
+              onAnswer={(answer) => void handleChoice(answer)}
+              onCancel={() => void handleChoice()}
+            />
+          ) : (
+            <>
+              {!!fileRefs.length && (
+                <div className="bih-ref-chips">
+                  {fileRefs.map((ref) => (
+                    <button
+                      type="button"
+                      title={ref}
+                      aria-label={'移除引用 ' + ref}
+                      className="mention-tag"
+                      key={ref}
+                      onClick={() => setFileRefs((prev) => prev.filter((r) => r !== ref))}
+                    >
+                      <IconFile />
+                      <span>{ref}</span>
+                      <IconClose size={12} />
+                    </button>
+                  ))}
+                </div>
+              )}
+              {!!commandTokens.length && (
+                <div className="bih-command-tokens" aria-label="已识别的快捷指令">
+                  {commandTokens.map(({ cmd, start }) => (
+                    <button
+                      type="button"
+                      className="bih-command-token"
+                      key={`${start}:${cmd}`}
+                      title={`已插入快捷指令 ${cmd}；将光标放在其后并按 Backspace 可整段删除`}
+                      onClick={() => {
+                        const end = start + cmd.length;
+                        const nextEnd = input[end] === ' ' ? end + 1 : end;
+                        setInput(input.slice(0, start) + input.slice(nextEnd));
+                        moveCursor(start);
+                      }}
+                    >
+                      <small>指令</small>
+                      <code>{cmd}</code>
+                      <IconClose size={12} />
+                    </button>
+                  ))}
+                </div>
+              )}
+              {target && (
+                <button className="mention-tag" onClick={() => setCanvas({ target: null })} title="解除引用">
+                  @ {target.title}　×
                 </button>
-              ))}
-            </div>
-          )}
-          {!!commandTokens.length && (
-            <div className="bih-command-tokens" aria-label="已识别的快捷指令">
-              {commandTokens.map(({ cmd, start }) => (
-                <button
-                  type="button"
-                  className="bih-command-token"
-                  key={`${start}:${cmd}`}
-                  title={`已插入快捷指令 ${cmd}；将光标放在其后并按 Backspace 可整段删除`}
-                  onClick={() => {
-                    const end = start + cmd.length;
-                    const nextEnd = input[end] === ' ' ? end + 1 : end;
-                    setInput(input.slice(0, start) + input.slice(nextEnd));
-                    moveCursor(start);
-                  }}
-                >
-                  <small>指令</small>
-                  <code>{cmd}</code>
-                  <IconClose size={12} />
-                </button>
-              ))}
-            </div>
-          )}
-          {target && (
-            <button className="mention-tag" onClick={() => setCanvas({ target: null })} title="解除引用">
-              @ {target.title}　×
-            </button>
-          )}
-          <textarea
-            ref={editor}
-            onSelect={(e) => moveCursor(e.currentTarget.selectionStart)}
-            className="cdx-composer-input"
-            rows={2}
-            placeholder="和BI Harness一起工作"
-            value={input}
-            onChange={(e) => {
-              moveCursor(e.target.selectionStart);
-              setInput(e.target.value);
-              setSlashDismissed(false);
-              if (!e.target.value && withdrawn.length) clearWithdrawal();
-              setSlashIdx(0);
-            }}
-            onPaste={(e) => void handlePasteImage(e)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229 || key(e)) return;
-              if (e.key === 'Backspace' && deleteSlashCommandAtCaret(e.currentTarget)) {
-                e.preventDefault();
-                return;
-              }
-              if (slashMenuOpen) {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  setSlashIdx((i) => (i + 1) % slashSuggestions.length);
-                  return;
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setSlashIdx((i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length);
-                  return;
-                }
-                if (
-                  e.key === 'Tab' ||
-                  (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.altKey && !e.ctrlKey)
-                ) {
-                  e.preventDefault();
-                  chooseSlashCommand((slashSuggestions[slashIdx] || slashSuggestions[0]).cmd);
-                  return;
-                }
-              }
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                const modified = e.metaKey || e.altKey || e.ctrlKey;
-                const mode =
-                  modified && streaming ? (sendMode === 'steer' ? 'queue' : 'steer') : sendMode;
-                void handleSend(mode);
-              }
-            }}
-          />
-
-          <div className="cdx-composer-bar">
-            <div className="cdx-composer-left">
-              <Dropdown
-                className="cdx-plus-btn"
-                title="添加附件或打开文件"
-                align="start"
-                label={<IconPlus size={18} />}
-              >
-                <button type="button" onClick={() => fileInputRef.current?.click()}>
-                  <IconImage />
-                  附带参考图
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const inputEl = editor.current;
-                    const at = inputEl?.selectionStart ?? input.length;
-                    const prefix = at && !/\s/.test(input[at - 1]) ? ' @' : '@';
-                    const pos = at + prefix.length;
-                    setInput(input.slice(0, at) + prefix + input.slice(inputEl?.selectionEnd ?? at));
-                    moveCursor(pos);
-                    inputEl?.focus();
-                    requestAnimationFrame(() => inputEl?.setSelectionRange(pos, pos));
-                  }}
-                >
-                  <IconFile />
-                  引用文件或目录
-                </button>
-                {onOpenFiles && (
-                  <button type="button" onClick={onOpenFiles}>
-                    <IconFolder />
-                    项目文件
-                  </button>
-                )}
-                {onNewBoard && (
-                  <button type="button" onClick={onNewBoard}>
-                    <IconFilePlus />
-                    新建看板
-                  </button>
-                )}
-                {onOpenBoard && (
-                  <button type="button" onClick={onOpenBoard}>
-                    <IconLayoutGrid />
-                    打开看板
-                  </button>
-                )}
-              </Dropdown>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                style={{ display: 'none' }}
+              )}
+              <textarea
+                ref={editor}
+                onSelect={(e) => moveCursor(e.currentTarget.selectionStart)}
+                className="cdx-composer-input"
+                rows={2}
+                placeholder="和BI Harness一起工作"
+                value={input}
                 onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) void handleUploadImageFile(f);
-                  e.target.value = '';
+                  moveCursor(e.target.selectionStart);
+                  setInput(e.target.value);
+                  setSlashDismissed(false);
+                  if (!e.target.value && withdrawn.length) clearWithdrawal();
+                  setSlashIdx(0);
+                }}
+                onPaste={(e) => void handlePasteImage(e)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229 || key(e)) return;
+                  if (e.key === 'Backspace' && deleteSlashCommandAtCaret(e.currentTarget)) {
+                    e.preventDefault();
+                    return;
+                  }
+                  if (slashMenuOpen) {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setSlashIdx((i) => (i + 1) % slashSuggestions.length);
+                      return;
+                    }
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setSlashIdx((i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length);
+                      return;
+                    }
+                    if (
+                      e.key === 'Tab' ||
+                      (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.altKey && !e.ctrlKey)
+                    ) {
+                      e.preventDefault();
+                      chooseSlashCommand((slashSuggestions[slashIdx] || slashSuggestions[0]).cmd);
+                      return;
+                    }
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    const modified = e.metaKey || e.altKey || e.ctrlKey;
+                    const mode = modified && streaming ? (sendMode === 'steer' ? 'queue' : 'steer') : sendMode;
+                    void handleSend(mode);
+                  }
                 }}
               />
-              <Dropdown
-                title="权限档位"
-                align="start"
-                className={`bih-permissions ${permissionMode === 'full' ? 'bih-unrestricted' : ''}`}
-                label={
-                  <>
-                    <svg width="14" height="14" fill="none" viewBox="0 0 16 16" aria-hidden="true">
-                      <path
-                        d="M8 1.4 14 3.6v4.1c0 3.1-3.3 5.9-6 7-2.7-1.1-6-3.9-6-7V3.6L8 1.4Z"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                      />
-                      <path
-                        d="m5.2 7.7 2 2 3.6-4"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                    <span>{modes.find(([k]) => k === permissionMode)?.[1]}</span>
-                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="m4 6 4 4 4-4"
-                        stroke="currentColor"
-                        strokeWidth="1.6"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  </>
-                }
-              >
-                <small className="bih-perm-section">本次会话 · 当前来自{sourceLabel || '全局'}</small>
-                {modes.map(([k, name]) => (
-                  <button type="button" key={k} onClick={() => onChangePermissionMode(k as Mode)}>
-                    <div className="bih-perm-copy">
-                      <b>{name}</b>
-                      <small>
-                        {k === 'full'
-                          ? '按系统用户权限跨目录读写和执行，安装技能仍需确认'
-                          : k === 'auto_write'
-                            ? '自动编辑项目文件，删除和执行需审批'
-                            : '写入、执行与外部工具需审批'}
-                      </small>
-                    </div>
-                    {k === permissionMode ? '✓' : ''}
-                  </button>
-                ))}
-                {onProjectMode && (
-                  <>
-                    <small className="bih-perm-section">记住项目权限</small>
-                    {[['inherit', '继承全局'], ...modes].map(([key, name]) => (
-                      <button type="button" key={key} onClick={() => onProjectMode(key as Mode | 'inherit')}>
-                        {name}
-                        {key === (projectMode || 'inherit') ? ' ✓' : ''}
+
+              <div className="cdx-composer-bar">
+                <div className="cdx-composer-left">
+                  <Dropdown
+                    className="cdx-plus-btn"
+                    title="添加附件或打开文件"
+                    align="start"
+                    label={<IconPlus size={18} />}
+                  >
+                    <button type="button" onClick={() => fileInputRef.current?.click()}>
+                      <IconImage />
+                      附带参考图
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const inputEl = editor.current;
+                        const at = inputEl?.selectionStart ?? input.length;
+                        const prefix = at && !/\s/.test(input[at - 1]) ? ' @' : '@';
+                        const pos = at + prefix.length;
+                        setInput(input.slice(0, at) + prefix + input.slice(inputEl?.selectionEnd ?? at));
+                        moveCursor(pos);
+                        inputEl?.focus();
+                        requestAnimationFrame(() => inputEl?.setSelectionRange(pos, pos));
+                      }}
+                    >
+                      <IconFile />
+                      引用文件或目录
+                    </button>
+                    {onOpenFiles && (
+                      <button type="button" onClick={onOpenFiles}>
+                        <IconFolder />
+                        项目文件
+                      </button>
+                    )}
+                    {onNewBoard && (
+                      <button type="button" onClick={onNewBoard}>
+                        <IconFilePlus />
+                        新建看板
+                      </button>
+                    )}
+                    {onOpenBoard && (
+                      <button type="button" onClick={onOpenBoard}>
+                        <IconLayoutGrid />
+                        打开看板
+                      </button>
+                    )}
+                  </Dropdown>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleUploadImageFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                  <Dropdown
+                    title="权限档位"
+                    align="start"
+                    className={`bih-permissions ${permissionMode === 'full' ? 'bih-unrestricted' : ''}`}
+                    label={
+                      <>
+                        <svg width="14" height="14" fill="none" viewBox="0 0 16 16" aria-hidden="true">
+                          <path
+                            d="M8 1.4 14 3.6v4.1c0 3.1-3.3 5.9-6 7-2.7-1.1-6-3.9-6-7V3.6L8 1.4Z"
+                            stroke="currentColor"
+                            strokeWidth="1.35"
+                          />
+                          <path
+                            d="m5.2 7.7 2 2 3.6-4"
+                            stroke="currentColor"
+                            strokeWidth="1.35"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                        <span>{modes.find(([k]) => k === permissionMode)?.[1]}</span>
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path
+                            d="m4 6 4 4 4-4"
+                            stroke="currentColor"
+                            strokeWidth="1.6"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      </>
+                    }
+                  >
+                    <small className="bih-perm-section">本次会话 · 当前来自{sourceLabel || '全局'}</small>
+                    {modes.map(([k, name]) => (
+                      <button type="button" key={k} onClick={() => onChangePermissionMode(k as Mode)}>
+                        <div className="bih-perm-copy">
+                          <b>{name}</b>
+                          <small>
+                            {k === 'full'
+                              ? '按系统用户权限跨目录读写和执行，安装技能仍需确认'
+                              : k === 'auto_write'
+                                ? '自动编辑项目文件，删除和执行需审批'
+                                : '写入、执行与外部工具需审批'}
+                          </small>
+                        </div>
+                        {k === permissionMode ? '✓' : ''}
                       </button>
                     ))}
-                  </>
-                )}
-              </Dropdown>
-            </div>
-            <div className="cdx-composer-right">
-              <ContextRing
-                usage={liveUsage}
-                model={streaming ? undefined : availableModels.find((m) => m.id === planner)}
-                busy={compacting}
-                onCompactClick={() => void handleCompact('')}
-              />
-              <ComposerPicker
-                session={session}
-                models={availableModels}
-                patch={(patch) => onSession?.(patch)}
-                choose={chooseModel}
-                settings={onOpenLlmSettings}
-              />
-              {streaming && input.trim() && !/^\/(btw|compact)/i.test(input.trim()) && (
-                <button
-                  className="bih-enqueue"
-                  title="Cmd/Alt+Enter 可临时切换发送方式"
-                  onClick={() => void handleSend(sendMode)}
-                >
-                  {sendMode === 'steer' ? '引导' : '排队'}
-                </button>
-              )}
-              {streaming && !/^\/(btw|compact)/i.test(input.trim()) ? (
-                <button
-                  type="button"
-                  className="cdx-send-circle stop"
-                  title="中止当前后台任务"
-                  aria-label="停止生成"
-                  onClick={() => void handleCancelJob()}
-                >
-                  <IconStop size={12} />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className={`cdx-send-circle ${input.trim() ? 'ready' : ''}`}
-                  disabled={starting || !input.trim()}
-                  title="发送 (Enter)"
-                  aria-label="发送"
-                  onClick={() => void handleSend()}
-                >
-                  <IconArrowUp size={15} />
-                </button>
-              )}
-            </div>
-          </div>
+                    {onProjectMode && (
+                      <>
+                        <small className="bih-perm-section">记住项目权限</small>
+                        {[['inherit', '继承全局'], ...modes].map(([key, name]) => (
+                          <button type="button" key={key} onClick={() => onProjectMode(key as Mode | 'inherit')}>
+                            {name}
+                            {key === (projectMode || 'inherit') ? ' ✓' : ''}
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </Dropdown>
+                </div>
+                <div className="cdx-composer-right">
+                  <ContextRing
+                    usage={liveUsage}
+                    model={streaming ? undefined : availableModels.find((m) => m.id === planner)}
+                    busy={streaming || compacting}
+                    onCompactClick={() => void handleCompact('')}
+                  />
+                  <ComposerPicker
+                    session={session}
+                    models={availableModels}
+                    patch={(patch) => onSession?.(patch)}
+                    choose={chooseModel}
+                    settings={onOpenLlmSettings}
+                  />
+                  {streaming && input.trim() && !/^\/(btw|compact)/i.test(input.trim()) && (
+                    <button
+                      className="bih-enqueue"
+                      title="Cmd/Alt+Enter 可临时切换发送方式"
+                      onClick={() => void handleSend(sendMode)}
+                    >
+                      {sendMode === 'steer' ? '引导' : '排队'}
+                    </button>
+                  )}
+                  {streaming && !/^\/(btw|compact)/i.test(input.trim()) ? (
+                    <button
+                      type="button"
+                      className="cdx-send-circle stop"
+                      title="中止当前后台任务"
+                      aria-label="停止生成"
+                      onClick={() => void handleCancelJob()}
+                    >
+                      <IconStop size={12} />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`cdx-send-circle ${input.trim() ? 'ready' : ''}`}
+                      disabled={starting || !input.trim()}
+                      title="发送 (Enter)"
+                      aria-label="发送"
+                      onClick={() => void handleSend()}
+                    >
+                      <IconArrowUp size={15} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>

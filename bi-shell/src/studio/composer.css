@@ -34,61 +34,7 @@
   background: var(--ui-tint);
   color: var(--ui-fg);
 }
-.grill-dialog-body {
-  display: grid;
-  gap: 14px;
-}
-.grill-question {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-  line-height: 1.55;
-}
-.grill-context {
-  margin: 0;
-  padding: 9px 11px;
-  border-radius: 8px;
-  color: var(--ui-muted);
-  background: var(--ui-tint);
-}
-.grill-options {
-  display: grid;
-  gap: 8px;
-}
-.grill-option {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--ui-border);
-  border-radius: 9px;
-  cursor: pointer;
-}
-.grill-option.selected {
-  border-color: var(--ui-primary);
-  background: var(--ui-tint);
-}
-.grill-option > span {
-  flex: 1;
-}
-.grill-custom {
-  display: grid;
-  gap: 7px;
-}
-.grill-custom > span {
-  color: var(--ui-muted);
-  font-size: 12px;
-}
-.grill-custom textarea {
-  min-height: 72px;
-  resize: vertical;
-}
-.grill-dialog-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-.cdx-agent-panel :is(.cdx-goal-card, .bih-plan-card) {
+.cdx-agent-panel .cdx-goal-card {
   background: var(--ui-bg);
   color: var(--ui-fg);
   border-color: var(--ui-border);
@@ -149,21 +95,12 @@
 html[data-ui-theme='dark'] .cdx-goal-row.done > span {
   color: #75d69a;
 }
-.cdx-goal-row small,
-.bih-plan-card small {
+.cdx-goal-row small {
   display: block;
   font-size: 12px;
   color: var(--ui-muted);
   font-weight: 400;
   white-space: pre-wrap;
-}
-.bih-plan-card :is(ol, ul) {
-  margin: 0;
-  padding-left: 20px;
-}
-.bih-plan-card .cdx-input {
-  padding: 5px 8px;
-  font-size: 12px;
 }
 .llm-section-divider {
   border-top: 1px solid var(--ui-border);
@@ -227,22 +164,8 @@ html[data-ui-theme='dark'] .cdx-goal-row.done > span {
   flex: 1;
   justify-content: flex-end;
 }
-.bih-composer .cdx-send-circle,
-.bih-composer .cdx-ctx-ring-btn {
+.bih-composer .cdx-send-circle {
   flex: none;
-}
-.bih-composer .cdx-ctx-ring-btn {
-  width: auto;
-  height: 28px;
-  gap: 5px;
-  padding: 3px 7px;
-  border-radius: 9px;
-  color: var(--ui-muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-.cdx-ctx-label {
-  white-space: nowrap;
 }
 .bih-composer :is(.cdx-plus-btn, .bih-permissions, .bih-model-trigger, .bih-enqueue),
 .bih-model-menu button {

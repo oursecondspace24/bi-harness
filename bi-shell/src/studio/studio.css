@@ -484,10 +484,6 @@
   overflow: auto;
   overflow-wrap: anywhere;
 }
-.tool-feed {
-  font-size: 12px;
-  white-space: normal;
-}
 .cdx-composer-box {
   border-radius: 14px;
   border-color: #d5dae3;

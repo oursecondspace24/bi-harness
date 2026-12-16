@@ -87,7 +87,7 @@ import {
 import { MemoryWorkspace } from './MemoryWorkspace';
 import { NativeDialog } from './NativeDialog';
 import { SmartFilePreviewTab } from './SmartFilePreviewTab';
-import { StreamingChatPanel } from './StreamingChatPanel';
+import { StreamingChatPanel, type ChatMsg } from './StreamingChatPanel';
 import { UnifiedSettingsModal } from './UnifiedSettingsModal';
 
 import { ContextBar, Glyph, ProjectNav, type NavProject, type StandaloneFile } from './ProjectNav';
@@ -145,15 +145,7 @@ interface ProjectOverviewResponse extends HarnessOverview {
   image_tags: Record<string, string>;
   explore_cards: ExploreCard[];
   memory: ProjectMemoryData;
-  chat_history: Array<{
-    role: string;
-    kind?: string;
-    content: string;
-    command_mode?: string;
-    image_ids?: string[];
-    tool_calls?: Array<{ tool: string; error?: boolean; result_preview?: string }>;
-    at?: string;
-  }>;
+  chat_history: ChatMsg[];
   builtin_llm_configured: boolean;
 }
 
