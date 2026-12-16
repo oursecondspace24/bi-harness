@@ -8,6 +8,7 @@ import os
 import threading
 from typing import Any
 
+from bi_harness.core.env import sanitized_subprocess_env
 from bi_harness.core.storage import fingerprint
 from bi_harness.core.global_config import load_global_settings, load_mcp_servers
 
@@ -56,8 +57,7 @@ async def discover_mcp_server_tools(server_name: str, *, timeout_sec: float = 60
         from mcp.client.stdio import stdio_client
         from mcp.types import PaginatedRequestParams
 
-        env = os.environ.copy()
-        env.update(cfg.get("env") or {})
+        env = sanitized_subprocess_env(cfg.get("env") or None)
         params = StdioServerParameters(command=cfg["command"], args=cfg.get("args") or [], env=env)
 
         async def _query() -> list[dict[str, Any]]:
@@ -128,8 +128,7 @@ async def call_external_mcp_tool(
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
-        env = os.environ.copy()
-        env.update(cfg.get("env") or {})
+        env = sanitized_subprocess_env(cfg.get("env") or None)
         params = StdioServerParameters(command=cfg["command"], args=cfg.get("args") or [], env=env)
 
         async def _exec() -> dict[str, Any]:

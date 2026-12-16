@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "Default capability for BI Harness Studio desktop windows",
   "windows": [
-    "*"
+    "main",
+    "bih_win_*"
   ],
   "permissions": [
     "core:default",

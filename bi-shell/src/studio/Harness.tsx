@@ -235,6 +235,24 @@ export function BoardDialog({
   );
 }
 
+export function isLocalEndpoint(url: string): boolean {
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.local')) return true;
+    const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+    if (m) {
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      if (a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 const levels = [
   ['low', '低'],
   ['medium', '中'],
@@ -261,18 +279,18 @@ function ProviderEditor({
   const [error, setError] = useState('');
   // Preserve an existing endpoint verbatim: changing it invalidates the provider's cached models.
   const url = baseUrl.trim();
+  const localEndpoint = isLocalEndpoint(url);
   const sameConnection = provider && !key.trim() && protocol === provider.protocol && url === provider.base_url;
   const connection = { base_url: url, protocol, ...(key.trim() ? { api_key: key.trim() } : {}) };
   const choices =
     discovered ?? (sameConnection ? provider.models.map((id) => ({ id, label: provider.display_names?.[id] || id })) : []);
 
   function invalidateDiscovery() {
-    if (discovered?.some((option) => option.id === model)) setModel('');
     setDiscovered(undefined);
     setError('');
   }
   async function refresh() {
-    if (busy || (!sameConnection && !key.trim())) return;
+    if (busy || (!sameConnection && !key.trim() && !localEndpoint)) return;
     setBusy('refresh');
     setError('');
     try {
@@ -358,8 +376,8 @@ function ProviderEditor({
             type="password"
             name="api_key"
             autoComplete="off"
-            required={!provider}
-            placeholder={provider ? '留空则保留已保存的密钥' : '仅保存到本机'}
+            required={!provider && !localEndpoint}
+            placeholder={provider ? '留空则保留已保存的密钥' : localEndpoint ? '本地模型可留空' : '仅保存到本机'}
             disabled={!!busy}
             value={key}
             onChange={(e) => {
@@ -368,7 +386,9 @@ function ProviderEditor({
             }}
           />
         </label>
-        {provider && !sameConnection && !key.trim() && <small>地址或协议已变更，刷新前请重新输入密钥。</small>}
+        {provider && !sameConnection && !key.trim() && !localEndpoint && (
+          <small>地址或协议已变更，刷新前请重新输入密钥。</small>
+        )}
         <div className="pref-row">
           {choices.length > 0 && (
             <Combobox
@@ -388,7 +408,7 @@ function ProviderEditor({
           <button
             type="button"
             className="cdx-btn"
-            disabled={!!busy || !/^https?:\/\/\S+$/.test(url) || (!sameConnection && !key.trim())}
+            disabled={!!busy || !/^https?:\/\/\S+$/.test(url) || (!sameConnection && !key.trim() && !localEndpoint)}
             onClick={() => void refresh()}
           >
             {busy === 'refresh' ? '正在刷新…' : '刷新模型'}
@@ -752,7 +772,7 @@ export function ModelCenter({
             >
               <option value="default">模型默认</option>
               {levels.filter(([id]) => available.includes(id)).map(([id, title]) => (
-                <option key={id} value={id}>{title}</option>
+                <option key={id} value={id}>{`${title} (${id})`}</option>
               ))}
             </Select>
           </label>

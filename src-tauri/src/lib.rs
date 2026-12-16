@@ -4,18 +4,21 @@ use launch::LaunchTargets;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 static WIN_COUNTER: AtomicUsize = AtomicUsize::new(1);
+static CLOSE_SEQ: AtomicU64 = AtomicU64::new(1);
 const BOARD_PREFIX: &str = "bih_board_";
+const CLOSE_ACK_TIMEOUT_SECS: u64 = 4;
 static BOARD_OPEN: Mutex<()> = Mutex::new(());
 static EXIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
 
@@ -45,6 +48,8 @@ struct SidecarState {
     child: Mutex<Option<Child>>,
     watchers: Mutex<HashMap<String, RecommendedWatcher>>,
     dirty: Mutex<HashMap<String, Vec<String>>>,
+    close_ready: Mutex<HashSet<String>>,
+    pending_close_ack: Mutex<HashMap<String, u64>>,
 }
 
 impl SidecarState {
@@ -211,6 +216,61 @@ fn is_studio(label: &str) -> bool {
     !label.starts_with(BOARD_PREFIX)
 }
 
+fn ensure_studio(label: &str) -> Result<(), String> {
+    if is_studio(label) {
+        Ok(())
+    } else {
+        Err("此操作仅限主编辑窗口使用。".into())
+    }
+}
+
+fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err("链接地址无效。".into());
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err("链接地址包含非法字符。".into());
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "链接地址格式无效。".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            if parsed.host_str().is_none() {
+                return Err("链接缺少有效主机名。".into());
+            }
+            Ok(parsed.to_string())
+        }
+        "mailto" => Ok(parsed.to_string()),
+        _ => Err("仅允许打开 http/https/mailto 链接。".into()),
+    }
+}
+
+fn is_close_ready(ready: &Mutex<HashSet<String>>, label: &str) -> bool {
+    ready.lock().map(|set| set.contains(label)).unwrap_or(false)
+}
+
+fn begin_close_ack(pending: &Mutex<HashMap<String, u64>>, label: &str, seq: u64) {
+    if let Ok(mut map) = pending.lock() {
+        map.insert(label.to_owned(), seq);
+    }
+}
+
+fn clear_close_ack(pending: &Mutex<HashMap<String, u64>>, label: &str) {
+    if let Ok(mut map) = pending.lock() {
+        map.remove(label);
+    }
+}
+
+fn is_close_ack_still_pending(pending: &Mutex<HashMap<String, u64>>, label: &str, seq: u64) -> bool {
+    pending
+        .lock()
+        .map(|map| map.get(label) == Some(&seq))
+        .unwrap_or(false)
+}
+
 fn studios<T>(windows: HashMap<String, T>) -> impl Iterator<Item = T> {
     windows
         .into_iter()
@@ -234,13 +294,51 @@ fn active_studio(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     Some(win)
 }
 
-fn ask_close(app: &AppHandle, label: &str, quit: bool) {
+fn ask_close(app: &AppHandle, label: &str, quit: bool) -> bool {
+    let Some(state) = app.try_state::<SidecarState>() else {
+        return false;
+    };
+    if !is_close_ready(&state.close_ready, label) {
+        return false;
+    }
+    let seq = CLOSE_SEQ.fetch_add(1, Ordering::SeqCst);
+    begin_close_ack(&state.pending_close_ack, label, seq);
     let files = if quit {
-        other_edits(&app.state::<SidecarState>().dirty, label)
+        other_edits(&state.dirty, label)
     } else {
         Vec::new()
     };
-    let _ = app.emit_to(label, "bih-close-requested", CloseRequest { quit, files });
+    if app
+        .emit_to(label, "bih-close-requested", CloseRequest { quit, files })
+        .is_err()
+    {
+        clear_close_ack(&state.pending_close_ack, label);
+        return false;
+    }
+    // If a Studio webview freezes and never acknowledges receipt of the close request,
+    // fall back after a short grace period so Cmd+Q / close can never deadlock the desktop app.
+    let app_clone = app.clone();
+    let label_owned = label.to_owned();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(CLOSE_ACK_TIMEOUT_SECS));
+        if EXIT_CONFIRMED.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(st) = app_clone.try_state::<SidecarState>() else {
+            return;
+        };
+        if !is_close_ack_still_pending(&st.pending_close_ack, &label_owned, seq) {
+            return;
+        }
+        clear_close_ack(&st.pending_close_ack, &label_owned);
+        if quit {
+            EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+            app_clone.exit(0);
+        } else if let Some(win) = app_clone.get_webview_window(&label_owned) {
+            let _ = win.destroy();
+        }
+    });
+    true
 }
 
 fn pending_count(dirty: &Mutex<HashMap<String, Vec<String>>>) -> Result<usize, String> {
@@ -249,15 +347,47 @@ fn pending_count(dirty: &Mutex<HashMap<String, Vec<String>>>) -> Result<usize, S
 }
 
 #[tauri::command]
-fn pending_editor_count(state: tauri::State<'_, SidecarState>) -> Result<usize, String> {
+fn pending_editor_count(
+    window: tauri::Window,
+    state: tauri::State<'_, SidecarState>,
+) -> Result<usize, String> {
+    ensure_studio(window.label())?;
     pending_count(&state.dirty)
 }
 
 #[tauri::command]
-fn window_dirty(window: tauri::Window, state: tauri::State<'_, SidecarState>, files: Vec<String>) {
+fn window_dirty(
+    window: tauri::Window,
+    state: tauri::State<'_, SidecarState>,
+    files: Vec<String>,
+) -> Result<(), String> {
+    ensure_studio(window.label())?;
     if let Ok(mut map) = state.dirty.lock() {
         map.insert(window.label().into(), files);
     }
+    Ok(())
+}
+
+#[tauri::command]
+fn mark_close_handler_ready(
+    window: tauri::Window,
+    state: tauri::State<'_, SidecarState>,
+) -> Result<(), String> {
+    ensure_studio(window.label())?;
+    if let Ok(mut set) = state.close_ready.lock() {
+        set.insert(window.label().into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn ack_close_request(
+    window: tauri::Window,
+    state: tauri::State<'_, SidecarState>,
+) -> Result<(), String> {
+    ensure_studio(window.label())?;
+    clear_close_ack(&state.pending_close_ack, window.label());
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
@@ -285,18 +415,27 @@ fn confirm_app_exit(app: AppHandle, window: tauri::Window, quit: bool, files: Ve
         let _ = window.destroy();
         return;
     }
+    if let Some(state) = app.try_state::<SidecarState>() {
+        clear_close_ack(&state.pending_close_ack, window.label());
+    }
     match close_action(quit, studios(app.webview_windows()).count()) {
         CloseAction::Window => {
             let _ = window.destroy();
         }
-        CloseAction::CheckQuit => ask_close(&app, window.label(), true),
+        CloseAction::CheckQuit => {
+            if !ask_close(&app, window.label(), true) {
+                EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+        }
         CloseAction::Exit => {
             // A different window may have started another edit while we
             // waited for the backend or the user's decision in this window.
             let latest = other_edits(&app.state::<SidecarState>().dirty, window.label());
             if latest.iter().any(|file| !files.contains(file)) {
-                ask_close(&app, window.label(), true);
-                return;
+                if ask_close(&app, window.label(), true) {
+                    return;
+                }
             }
             EXIT_CONFIRMED.store(true, Ordering::SeqCst);
             app.exit(0);
@@ -305,10 +444,15 @@ fn confirm_app_exit(app: AppHandle, window: tauri::Window, quit: bool, files: Ve
 }
 
 #[tauri::command]
-fn unwatch_folders(window: tauri::Window, state: tauri::State<'_, SidecarState>) {
+fn unwatch_folders(
+    window: tauri::Window,
+    state: tauri::State<'_, SidecarState>,
+) -> Result<(), String> {
+    ensure_studio(window.label())?;
     if let Ok(mut map) = state.watchers.lock() {
         map.retain(|key, _| !key.starts_with(&format!("{}:", window.label())));
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -328,8 +472,7 @@ fn get_backend_connection(
     })
 }
 
-#[tauri::command]
-fn open_folder_window(app: AppHandle, folder_path: String) -> Result<String, String> {
+fn spawn_folder_window(app: &AppHandle, folder_path: String) -> Result<String, String> {
     let idx = WIN_COUNTER.fetch_add(1, Ordering::SeqCst);
     let label = format!("bih_win_{}", idx);
     let encoded = url_encode(&folder_path);
@@ -339,7 +482,7 @@ fn open_folder_window(app: AppHandle, folder_path: String) -> Result<String, Str
         .and_then(|s| s.to_str())
         .unwrap_or("Workspace");
 
-    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(PathBuf::from(rel_url)))
+    WebviewWindowBuilder::new(app, &label, WebviewUrl::App(PathBuf::from(rel_url)))
         .title(format!("BI Harness Studio — {}", title_suffix))
         .inner_size(1420.0, 900.0)
         .min_inner_size(1024.0, 680.0)
@@ -347,6 +490,16 @@ fn open_folder_window(app: AppHandle, folder_path: String) -> Result<String, Str
         .build()
         .map_err(|e| format!("Failed to open new window: {}", e))?;
     Ok(label)
+}
+
+#[tauri::command]
+fn open_folder_window(
+    app: AppHandle,
+    window: tauri::Window,
+    folder_path: String,
+) -> Result<String, String> {
+    ensure_studio(window.label())?;
+    spawn_folder_window(&app, folder_path)
 }
 
 fn board_window_target(project: &str, document: &str) -> Result<(String, String), String> {
@@ -368,9 +521,11 @@ fn board_window_target(project: &str, document: &str) -> Result<(String, String)
 #[tauri::command]
 async fn open_board_window(
     app: AppHandle,
+    window: tauri::Window,
     project_id: String,
     document_id: String,
 ) -> Result<String, String> {
+    ensure_studio(window.label())?;
     let (label, url) = board_window_target(&project_id, &document_id)?;
     // Serialize look-up and creation for simultaneous clicks from two editors.
     let _guard = BOARD_OPEN.lock().map_err(|_| "无法创建看板窗口。")?;
@@ -408,7 +563,7 @@ fn open_pending_windows(app: &AppHandle) {
         }
     };
     for target in pending {
-        if let Err(error) = open_folder_window(app.clone(), target.clone()) {
+        if let Err(error) = spawn_folder_window(app, target.clone()) {
             app.dialog()
                 .message(format!("无法打开 {target}：{error}"))
                 .show(|_| {});
@@ -424,6 +579,7 @@ fn watch_folder(
     folder_path: String,
     project_id: String,
 ) -> Result<(), String> {
+    ensure_studio(window.label())?;
     let target = PathBuf::from(&folder_path);
     if !target.is_dir() {
         return Err(format!("Watch target is not a directory: {}", folder_path));
@@ -545,31 +701,44 @@ fn updates_enabled(app: AppHandle) -> bool {
         .is_some_and(|s| !s.trim().is_empty())
 }
 
+fn spawn_os_open(url: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("/usr/bin/open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut cmd = Command::new("rundll32.exe");
+        cmd.arg("url.dll,FileProtocolHandler");
+        cmd
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = Command::new("xdg-open");
+    match command.arg(&url).status() {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err("无法使用系统浏览器打开链接".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let validated = validate_external_url(&url)?;
+    tauri::async_runtime::spawn_blocking(move || spawn_os_open(validated))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn open_release_page() -> Result<(), String> {
     const RELEASES: &str = "https://github.com/oursecondspace24/bi-harness/releases";
     tauri::async_runtime::spawn_blocking(|| {
-        #[cfg(target_os = "macos")]
-        let mut command = Command::new("/usr/bin/open");
-        #[cfg(target_os = "windows")]
-        let mut command = {
-            let mut cmd = Command::new("rundll32.exe");
-            cmd.arg("url.dll,FileProtocolHandler");
-            cmd
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let mut command = Command::new("xdg-open");
-        match command.arg(RELEASES).status() {
-            Ok(status) if status.success() => Ok(()),
-            _ => Err("无法打开正式发布页".to_string()),
-        }
+        spawn_os_open(RELEASES.to_string()).map_err(|_| "无法打开正式发布页".to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn restart_updated_app(app: AppHandle) -> Result<(), String> {
+fn restart_updated_app(app: AppHandle, window: tauri::Window) -> Result<(), String> {
+    ensure_studio(window.label())?;
     let state = app.state::<SidecarState>();
     if pending_count(&state.dirty)? > 0 {
         return Err("仍有未保存的内容，请先保存再重启。".into());
@@ -591,6 +760,7 @@ pub fn run() {
             save_card_png,
             updates_enabled,
             pending_editor_count,
+            open_external_url,
             open_release_page,
             restart_updated_app,
             open_folder_window,
@@ -598,27 +768,34 @@ pub fn run() {
             watch_folder,
             unwatch_folders,
             window_dirty,
+            mark_close_handler_ready,
+            ack_close_request,
             confirm_app_exit
         ])
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. }
                 if is_studio(window.label()) && !EXIT_CONFIRMED.load(Ordering::SeqCst) =>
             {
-                api.prevent_close();
-                ask_close(
-                    window.app_handle(),
-                    window.label(),
-                    studios(window.app_handle().webview_windows()).count() <= 1,
-                );
+                let is_last = studios(window.app_handle().webview_windows()).count() <= 1;
+                if ask_close(window.app_handle(), window.label(), is_last) {
+                    api.prevent_close();
+                } else if is_last {
+                    EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+                }
             }
             WindowEvent::Destroyed => {
-                let state = window.state::<SidecarState>();
-                if let Ok(mut d) = state.dirty.lock() {
-                    d.remove(window.label());
+                if let Some(state) = window.try_state::<SidecarState>() {
+                    if let Ok(mut d) = state.dirty.lock() {
+                        d.remove(window.label());
+                    }
+                    if let Ok(mut w) = state.watchers.lock() {
+                        w.retain(|k, _| !k.starts_with(&format!("{}:", window.label())));
+                    }
+                    if let Ok(mut r) = state.close_ready.lock() {
+                        r.remove(window.label());
+                    }
+                    clear_close_ack(&state.pending_close_ack, window.label());
                 }
-                if let Ok(mut w) = state.watchers.lock() {
-                    w.retain(|k, _| !k.starts_with(&format!("{}:", window.label())));
-                };
             }
             _ => {}
         })
@@ -645,6 +822,8 @@ pub fn run() {
                 child: Mutex::new(Some(child)),
                 watchers: Mutex::new(HashMap::new()),
                 dirty: Mutex::new(HashMap::new()),
+                close_ready: Mutex::new(HashSet::new()),
+                pending_close_ack: Mutex::new(HashMap::new()),
             });
             let open_folder_item = MenuItemBuilder::with_id("open_folder", "打开分析目录...")
                 .accelerator("CmdOrCtrl+O")
@@ -716,7 +895,7 @@ pub fn run() {
 
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("error while building BI Harness Studio Tauri app");
 
     app.run(|app_handle, event| {
@@ -733,8 +912,11 @@ pub fn run() {
         if let RunEvent::ExitRequested { ref api, .. } = event {
             if !EXIT_CONFIRMED.load(Ordering::SeqCst) {
                 if let Some(win) = active_studio(app_handle) {
-                    api.prevent_exit();
-                    ask_close(app_handle, win.label(), true);
+                    if ask_close(app_handle, win.label(), true) {
+                        api.prevent_exit();
+                    } else {
+                        EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+                    }
                 }
             }
         }
@@ -744,6 +926,10 @@ pub fn run() {
             }
         }
     });
+}
+
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
 }
 
 #[cfg(test)]
@@ -833,5 +1019,89 @@ mod tests {
         let (key, value) = url.query_pairs().next().unwrap();
         assert_eq!(key, "folder");
         assert_eq!(value, name);
+    }
+
+    #[test]
+    fn external_url_validation_allows_only_safe_schemes() {
+        assert_eq!(
+            validate_external_url("https://example.com/docs?q=1").unwrap(),
+            "https://example.com/docs?q=1"
+        );
+        assert_eq!(
+            validate_external_url("http://127.0.0.1:8765/preview-doc/abc/r.html").unwrap(),
+            "http://127.0.0.1:8765/preview-doc/abc/r.html"
+        );
+        assert_eq!(
+            validate_external_url("mailto:bi@example.com").unwrap(),
+            "mailto:bi@example.com"
+        );
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("https://example.com/\nfoo").is_err());
+        assert!(validate_external_url("   ").is_err());
+    }
+
+    #[test]
+    fn studio_guard_and_close_ack_lifecycle() {
+        assert!(ensure_studio("main").is_ok());
+        assert!(ensure_studio("bih_win_1").is_ok());
+        assert!(ensure_studio("bih_board_70_64").is_err());
+
+        let ready = Mutex::new(HashSet::new());
+        assert!(!is_close_ready(&ready, "main"));
+        ready.lock().unwrap().insert("main".into());
+        assert!(is_close_ready(&ready, "main"));
+
+        let pending = Mutex::new(HashMap::new());
+        begin_close_ack(&pending, "main", 7);
+        assert!(is_close_ack_still_pending(&pending, "main", 7));
+        assert!(!is_close_ack_still_pending(&pending, "main", 8));
+        clear_close_ack(&pending, "main");
+        assert!(!is_close_ack_still_pending(&pending, "main", 7));
+    }
+
+    #[test]
+    fn csp_allows_srcdoc_inline_scripts_without_auto_hashes() {
+        let raw = include_str!("../tauri.conf.json");
+        let cfg: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let security = &cfg["app"]["security"];
+        let csp = security["csp"].as_str().expect("explicit CSP must be configured");
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("script-src 'self' 'unsafe-inline'"));
+        assert!(csp.contains("object-src 'none'"));
+        assert!(csp.contains("base-uri 'none'"));
+
+        // Tauri's automatic script-src/style-src sha256/nonce injection silently
+        // disables 'unsafe-inline' per CSP2/3, which blanks srcdoc HtmlCards in WKWebView.
+        let disabled = &security["dangerousDisableAssetCspModification"];
+        let disables_directive = |dir: &str| {
+            disabled.as_bool() == Some(true)
+                || disabled
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(dir)))
+        };
+        assert!(
+            disables_directive("script-src"),
+            "script-src asset CSP modification must be disabled for srcdoc HtmlCard iframes"
+        );
+        assert!(
+            disables_directive("style-src"),
+            "style-src asset CSP modification must be disabled for srcdoc HtmlCard iframes"
+        );
+
+        let ctx = app_context();
+        let key = tauri::utils::assets::AssetKey::from("index.html");
+        let injected: Vec<_> = ctx.assets().csp_hashes(&key).collect();
+        assert!(
+            injected.is_empty(),
+            "Tauri must not inject script/style CSP hashes into index.html: {injected:?}"
+        );
+        if let Some(html_bytes) = ctx.assets().get(&key) {
+            let html = String::from_utf8_lossy(&html_bytes);
+            assert!(
+                !html.contains("__TAURI_SCRIPT_NONCE__") && !html.contains("__TAURI_STYLE_NONCE__"),
+                "index.html must not contain Tauri CSP nonce placeholders"
+            );
+        }
     }
 }

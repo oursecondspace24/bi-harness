@@ -18,12 +18,14 @@ from bi_harness.core.state import StateManager
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 from bi_harness.data.duckdb_conn import (
     get_relation_schema,
+    list_relations,
     load_all_macros,
     open_project_db,
     quote_ident,
     to_json_safe,
     validate_ident,
 )
+from bi_harness.query.compiler import _validate_safe_expr
 
 HEADER_RE = re.compile(r"^\s*--\s*@([a-zA-Z_]+)\s*:\s*(.+?)\s*$")
 CONSERVE_TOLERANCE_DEFAULT = 0.001  # 0.1% relative delta triggers warning/strict failure
@@ -319,12 +321,14 @@ def upsert_view(
                 v_expr, p_expr = expr_spec, expr_spec
             entry: dict[str, Any] = {"expression": expr_spec, "view_expr": v_expr, "parent_expr": p_expr}
             try:
-                v_val = con.execute(f"SELECT CAST({v_expr} AS DOUBLE) FROM {qv}").fetchone()[0]
+                safe_v_expr = _validate_safe_expr(v_expr, "@conserve view expression").sql(dialect="duckdb")
+                v_val = con.execute(f"SELECT CAST(({safe_v_expr}) AS DOUBLE) FROM {qv}").fetchone()[0]
                 v_val_f = float(v_val) if v_val is not None else 0.0
                 entry["view_value"] = round(v_val_f, 4)
                 if contract.parent:
+                    safe_p_expr = _validate_safe_expr(p_expr, "@conserve parent expression").sql(dialect="duckdb")
                     p_val = con.execute(
-                        f"SELECT CAST({p_expr} AS DOUBLE) FROM {quote_ident(contract.parent)}"
+                        f"SELECT CAST(({safe_p_expr}) AS DOUBLE) FROM {quote_ident(contract.parent)}"
                     ).fetchone()[0]
                     p_val_f = float(p_val) if p_val is not None else 0.0
                     delta = round(v_val_f - p_val_f, 4)
@@ -517,11 +521,33 @@ def list_views(project: ProjectPaths) -> list[dict[str, Any]]:
         # The generation metadata and its SQL change atomically. Do not advertise
         # project-relative paths for views belonging to a BIHX document.
         metadata = json.loads((project.document_dir / "local.json").read_text("utf8"))
+        missing = set(metadata.get("missing", []))
+        schemas = metadata.get("schemas", {})
         with open_project_db(project, read_only=True) as con:
+            existing = {r["name"] for r in list_relations(con)}
             for name, spec in metadata.get("views", {}).items():
+                if name in missing or name not in existing:
+                    results.append(
+                        {
+                            **spec,
+                            **spec["contract"],
+                            "row_count": None,
+                            "schema": schemas.get(name, []),
+                            "active_in_db": False,
+                            "missing": True,
+                        }
+                    )
+                    continue
                 row_count = con.execute(f"SELECT COUNT(*) FROM {quote_ident(name)}").fetchone()[0]
-                results.append({**spec, **spec["contract"], "row_count": row_count,
-                                "schema": get_relation_schema(con, name), "active_in_db": True})
+                results.append(
+                    {
+                        **spec,
+                        **spec["contract"],
+                        "row_count": row_count,
+                        "schema": get_relation_schema(con, name),
+                        "active_in_db": True,
+                    }
+                )
         return results
     if not project.views_dir.exists():
         return results

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { HtmlRuntime, type BoardRuntime } from '../blocks/HtmlCard';
+import { uploadAndAttachCardPng } from './PreviewBridge';
 import { applyFilters, path, request, setCanvas, useCanvas } from './canvasStore';
 
 export function StudioHtml({
@@ -22,7 +23,33 @@ export function StudioHtml({
     change: page,
     filters,
     raw: readOnly || raw,
+    canReference: !readOnly,
     exit: readOnly ? undefined : () => setCanvas({ focus: false }),
+    reference: readOnly
+      ? undefined
+      : (widgetId, payload) => {
+          const state = useCanvas.getState();
+          if (pid !== state.pid || doc !== state.documentId || !Object.hasOwn(state.byId, widgetId)) return;
+          setCanvas({
+            target: widgetId,
+            targetSubcard: payload.subcard ?? null,
+            selected: widgetId,
+            focus: false,
+          });
+          if (payload.withScreenshot) {
+            if (payload.png) {
+              void uploadAndAttachCardPng({
+                png: payload.png,
+                widgetId,
+                subcardTitle: payload.subcard?.title,
+                cropped: payload.cropped,
+              }).catch((err) => setCanvas({ notice: '截图失败：' + String(err) }));
+            } else if (payload.captureError) {
+              setCanvas({ notice: '截图失败：' + payload.captureError });
+            }
+          }
+          requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.cdx-composer-input')?.focus());
+        },
     async send(op, args, id) {
       const state = useCanvas.getState();
       if (pid !== state.pid || doc !== state.documentId || state.byId[id]?.type !== 'html')

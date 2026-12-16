@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { apiFetch, apiUrl, openFolderDialogNative } from '../platform/bridge';
+import { apiFetch, openFolderDialogNative, openPreviewInNewTab } from '../platform/bridge';
 
 import {
   IconCode,
@@ -134,12 +134,18 @@ export function FilePanel({
         setDocExportMsg(`导出失败: ${d.message || d.detail || '未知错误'}`);
       } else {
         setDocExportMsg(`已导出 ${docId}.html (${d.file_size_kb} KB)`);
-        const dl = document.createElement('a');
-        dl.href = apiUrl(
+        const fileRes = await apiFetch(
           `/api/projects/${encodeURIComponent(projectId)}/exports/${encodeURIComponent(`${docId}.html`)}`,
         );
+        if (!fileRes.ok) {
+          throw new Error(`下载导出文件失败 (${fileRes.status})`);
+        }
+        const blobUrl = URL.createObjectURL(await fileRes.blob());
+        const dl = document.createElement('a');
+        dl.href = blobUrl;
         dl.download = `${docId}.html`;
         dl.click();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
       }
     } catch (e) {
       setDocExportMsg(`导出异常: ${String(e)}`);
@@ -346,7 +352,7 @@ export function FilePanel({
             value={createInput}
             onChange={(e) => setCreateInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
                 void handleSubmitCreate();
               } else if (e.key === 'Escape') {
@@ -371,7 +377,12 @@ export function FilePanel({
             type="file"
             multiple
             style={{ display: 'none' }}
-            onChange={(e) => void handleUploadFiles(e.target.files)}
+            onChange={(e) => {
+              const picked = e.target.files;
+              void handleUploadFiles(picked).finally(() => {
+                e.target.value = '';
+              });
+            }}
           />
         </label>
         <button
@@ -477,18 +488,19 @@ export function FilePanel({
                     <span className="cdx-tree-name">{doc.table_name}</span>
                     {doc.total_fields ? <span className="cdx-tree-size">{doc.total_fields}列</span> : null}
                   </button>
-                  <a
-                    href={apiUrl(
-                      `/api/projects/${encodeURIComponent(projectId)}/docs/${encodeURIComponent(doc.doc_id)}/preview`,
-                    )}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                  <button
+                    type="button"
                     className="cdx-icon-ghost"
-                    style={{ fontSize: '11px', textDecoration: 'none', padding: '2px 4px' }}
+                    style={{ fontSize: '11px', padding: '2px 4px' }}
                     title="在新标签页预览渲染后的 HTML 数据文档"
+                    onClick={() =>
+                      void openPreviewInNewTab({ project_id: projectId, kind: 'doc', doc_id: doc.doc_id }).catch((e) =>
+                        onError(String(e)),
+                      )
+                    }
                   >
                     预览
-                  </a>
+                  </button>
                   <button
                     type="button"
                     className="cdx-icon-ghost"

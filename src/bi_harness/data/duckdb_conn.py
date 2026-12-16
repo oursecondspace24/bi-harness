@@ -68,7 +68,7 @@ def open_project_db(
         if project.document_id:
             raise HarnessError("看板缓存不存在，请重新打开已保存的文件")
         # Never pollute uninitialized folders on read-only inspection
-        con = duckdb.connect(":memory:")
+        con = duckdb.connect(":memory:", config={"enable_external_access": "false"})
         try:
             yield con
         finally:
@@ -83,6 +83,8 @@ def open_project_db(
     try:
         if attach_scratch and not project.document_id:
             attach_scratch_db(con, project, read_only=read_only, create_if_missing=False)
+        if read_only and not project.document_id:
+            con.execute("SET enable_external_access = false")
         yield con
     finally:
         con.close()
@@ -96,12 +98,13 @@ def copy_table(project: ProjectPaths, con, name: str, target: Path, columns=None
     fields = ", ".join(quote_ident(c) for c in columns) if columns else "*"
     name = quote_ident(validate_ident(name))
     filename = str(target).replace("'", "''")
-    if not project.document_id:
+    row = con.execute("SELECT path FROM duckdb_databases() WHERE database_name=current_database()").fetchone()
+    db_path = row[0] if row else None
+    if not db_path:
         con.execute(f"COPY (SELECT {fields} FROM {name}) TO '{filename}' (FORMAT PARQUET, COMPRESSION ZSTD)")
         return
-    path = con.execute("SELECT path FROM duckdb_databases() WHERE database_name=current_database()").fetchone()[0]
     with duckdb.connect(":memory:") as writer:
-        writer.execute("ATTACH '" + path.replace("'", "''") + "' AS snapshot (READ_ONLY)")
+        writer.execute("ATTACH '" + str(db_path).replace("'", "''") + "' AS snapshot (READ_ONLY)")
         writer.execute(
             f"COPY (SELECT {fields} FROM snapshot.main.{name}) TO '{filename}' (FORMAT PARQUET, COMPRESSION ZSTD)"
         )

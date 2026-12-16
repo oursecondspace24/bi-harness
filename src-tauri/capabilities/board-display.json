@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "board-display",
+  "description": "Minimal read-only capability for detached BI board display windows",
+  "windows": [
+    "bih_board_*"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}

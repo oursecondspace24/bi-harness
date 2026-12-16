@@ -42,6 +42,31 @@ FORBIDDEN_EXPR_NODES = (
     exp.Alter,
     exp.Command,
 )
+_FORBIDDEN_FUNC_PREFIXES = (
+    "read_",
+    "parquet_",
+    "sniff_",
+    "http_",
+    "iceberg_",
+    "delta_",
+    "sqlite_",
+    "postgres_",
+    "mysql_",
+    "duckdb_",
+    "pragma_",
+)
+_FORBIDDEN_FUNCS = {
+    "glob",
+    "getenv",
+    "st_read",
+    "current_setting",
+    "set_config",
+    "copy",
+    "attach",
+    "detach",
+    "query",
+    "query_table",
+}
 
 FILTER_TPL_RE = re.compile(r"\{\{filter\.([a-zA-Z0-9_]+)\}\}")
 
@@ -80,17 +105,24 @@ def _safe_date_literal(val: Any, fallback: str) -> str:
 
 
 def _validate_safe_expr(expr_sql: str, label: str = "expression") -> exp.Expression:
-    """Parse and validate a scalar/aggregate SQL expression via SQLGlot (no subqueries/DML)."""
+    """Parse and validate a single scalar/aggregate SQL expression via SQLGlot (no subqueries/DML/file I/O)."""
     try:
-        parsed = sqlglot.parse_one(expr_sql, read="duckdb")
+        stmts = [s for s in sqlglot.parse(expr_sql, read="duckdb") if s is not None]
     except Exception as exc:
         raise HarnessError(f"Invalid SQL {label} '{expr_sql}': {exc}") from exc
+    if len(stmts) != 1:
+        raise HarnessError(f"SQL {label} '{expr_sql}' must be a single expression.")
+    parsed = stmts[0]
 
     for node in parsed.walk():
         if isinstance(node, FORBIDDEN_EXPR_NODES):
             raise HarnessError(
                 f"SQL {label} '{expr_sql}' contains disallowed construct '{type(node).__name__}'."
             )
+        if isinstance(node, exp.Func):
+            fname = (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).lower()
+            if fname in _FORBIDDEN_FUNCS or any(fname.startswith(pfx) for pfx in _FORBIDDEN_FUNC_PREFIXES):
+                raise HarnessError(f"SQL {label} '{expr_sql}' contains disallowed function '{fname}'.")
     return parsed
 
 
@@ -121,7 +153,8 @@ def _compile_measure(measure: dict[str, Any], valid_cols: set[str]) -> tuple[str
         if where_expr:
             p = _validate_safe_expr(where_expr, f"measure '{alias}' where")
             used_cols |= _extract_columns_from_expr(p)
-            sql_expr = f"COUNT(DISTINCT CASE WHEN ({where_expr}) THEN {quote_ident(col)} END)"
+            safe_where = p.sql(dialect="duckdb")
+            sql_expr = f"COUNT(DISTINCT CASE WHEN ({safe_where}) THEN {quote_ident(col)} END)"
         else:
             sql_expr = f"COUNT(DISTINCT {quote_ident(col)})"
     elif op == "ratio":
@@ -134,14 +167,16 @@ def _compile_measure(measure: dict[str, Any], valid_cols: set[str]) -> tuple[str
         used_cols |= _extract_columns_from_expr(p_num) | _extract_columns_from_expr(p_den)
         scale = float(measure.get("scale", 1.0))
         scale_prefix = f"{scale} * " if scale != 1.0 else ""
-        sql_expr = f"({scale_prefix}CAST(({num}) AS DOUBLE) / NULLIF(CAST(({den}) AS DOUBLE), 0.0))"
+        safe_num = p_num.sql(dialect="duckdb")
+        safe_den = p_den.sql(dialect="duckdb")
+        sql_expr = f"({scale_prefix}CAST(({safe_num}) AS DOUBLE) / NULLIF(CAST(({safe_den}) AS DOUBLE), 0.0))"
     elif op == "expr":
         raw_expr = measure.get("expr")
         if not raw_expr:
             raise HarnessError(f"Expression measure '{alias}' requires 'expr'.")
         p = _validate_safe_expr(raw_expr, f"measure '{alias}' expr")
         used_cols |= _extract_columns_from_expr(p)
-        sql_expr = f"({raw_expr})"
+        sql_expr = f"({p.sql(dialect='duckdb')})"
     else:
         raise HarnessError(
             f"Unsupported measure op '{op}'. Allowed: sum, avg, min, max, count, count_distinct, ratio, expr."
@@ -241,15 +276,15 @@ def _build_where_clauses(
             end_v = f_val.get("end")
             if start_v:
                 _add(
-                    f"TRY_CAST({qc} AS DATE) >= CAST(? AS DATE)",
-                    f"TRY_CAST({qc} AS DATE) >= CAST({_sql_literal(str(start_v))} AS DATE)",
+                    f"TRY_CAST({qc} AS DATE) >= TRY_CAST(? AS DATE)",
+                    f"TRY_CAST({qc} AS DATE) >= TRY_CAST({_sql_literal(str(start_v))} AS DATE)",
                     [str(start_v)],
                     is_dim=False,
                 )
             if end_v:
                 _add(
-                    f"TRY_CAST({qc} AS DATE) <= CAST(? AS DATE)",
-                    f"TRY_CAST({qc} AS DATE) <= CAST({_sql_literal(str(end_v))} AS DATE)",
+                    f"TRY_CAST({qc} AS DATE) <= TRY_CAST(? AS DATE)",
+                    f"TRY_CAST({qc} AS DATE) <= TRY_CAST({_sql_literal(str(end_v))} AS DATE)",
                     [str(end_v)],
                     is_dim=False,
                 )
@@ -382,8 +417,16 @@ def compile_semantic_query(
         stmts = [s for s in parsed if s is not None]
         if len(stmts) != 1 or not isinstance(stmts[0], (exp.Select, exp.Union, exp.Subquery)):
             raise HarnessError("sql_query must be a single read-only SELECT statement.")
-        mentioned = {c.name for c in stmts[0].find_all(exp.Column) if c.name in valid_cols}
-        used_cols |= mentioned
+        if any(isinstance(node, exp.Star) for node in stmts[0].walk()):
+            used_cols = set(valid_cols)
+        else:
+            lower_map = {c.lower(): c for c in valid_cols}
+            mentioned = {
+                lower_map[c.name.lower()]
+                for c in stmts[0].find_all(exp.Column)
+                if c.name and c.name.lower() in lower_map
+            }
+            used_cols |= mentioned
         if not used_cols:
             used_cols = set(valid_cols)
         return CompiledQuery(
@@ -525,6 +568,7 @@ def extract_extra_view_columns_for_pruning(
 ) -> set[str]:
     """Use SQLGlot AST scope analysis to prune unused columns from `extra_views` during WASM export."""
     ev_valid = {c["name"] for c in extra_view_schema}
+    ev_lower = {c.lower(): c for c in ev_valid}
     raw_tpl = str(query_spec.get("sql_query") or "")
     if not raw_tpl.strip():
         return set(ev_valid)
@@ -562,16 +606,20 @@ def extract_extra_view_columns_for_pruning(
 
         for node in _walk_select_own_nodes(sel, sel):
             if isinstance(node, exp.Column) and node.name:
+                canonical = ev_lower.get(node.name.lower())
+                if not canonical:
+                    continue
                 if node.table:
-                    if node.table.lower() in aliases and node.name in ev_valid:
-                        cols.add(node.name)
-                elif node.name in ev_valid:
-                    cols.add(node.name)
+                    if node.table.lower() in aliases:
+                        cols.add(canonical)
+                else:
+                    cols.add(canonical)
 
         # Also pick up explicitly-qualified correlated references inside nested subqueries of this scope
         for col in sel.find_all(exp.Column):
-            if col.table and col.table.lower() in aliases and col.name in ev_valid:
-                cols.add(col.name)
+            canonical = ev_lower.get(col.name.lower()) if col.name else None
+            if col.table and col.table.lower() in aliases and canonical:
+                cols.add(canonical)
 
     if not matched_any_scope:
         return set(ev_valid)

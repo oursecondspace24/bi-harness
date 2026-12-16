@@ -9,7 +9,7 @@ import {
   setCanvas,
 } from "./canvasStore";
 import { cardFrameProps, cardStyle, isContainer } from "../components/CardNodes";
-import { CardCaptureActions } from "./PreviewBridge";
+import { CardCaptureActions, attachCardScreenshot } from "./PreviewBridge";
 import { IconMore, IconRefresh } from "../components/Icons";
 import { Dropdown } from "../components/ui";
 import { useReferenceHold } from "./useReferenceHold";
@@ -41,7 +41,7 @@ export function WidgetFrame({
   const [size, setSize] = useState<{ span: number; height?: number } | null>(
     null,
   );
-  const { showReference, onPointerDown, onClickCapture, dismissReference } =
+  const { showReference, anchor, onPointerDown, onContextMenu, onClickCapture, dismissReference } =
     useReferenceHold(!editing, () => reference(w));
   const chart = [
     "cohort_heatmap",
@@ -71,6 +71,7 @@ export function WidgetFrame({
         ...(size?.height ? { minHeight: size.height } : {}),
       }}
       onPointerDown={onPointerDown}
+      onContextMenu={onContextMenu}
       onClickCapture={onClickCapture}
       onClick={(e) => {
         if (!editing) return;
@@ -80,21 +81,43 @@ export function WidgetFrame({
       }}
     >
       {!editing && showReference && (
-        <button
-          type="button"
+        <div
+          role="menu"
           data-editor-only=""
           data-card-reference-action=""
-          className="bih-reference-hold"
-          aria-label={`引用卡片 ${w.title}`}
-          title={`引用卡片 ${w.title}`}
-          onClick={(event) => {
-            event.stopPropagation();
-            dismissReference();
-            reference(w);
-          }}
+          className="bih-reference-hold bih-reference-menu"
+          style={anchor ? { left: anchor.x, top: anchor.y, right: "auto" } : undefined}
         >
-          引用卡片
-        </button>
+          <button
+            type="button"
+            data-editor-only=""
+            data-card-reference-action=""
+            aria-label={`引用卡片 ${w.title}`}
+            title={`引用卡片 ${w.title}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              dismissReference();
+              reference(w);
+            }}
+          >
+            引用卡片
+          </button>
+          <button
+            type="button"
+            data-editor-only=""
+            data-card-reference-action=""
+            aria-label={`引用并截图 ${w.title}`}
+            title={`引用并截取 ${w.title} 的 PNG 附图`}
+            onClick={(event) => {
+              event.stopPropagation();
+              dismissReference();
+              reference(w);
+              void attachCardScreenshot(w);
+            }}
+          >
+            引用并截图
+          </button>
+        </div>
       )}
       {chosen && editing && (
         <div

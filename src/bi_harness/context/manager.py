@@ -22,6 +22,16 @@ VALID_PROPOSAL_TYPES = {
 }
 
 
+_PROPOSAL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+
+def _validate_proposal_id(proposal_id: str) -> str:
+    pid = str(proposal_id or "").strip()
+    if not _PROPOSAL_ID_RE.fullmatch(pid):
+        raise HarnessError(f"Invalid proposal_id '{proposal_id}'.")
+    return pid
+
+
 def _slugify(text: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff_-]+", "_", text.strip()).strip("_").lower()
     return slug[:60] or uuid.uuid4().hex[:8]
@@ -117,6 +127,7 @@ class ContextManager:
         return items
 
     def approve_proposal(self, proposal_id: str, *, reviewer: str = "analyst") -> dict[str, Any]:
+        proposal_id = _validate_proposal_id(proposal_id)
         pfile = self.proposals_dir / f"{proposal_id}.json"
         if not pfile.exists():
             raise NotFoundError(f"Proposal '{proposal_id}' not found.")
@@ -158,6 +169,7 @@ class ContextManager:
         return {"status": "approved", "proposal": prop}
 
     def reject_proposal(self, proposal_id: str, *, reason: str = "") -> dict[str, Any]:
+        proposal_id = _validate_proposal_id(proposal_id)
         pfile = self.proposals_dir / f"{proposal_id}.json"
         if not pfile.exists():
             raise NotFoundError(f"Proposal '{proposal_id}' not found.")

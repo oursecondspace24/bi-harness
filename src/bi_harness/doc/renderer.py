@@ -11,27 +11,146 @@ from __future__ import annotations
 
 import html
 import re
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 from typing import Iterable
 
 from bi_harness.doc.schemas import CalloutSpec, DataDocSpec, LineageSpec
 
-# Allowlisted inline HTML tags inside rich text cells (all others are escaped).
-_UNSAFE_TAG_RE = re.compile(
-    r"<\s*/?\s*(script|iframe|object|embed|style|link|meta|form|input|button)\b[^>]*>",
-    re.IGNORECASE,
-)
-_EVENT_ATTR_RE = re.compile(r"\s+on[a-z]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", re.IGNORECASE)
-_JS_URI_RE = re.compile(r"javascript\s*:", re.IGNORECASE)
+_ALLOWED_RICH_TAGS = frozenset({"code", "b", "strong", "i", "em", "br", "span", "sub", "sup", "small", "a"})
+_VOID_RICH_TAGS = frozenset({"br"})
+_SAFE_CLASS_RE = re.compile(r"^[a-zA-Z0-9 _-]{1,64}$")
+_SAFE_HREF_RE = re.compile(r"^(?:https?://|mailto:|#)", re.IGNORECASE)
+
+
+class _RichTextSanitizer(HTMLParser):
+    """Strict allowlist HTML sanitizer for documentation rich-text cells."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.parts: list[str] = []
+        self.stack: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t not in _ALLOWED_RICH_TAGS:
+            return
+        safe_attrs: list[str] = []
+        if t == "span":
+            for k, v in attrs:
+                if k.lower() == "class" and v and _SAFE_CLASS_RE.fullmatch(v.strip()):
+                    safe_attrs.append(f' class="{html.escape(v.strip(), quote=True)}"')
+                    break
+        elif t == "a":
+            href = next((v.strip() for k, v in attrs if k.lower() == "href" and v), "")
+            if href and _SAFE_HREF_RE.match(href):
+                safe_attrs.append(f' href="{html.escape(href, quote=True)}"')
+                safe_attrs.append(' target="_blank" rel="noopener noreferrer"')
+            else:
+                return
+        self.parts.append(f"<{t}{''.join(safe_attrs)}>")
+        if t not in _VOID_RICH_TAGS:
+            self.stack.append(t)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "br":
+            self.parts.append("<br>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self.stack:
+            while self.stack:
+                top = self.stack.pop()
+                self.parts.append(f"</{top}>")
+                if top == t:
+                    break
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(html.escape(data, quote=True))
+
+    def handle_entityref(self, name: str) -> None:
+        self.parts.append(f"&{html.escape(name, quote=True)};")
+
+    def handle_charref(self, name: str) -> None:
+        self.parts.append(f"&#{html.escape(name, quote=True)};")
+
+    def finish(self) -> str:
+        while self.stack:
+            self.parts.append(f"</{self.stack.pop()}>")
+        return "".join(self.parts)
 
 
 def _safe_rich(text: str) -> str:
-    """Permit safe documentation markup (<code>, <b>, <br>, <span>) while stripping dangerous tags/handlers."""
+    """Permit only safe inline documentation markup while escaping all other tags and attributes."""
     if not text:
         return ""
-    cleaned = _UNSAFE_TAG_RE.sub(lambda m: html.escape(m.group(0)), text)
-    cleaned = _EVENT_ATTR_RE.sub("", cleaned)
-    cleaned = _JS_URI_RE.sub("", cleaned)
-    return cleaned
+    parser = _RichTextSanitizer()
+    parser.feed(text)
+    parser.close()
+    return parser.finish()
+
+
+_ALLOWED_SVG_TAGS = {
+    "svg": "svg",
+    "g": "g",
+    "defs": "defs",
+    "marker": "marker",
+    "rect": "rect",
+    "circle": "circle",
+    "ellipse": "ellipse",
+    "line": "line",
+    "polyline": "polyline",
+    "polygon": "polygon",
+    "path": "path",
+    "text": "text",
+    "tspan": "tspan",
+    "title": "title",
+    "desc": "desc",
+    "lineargradient": "linearGradient",
+    "radialgradient": "radialGradient",
+    "stop": "stop",
+}
+_DANGEROUS_SVG_VAL_RE = re.compile(r"(?:javascript|vbscript|data)\s*:|expression\s*\(|url\s*\(\s*['\"]?\s*https?:", re.IGNORECASE)
+
+
+def _sanitize_svg_raw(svg_raw: str) -> str | None:
+    """Validate and rebuild inline SVG using a strict tag/attribute allowlist."""
+    raw = (svg_raw or "").strip()
+    if not raw.startswith("<svg") or "<!DOCTYPE" in raw.upper() or "<!ENTITY" in raw.upper():
+        return None
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return None
+
+    def _clean(el: ET.Element) -> ET.Element | None:
+        local = el.tag.rsplit("}", 1)[-1].lower() if isinstance(el.tag, str) else ""
+        canonical = _ALLOWED_SVG_TAGS.get(local)
+        if not canonical:
+            return None
+        clean_attrs: dict[str, str] = {}
+        for k, v in el.attrib.items():
+            attr_local = k.rsplit("}", 1)[-1].lower()
+            if attr_local.startswith("on") or attr_local in ("href", "src", "formaction"):
+                continue
+            val = str(v or "")
+            if _DANGEROUS_SVG_VAL_RE.search(val):
+                continue
+            clean_attrs[k.rsplit("}", 1)[-1]] = val
+        out = ET.Element(canonical, clean_attrs)
+        out.text = el.text
+        for child in el:
+            cleaned_child = _clean(child)
+            if cleaned_child is not None:
+                cleaned_child.tail = child.tail
+                out.append(cleaned_child)
+        return out
+
+    sanitized = _clean(root)
+    if sanitized is None or sanitized.tag != "svg":
+        return None
+    return ET.tostring(sanitized, encoding="unicode")
 
 
 def _esc(text: str | None) -> str:
@@ -413,8 +532,8 @@ def _render_callouts(items: Iterable[CalloutSpec]) -> str:
 
 
 def _render_lineage_svg(lin: LineageSpec, default_table_name: str) -> str:
-    if lin.svg_raw and lin.svg_raw.strip().startswith("<svg"):
-        return f'<div class="lineage-container">\n{lin.svg_raw.strip()}\n</div>'
+    if lin.svg_raw and (safe_svg := _sanitize_svg_raw(lin.svg_raw)):
+        return f'<div class="lineage-container">\n{safe_svg}\n</div>'
 
     up_nodes = lin.upstream_nodes
     cte_steps = lin.cte_steps

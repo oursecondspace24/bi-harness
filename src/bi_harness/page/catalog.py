@@ -356,16 +356,17 @@ class CatalogManager:
         return {"status": "ok", "scope": scope, "component": parsed, "path": str(out)}
 
     def delete_item(self, kind: Literal["themes", "templates", "modules", "components"], item_id: str) -> dict[str, Any]:
+        safe_id = _check_slug(item_id)
         removed = False
         for _scope, root in self._roots():
-            fp = root / kind / f"{item_id}.json"
+            fp = root / kind / f"{safe_id}.json"
             if fp.exists():
                 fp.unlink()
                 removed = True
         if not removed:
-            raise NotFoundError(f"Catalog item {kind}/{item_id} not found.")
-        emit_event(self.workspace, "catalog_updated", {"kind": kind, "id": item_id, "deleted": True})
-        return {"status": "ok", "deleted": f"{kind}/{item_id}"}
+            raise NotFoundError(f"Catalog item {kind}/{safe_id} not found.")
+        emit_event(self.workspace, "catalog_updated", {"kind": kind, "id": safe_id, "deleted": True})
+        return {"status": "ok", "deleted": f"{kind}/{safe_id}"}
 
     def instantiate_module(
         self,

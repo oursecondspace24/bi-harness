@@ -5,12 +5,15 @@ import os
 import signal
 import tempfile
 
+from bi_harness.core.env import sanitized_subprocess_env
+
 
 async def run(root, command):
     with tempfile.TemporaryFile() as out:
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=root,
+            env=sanitized_subprocess_env(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=out,
             stderr=asyncio.subprocess.STDOUT,

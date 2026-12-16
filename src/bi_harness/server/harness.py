@@ -85,6 +85,7 @@ def router(ws):
             file_refs=body.get("file_refs", []),
             effort=body.get("effort"),
             target_widget_id=body.get("target_widget_id"),
+            target_subcard=body.get("target_subcard"),
             revision=body.get("revision"),
         )
 

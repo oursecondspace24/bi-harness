@@ -1,6 +1,6 @@
 {
   "name": "bi-harness-shell",
-  "version": "3.2.9",
+  "version": "0.2.10",
   "private": true,
   "type": "module",
   "scripts": {

@@ -98,8 +98,8 @@ test('a single model selector exposes supported thinking levels and resets after
   const choices = within(screen.getByRole('dialog', { name: '模型与思考强度' }));
   fireEvent.click(choices.getByRole('button', { name: /思考强度/ }));
   const effortMenu = within(choices.getByRole('menu', { name: '选择思考强度' }));
-  expect(effortMenu.queryByRole('menuitemradio', { name: '极高' })).toBeNull();
-  fireEvent.click(effortMenu.getByRole('menuitemradio', { name: '高' }));
+  expect(effortMenu.queryByRole('menuitemradio', { name: /极高/ })).toBeNull();
+  fireEvent.click(effortMenu.getByRole('menuitemradio', { name: '高 (high)' }));
   expect(options.onSession).toHaveBeenCalledWith({ effort: 'high' });
   fireEvent.click(choices.getByRole('button', { name: 'Beta · Primary' }));
   expect(options.onSession).toHaveBeenCalledWith({ planner: 'p::alt', effort: 'default' });

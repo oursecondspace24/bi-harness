@@ -105,8 +105,8 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
 
         def run():
             p = models.scope(ws, project_id, document_id)
+            src = DirectorySandbox(ws, p).resolve_safe_path(source)
             if p.document_id:
-                src = DirectorySandbox(ws, p).resolve_safe_path(source)
                 return models.ingest(
                     ws,
                     p,
@@ -118,7 +118,7 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
                     source_table=source_table,
                     source_schema=source_schema,
                 )
-            return ingest_data(ws, p, source=source, table_name=table_name, sheet_name=sheet_name)
+            return ingest_data(ws, p, source=str(src), table_name=table_name, sheet_name=sheet_name)
 
         return _safe_json(run)
 
@@ -136,10 +136,11 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
 
         def run():
             p = models.scope(ws, project_id, document_id)
+            safe_sql_file = str(DirectorySandbox(ws, p).resolve_safe_path(sql_file)) if sql_file else None
             if p.document_id:
                 sql = DirectorySandbox(ws, p).resolve_safe_path(sql_file).read_text("utf8") if sql_file else sql_text
                 return models.upsert(ws, p, view_name, sql, strict, revision)
-            return upsert_view(ws, p, view_name=view_name, sql_text=sql_text, sql_file=sql_file, strict=strict)
+            return upsert_view(ws, p, view_name=view_name, sql_text=sql_text, sql_file=safe_sql_file, strict=strict)
 
         return _safe_json(run)
 
@@ -187,9 +188,13 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
     @exposed
     def py_run(script_path: str, hypothesis: str, project_id: str | None = None) -> str:
         """Execute an exploration script in the controlled Python sandbox (read-only main DB, rw scratch DB, stdout circuit breaker)."""
-        return _safe_json(
-            lambda: run_python_sandbox(ws, ws.get_project(project_id), script_path=script_path, hypothesis=hypothesis)
-        )
+
+        def run():
+            p = ws.get_project(project_id)
+            safe_script = str(DirectorySandbox(ws, p).resolve_safe_path(script_path))
+            return run_python_sandbox(ws, p, script_path=safe_script, hypothesis=hypothesis)
+
+        return _safe_json(run)
 
     @exposed
     def skill_list() -> str:
@@ -347,11 +352,12 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
     def document_save(
         project_id: str, document_id: str, revision: str, path: str | None = None, datasets: list[str] | None = None
     ) -> str:
-        return _safe_json(
-            lambda: documents.save(
-                ws, documents.document(ws.get_project(project_id), document_id), path, revision, datasets
-            )
-        )
+        def run():
+            d = documents.document(ws.get_project(project_id), document_id)
+            safe_path = DirectorySandbox(ws, d).resolve_safe_path(path) if path is not None else None
+            return documents.save(ws, d, safe_path, revision, datasets)
+
+        return _safe_json(run)
 
     @exposed
     def document_external(
@@ -448,14 +454,24 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
     @exposed
     def doc_export(doc_id: str, output_path: str | None = None, project_id: str | None = None) -> str:
         """Export a dataset documentation contract to a standalone 8-section interactive HTML file."""
-        return _safe_json(
-            lambda: DataDocManager(ws, ws.get_project(project_id)).export_doc(doc_id, output_path=output_path)
-        )
+
+        def run():
+            p = ws.get_project(project_id)
+            safe_out = str(DirectorySandbox(ws, p).resolve_safe_path(output_path)) if output_path else None
+            return DataDocManager(ws, p).export_doc(doc_id, output_path=safe_out)
+
+        return _safe_json(run)
 
     @exposed
     def doc_export_all(output_dir: str | None = None, project_id: str | None = None) -> str:
         """Export all dataset documentation contracts in the project to standalone HTML files."""
-        return _safe_json(lambda: DataDocManager(ws, ws.get_project(project_id)).export_all_docs(output_dir=output_dir))
+
+        def run():
+            p = ws.get_project(project_id)
+            safe_dir = str(DirectorySandbox(ws, p).resolve_safe_path(output_dir, allow_root=True)) if output_dir else None
+            return DataDocManager(ws, p).export_all_docs(output_dir=safe_dir)
+
+        return _safe_json(run)
 
     @exposed
     def context_index() -> str:
@@ -501,11 +517,13 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         path: str, copy: bool = False, description: str = "", project_id: str | None = None, document_id: str = ""
     ) -> str:
         """Register an Excel/CSV/Parquet/JSON file for zero-table Explore (by reference or copied into sources/)."""
-        return _safe_json(
-            lambda: SourceManager(ws, models.scope(ws, project_id, document_id)).register_local_path(
-                path=path, copy=copy, description=description
-            )
-        )
+
+        def run():
+            p = models.scope(ws, project_id, document_id)
+            safe_path = str(DirectorySandbox(ws, p).resolve_safe_path(path))
+            return SourceManager(ws, p).register_local_path(path=safe_path, copy=copy, description=description)
+
+        return _safe_json(run)
 
     @exposed
     def source_list(project_id: str | None = None, document_id: str = "") -> str:

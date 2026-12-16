@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { PageCanvas } from '../components/PageCanvas';
 import { registerCustomThemes } from '../themes/tokens';
 import type { CatalogData, MetricTreeData } from '../types';
-import { applyFilters, clearCanvas, initCanvas, path, request, useCanvas, type CanvasSnapshot } from './canvasStore';
+import { applyFilters, clearCanvas, initCanvas, path, request, setCanvas, useCanvas, type CanvasSnapshot } from './canvasStore';
 import { StudioHtml } from './StudioHtml';
 
 type DisplaySnapshot = CanvasSnapshot & {
@@ -62,7 +62,7 @@ export function BoardDisplay({ projectId, documentId }: { projectId: string; doc
 
   return (
     <main className="hs-board-display st-dashboard" aria-label="独立看板">
-      {error || notice ? (
+      {error || (!page && notice) ? (
         <div className="hs-display-status" role="alert">
           <strong>无法加载看板</strong>
           <span>{error || notice}</span>
@@ -71,16 +71,48 @@ export function BoardDisplay({ projectId, documentId }: { projectId: string; doc
           </button>
         </div>
       ) : page ? (
-        <StudioHtml visible readOnly>
-          <PageCanvas
-            page={page}
-            widgetData={results}
-            activeFilters={filters}
-            onApplyFilters={applyFilters}
-            metricTree={metadata?.metric_tree}
-            customComponents={components}
-          />
-        </StudioHtml>
+        <>
+          {notice && (
+            <div
+              role="status"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '10px',
+                padding: '8px 14px',
+                background: 'var(--ui-surface, #fff7ed)',
+                borderBottom: '1px solid var(--ui-border, #fed7aa)',
+                fontSize: '12.5px',
+              }}
+            >
+              <span>{notice}</span>
+              <span style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+                <button type="button" className="cdx-btn cdx-btn-sm" onClick={() => setRetry((n) => n + 1)}>
+                  刷新
+                </button>
+                <button
+                  type="button"
+                  className="cdx-btn cdx-btn-sm"
+                  aria-label="关闭提示"
+                  onClick={() => setCanvas({ notice: '' })}
+                >
+                  关闭
+                </button>
+              </span>
+            </div>
+          )}
+          <StudioHtml visible readOnly>
+            <PageCanvas
+              page={page}
+              widgetData={results}
+              activeFilters={filters}
+              onApplyFilters={applyFilters}
+              metricTree={metadata?.metric_tree}
+              customComponents={components}
+            />
+          </StudioHtml>
+        </>
       ) : (
         <div className="hs-display-status" role="status">
           正在加载看板…

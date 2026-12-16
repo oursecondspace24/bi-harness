@@ -15,12 +15,14 @@ import time
 import uuid
 import zipfile
 from contextlib import contextmanager
+from ipaddress import ip_address
 from pathlib import Path, PurePosixPath
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 import yaml
 
+from bi_harness.core.env import sanitized_subprocess_env
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.global_config import get_bih_home, get_effective_global_skills_dirs, load_global_settings
 from bi_harness.core.storage import RevisionConflict, fingerprint, replace_json
@@ -196,22 +198,45 @@ def _digest(root):
     return fingerprint([(str(p), hashlib.sha256((root / p).read_bytes()).hexdigest()) for p in _files(root)])
 
 
-def _fetch(source, folder, ref):
-    url = urlsplit(source)
+def _validate_https_source(raw_url: str):
+    url = urlsplit(raw_url)
     if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise HarnessError("请使用不含认证信息的 HTTPS 地址")
+    host = url.hostname.lower().rstrip(".")
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
+        raise HarnessError("禁止从本地回环地址下载远程技能")
+    try:
+        ip = ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (
+        ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    ):
+        raise HarnessError("禁止从内网或回环地址下载远程技能")
+    return url
+
+
+def _fetch(source, folder, ref):
+    url = _validate_https_source(source)
     path = unquote(url.path).rstrip("/")
     if path.lower().endswith((".zip", "/skill.md")):
         artifact = folder / "download"
-        with (
-            httpx.stream("GET", source, follow_redirects=True, timeout=30) as response,
-            artifact.open("wb") as handle,
-        ):
-            response.raise_for_status()
-            for chunk in response.iter_bytes(65536):
-                if handle.tell() + len(chunk) > _LIMIT:
-                    raise HarnessError("技能包超过 24 MiB")
-                handle.write(chunk)
+        current_url = source
+        for _ in range(6):
+            with httpx.stream("GET", current_url, follow_redirects=False, timeout=30) as response:
+                if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
+                    current_url = urljoin(current_url, response.headers["location"])
+                    _validate_https_source(current_url)
+                    continue
+                response.raise_for_status()
+                with artifact.open("wb") as handle:
+                    for chunk in response.iter_bytes(65536):
+                        if handle.tell() + len(chunk) > _LIMIT:
+                            raise HarnessError("技能包超过 24 MiB")
+                        handle.write(chunk)
+                break
+        else:
+            raise HarnessError("下载重定向次数过多")
         if path.lower().endswith("/skill.md"):
             directory = folder / "raw" / Path(path).parent.name
             directory.mkdir(parents=True)
@@ -220,19 +245,49 @@ def _fetch(source, folder, ref):
         return artifact, ""
     if not shutil.which("git"):
         raise HarnessError("当前系统未安装 Git，请改用 ZIP URL 或本地目录")
-    args = ["git", "clone", "--depth=1", "--single-branch", "--quiet"]
+    args = [
+        "git",
+        "clone",
+        "--depth=1",
+        "--single-branch",
+        "--quiet",
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.process=",
+    ]
     if ref:
         if not re.fullmatch(r"[\w][\w./-]{0,199}", ref):
             raise HarnessError("无效分支或版本")
         args.extend(["--branch", ref])
     repo = folder / "repo"
+    git_env = sanitized_subprocess_env(
+        {
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_COUNT": "5",
+            "GIT_CONFIG_KEY_0": "core.symlinks",
+            "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "core.hooksPath",
+            "GIT_CONFIG_VALUE_1": "/dev/null",
+            "GIT_CONFIG_KEY_2": "protocol.file.allow",
+            "GIT_CONFIG_VALUE_2": "never",
+            "GIT_CONFIG_KEY_3": "filter.lfs.smudge",
+            "GIT_CONFIG_VALUE_3": "",
+            "GIT_CONFIG_KEY_4": "filter.lfs.process",
+            "GIT_CONFIG_VALUE_4": "",
+        }
+    )
     subprocess.run(
         [*args, "--", source, str(repo)],
         check=True,
         capture_output=True,
         timeout=60,
         stdin=subprocess.DEVNULL,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        env=git_env,
     )
     return repo, subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=5
@@ -241,15 +296,21 @@ def _fetch(source, folder, ref):
 
 def _unpack(archive, folder):
     with zipfile.ZipFile(archive) as z:
-        if len(z.infolist()) > 1200 or sum(m.file_size for m in z.infolist()) > _LIMIT:
+        infos = z.infolist()
+        if len(infos) > 1200 or sum(m.file_size for m in infos) > _LIMIT:
             raise HarnessError("压缩包内容过多")
-        for item in z.infolist():
+        total_written = 0
+        for item in infos:
             rel = _relative(item.filename)
             if not item.is_dir() and not stat.S_ISLNK(item.external_attr >> 16):
                 dest = folder / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with z.open(item) as f, dest.open("xb") as target:
-                    shutil.copyfileobj(f, target)
+                    while chunk := f.read(65536):
+                        total_written += len(chunk)
+                        if total_written > _LIMIT:
+                            raise HarnessError("压缩包内容过多")
+                        target.write(chunk)
     return folder
 
 

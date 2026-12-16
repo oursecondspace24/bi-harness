@@ -215,6 +215,7 @@ function SettingsPage({
   const [section, select] = useState<Page>(initialSection);
   const [settings, setSettings] = useState<Settings>();
   const [saved, setSaved] = useState<Settings>();
+  const [warningInput, setWarningInput] = useState('200');
   const [busy, toggle] = useState(false),
     [message, report] = useState('');
   const back = useRef<HTMLButtonElement>(null);
@@ -228,6 +229,7 @@ function SettingsPage({
         if (current) {
           setSettings(d.settings);
           setSaved(d.settings);
+          setWarningInput(String(d.settings.bihx_warning_mb ?? 200));
           const sendMode = d.settings.default_send_mode === 'queue' ? 'queue' : 'steer';
           try {
             localStorage.setItem('bih:default-send-mode', sendMode);
@@ -283,9 +285,11 @@ function SettingsPage({
       !(await confirmAction('将完全访问设为默认权限？继承全局设置的项目将允许助手直接执行命令与跨目录读写。'))
     )
       return;
+    const trimmedWarning = warningInput.trim();
+    const parsedWarning = /^\d+$/.test(trimmedWarning) ? Number(trimmedWarning) : NaN;
     if (
       section === 'projects' &&
-      (!Number.isInteger(bihx_warning_mb) || bihx_warning_mb < 1 || bihx_warning_mb > 4096)
+      (!Number.isInteger(parsedWarning) || parsedWarning < 1 || parsedWarning > 4096)
     ) {
       report('请设置 1 到 4096 MB 之间的整数。');
       return;
@@ -295,12 +299,14 @@ function SettingsPage({
         ? { default_permission_mode, default_editor, default_send_mode }
         : section === 'mcp'
           ? { mcp_client, mcp_server }
-          : { shared_knowledge_dir, bihx_warning_mb };
+          : { shared_knowledge_dir, bihx_warning_mb: parsedWarning };
     toggle(true);
     report('');
     try {
       const d = await request<{ settings: Settings }>('/api/settings/global', 'POST', patch);
+      setSettings(d.settings);
       setSaved(d.settings);
+      setWarningInput(String(d.settings.bihx_warning_mb ?? 200));
       if (section === 'general') {
         try {
           localStorage.setItem('bih:default-send-mode', default_send_mode);
@@ -390,7 +396,6 @@ function SettingsPage({
                   <option value="system">系统默认</option>
                 </Select>
               </label>
-              {saveButton}
             </section>
             <section className="pref-card">
               <h3>助手工作时如何处理新消息</h3>
@@ -440,8 +445,20 @@ function SettingsPage({
                       type="number"
                       min={1}
                       max={4096}
-                      value={settings.bihx_warning_mb ?? 200}
-                      onChange={(e) => change({ bihx_warning_mb: +e.target.value })}
+                      value={warningInput}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setWarningInput(raw);
+                        report('');
+                        if (/^\d+$/.test(raw.trim())) {
+                          change({ bihx_warning_mb: Number(raw.trim()) });
+                        }
+                      }}
+                      onBlur={() => {
+                        if (!warningInput.trim() && settings) {
+                          setWarningInput(String(settings.bihx_warning_mb ?? 200));
+                        }
+                      }}
                     />
                   </label>
                   <label>

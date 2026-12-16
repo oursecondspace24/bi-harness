@@ -22,6 +22,7 @@ import sqlglot
 from sqlglot import exp
 
 from bi_harness.assets.manager import AssetManager
+from bi_harness.core.env import sanitized_subprocess_env
 from bi_harness.core.errors import HarnessError, NotFoundError
 from bi_harness.core.events import emit_event
 from bi_harness.core.storage import RevisionConflict, fingerprint, replace_text
@@ -250,6 +251,8 @@ class DirectorySandbox:
             except PermissionError:
                 return []
             for child in children:
+                if child.is_symlink():
+                    continue
                 name = child.name
                 if name in IGNORED_DIRS:
                     continue
@@ -445,8 +448,8 @@ class DirectorySandbox:
 
     def delete_path(self, rel_path: str) -> dict[str, Any]:
         target = self.resolve_safe_path(rel_path)
-        if target == self.root:
-            raise HarnessError("Cannot delete workspace root.")
+        if target == self.root or any(target == base for base in self.extra_map.values()):
+            raise HarnessError("Cannot delete workspace or mounted root.")
         if not target.exists():
             raise NotFoundError(f"Path not found: {rel_path}")
         if target.is_dir():
@@ -462,11 +465,30 @@ class DirectorySandbox:
         )
         return {"status": "ok", "deleted": rel_path}
 
+    def _walk_safe_entries(self):
+        """Yield non-symlink paths under primary root and all mounted extra roots."""
+        for base in [self.root, *self.extra_map.values()]:
+            if not base.is_dir():
+                continue
+            for folder, dirs, files in os.walk(base, followlinks=False):
+                folder_p = Path(folder)
+                kept_dirs: list[str] = []
+                for d in sorted(dirs):
+                    dp = folder_p / d
+                    if d in IGNORED_DIRS or d == ".bih" or dp.is_symlink():
+                        continue
+                    kept_dirs.append(d)
+                    yield dp
+                dirs[:] = kept_dirs
+                for f in sorted(files):
+                    fp = folder_p / f
+                    if f == ".bih" or fp.is_symlink():
+                        continue
+                    yield fp
+
     def glob_files(self, pattern: str = "*", *, limit: int = 200) -> dict[str, Any]:
         matches: list[dict[str, Any]] = []
-        for p in sorted(self.root.rglob("*")):
-            if any(part in IGNORED_DIRS or part == ".bih" for part in p.relative_to(self.root).parts):
-                continue
+        for p in self._walk_safe_entries():
             rel = self.rel_posix(p)
             if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(p.name, pattern):
                 matches.append({"path": rel, "kind": "dir" if p.is_dir() else classify_file(p)})
@@ -483,19 +505,17 @@ class DirectorySandbox:
             rx = re.compile(re.escape(query), re.IGNORECASE)
         hits: list[dict[str, Any]] = []
         text_exts = SQL_EXTS | PY_EXTS | MD_EXTS | JSON_EXTS | {".csv", ".tsv"}
-        for p in sorted(self.root.rglob("*")):
+        for p in self._walk_safe_entries():
             if not p.is_file() or p.suffix.lower() not in text_exts:
-                continue
-            if any(part in IGNORED_DIRS or part == ".bih" for part in p.relative_to(self.root).parts):
                 continue
             rel = self.rel_posix(p)
             if glob_pattern != "*" and not (
                 fnmatch.fnmatch(rel, glob_pattern) or fnmatch.fnmatch(p.name, glob_pattern)
             ):
                 continue
-            if p.stat().st_size > 2 * 1024 * 1024:
-                continue
             try:
+                if p.stat().st_size > 2 * 1024 * 1024:
+                    continue
                 lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 continue
@@ -822,12 +842,15 @@ except Exception:
 """
         runner_script.write_text(wrapper, encoding="utf-8")
 
-        env = os.environ.copy()
-        env["BIH_DB_PATH"] = str(self.project.duckdb_path)
-        env["BIH_SCRATCH_DB_PATH"] = str(self.project.scratch_duckdb_path)
-        env["BIH_PROJECT_ROOT"] = str(self.root)
-        env["BIH_EXTRA_DIRS"] = json.dumps({k: str(v) for k, v in self.extra_map.items()}, ensure_ascii=False)
-        env["MPLBACKEND"] = "Agg"
+        env = sanitized_subprocess_env(
+            {
+                "BIH_DB_PATH": str(self.project.duckdb_path),
+                "BIH_SCRATCH_DB_PATH": str(self.project.scratch_duckdb_path),
+                "BIH_PROJECT_ROOT": str(self.root),
+                "BIH_EXTRA_DIRS": json.dumps({k: str(v) for k, v in self.extra_map.items()}, ensure_ascii=False),
+                "MPLBACKEND": "Agg",
+            }
+        )
 
         try:
             proc = subprocess.run(
@@ -850,9 +873,9 @@ except Exception:
             images: list[dict[str, Any]] = []
             asset_mgr = AssetManager(self.workspace, self.project)
             for png in sorted(out_dir.glob("chart_*.png")):
-                rec = asset_mgr.save_image_bytes(
+                rec = asset_mgr.save_image(
                     filename=f"py_{int(time.time())}_{png.name}",
-                    content=png.read_bytes(),
+                    data_bytes=png.read_bytes(),
                     tag="py_output",
                     caption=f"Python 输出图表 ({rel_path or 'snippet'})",
                 )

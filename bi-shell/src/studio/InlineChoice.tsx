@@ -63,6 +63,17 @@ export function InlineChoice({ prompt, approval, busy, onAnswer, onCancel }: Pro
       }
       return;
     }
+    if (
+      !approval &&
+      e.key === 'Enter' &&
+      !(e.target instanceof HTMLTextAreaElement) &&
+      !(e.target instanceof HTMLButtonElement) &&
+      ready
+    ) {
+      e.preventDefault();
+      if (!e.repeat) submit();
+      return;
+    }
     if (e.target instanceof HTMLTextAreaElement || !/^[1-9]$/.test(e.key)) return;
     const index = Number(e.key) - 1;
     if (!choices[index]) return;
@@ -132,6 +143,9 @@ export function InlineChoice({ prompt, approval, busy, onAnswer, onCancel }: Pro
         />
       )}
       <div className="bih-choice-actions">
+        <small style={{ marginRight: 'auto', fontSize: '11px', color: 'var(--ui-muted)' }}>
+          {approval ? `按数字选择 · ${shortcut}+Enter 确认` : `按数字选择 · Enter 或 ${shortcut}+Enter 提交`}
+        </small>
         {!approval && selected.length > 0 && (
           <button type="button" className="bih-choice-clear" disabled={busy} onClick={() => setSelected([])}>
             清除选择

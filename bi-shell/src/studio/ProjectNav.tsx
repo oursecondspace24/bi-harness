@@ -106,7 +106,8 @@ function elapsed(iso?: string) {
 }
 
 function LocalBoardLabel({ file }: { file: StandaloneFile }) {
-  const directory = file.path.slice(0, -file.title.length);
+  const idx = Math.max(file.path.lastIndexOf('/'), file.path.lastIndexOf('\\'));
+  const directory = idx >= 0 ? file.path.slice(0, idx + 1) : '';
   return (
     <span className="hs-local-board">
       {file.title}
@@ -137,6 +138,8 @@ function ProjectGroup({
   const [recent, setRecent] = useState<Session[]>(),
     [failed, setFailed] = useState(false);
   const expand = opened || !!query || archived;
+  const running = nav.jobs.filter((j) => j.project_id === project.id);
+  const runningKey = running.map((j) => `${j.job_id}:${j.session_id || ''}:${j.status}`).join('|');
   useEffect(() => {
     if (active) setOpen(true);
   }, [active, sid]);
@@ -152,7 +155,7 @@ function ProjectGroup({
         if (!ctrl.signal.aborted) setFailed(true);
       });
     return () => ctrl.abort();
-  }, [project.id, active, expand, nav.jobs]);
+  }, [project.id, active, expand, runningKey]);
   const sessions = active ? nav.sessions : recent;
   const local = project.standalone?.[0];
   const match =
@@ -173,7 +176,6 @@ function ProjectGroup({
       onError(String(e));
     }
   }
-  const running = nav.jobs.filter((j) => j.project_id === project.id);
   return (
     <section className="hs-project" aria-label={project.title}>
       <div className="hs-line hs-project-row" data-current={active}>
@@ -312,18 +314,23 @@ export function ProjectNav(props: NavProps) {
     [showSearch, toggle] = useState(false);
   const [visible, setVisible] = useState(true);
   const [editing, rename] = useState<{ pid: string; id: string; title: string }>();
+  const [savingRename, setSavingRename] = useState(false);
   const [error, setError] = useState('');
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (showSearch) input.current?.focus();
   }, [showSearch]);
   async function submit() {
-    if (!editing?.title.trim()) return;
+    if (!editing?.title.trim() || savingRename) return;
+    setSavingRename(true);
+    setError('');
     try {
       await props.edit(editing.pid, editing.id, { title: editing.title.trim() });
       rename(undefined);
     } catch (e) {
       setError(String(e));
+    } finally {
+      setSavingRename(false);
     }
   }
   function reset() {
@@ -439,15 +446,22 @@ export function ProjectNav(props: NavProps) {
       {editing && (
         <Dialog
           open
+          busy={savingRename}
           title="重命名聊天"
-          onClose={() => rename(undefined)}
+          onClose={() => {
+            if (!savingRename) rename(undefined);
+          }}
           footer={
             <>
-              <button className="cdx-btn" onClick={() => rename(undefined)}>
+              <button className="cdx-btn" disabled={savingRename} onClick={() => rename(undefined)}>
                 取消
               </button>
-              <button className="cdx-btn cdx-btn-dark" disabled={!editing.title.trim()} onClick={() => void submit()}>
-                保存
+              <button
+                className="cdx-btn cdx-btn-dark"
+                disabled={savingRename || !editing.title.trim()}
+                onClick={() => void submit()}
+              >
+                {savingRename ? '保存中…' : '保存'}
               </button>
             </>
           }
@@ -456,11 +470,12 @@ export function ProjectNav(props: NavProps) {
             autoFocus
             className="cdx-input"
             value={editing.title}
+            disabled={savingRename}
             maxLength={100}
             aria-label="聊天名称"
             onChange={(e) => rename({ ...editing, title: e.target.value })}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) void submit();
             }}
           />
           {error && <div role="alert">{error}</div>}

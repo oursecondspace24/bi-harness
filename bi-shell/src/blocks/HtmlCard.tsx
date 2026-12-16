@@ -6,12 +6,38 @@ import frameCode from './htmlFrame.js?raw';
 import './html-card.css';
 
 export type Params = Record<string, unknown>;
+export type HtmlSubcardInfo = {
+  id: string;
+  title: string;
+  summary?: string;
+};
+export type HtmlReferencePayload = {
+  subcard?: HtmlSubcardInfo | null;
+  withScreenshot?: boolean;
+  png?: string;
+  cropped?: boolean;
+  fullHeight?: number;
+  captureError?: string;
+};
+export type HtmlCaptureOptions = {
+  pixelRatio?: number;
+  subcardId?: string;
+  cropTop?: number;
+  cropHeight?: number;
+};
+export type HtmlCaptureResult = {
+  png: string;
+  cropped?: boolean;
+  fullHeight?: number;
+};
 export type BoardRuntime = {
   key: string;
   change: unknown;
   filters: Params;
   raw?: boolean;
+  canReference?: boolean;
   exit?: () => void;
+  reference?: (widgetId: string, payload: HtmlReferencePayload) => void;
   send: (op: string, args: Params, widgetId: string) => Promise<unknown>;
 };
 export const HtmlRuntime = createContext<BoardRuntime | null>(null);
@@ -39,7 +65,7 @@ function isolatedDocument(html: string, generation: string, title: string) {
 <style>html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block}body{overflow:hidden}</style>
 </head><body><script>
 const card = document.createElement('iframe');
-card.setAttribute('sandbox', 'allow-scripts');
+card.setAttribute('sandbox', 'allow-scripts allow-downloads');
 card.referrerPolicy = 'no-referrer';
 card.title = ${literal(title)};
 function ready(event) {
@@ -54,7 +80,11 @@ document.body.append(card);
 </script></body></html>`;
 }
 
-export function captureHtmlFrame(frame: HTMLIFrameElement, pixelRatio = 2): Promise<string> {
+export function captureHtmlFrameResult(
+  frame: HTMLIFrameElement,
+  options: HtmlCaptureOptions = {},
+): Promise<HtmlCaptureResult> {
+  const pixelRatio = options.pixelRatio ?? 2;
   return new Promise((resolve, reject) => {
     const link = frames.get(frame);
     if (!link || link.closed.aborted) return reject(Error('HTML 卡片已切换'));
@@ -75,13 +105,17 @@ export function captureHtmlFrame(frame: HTMLIFrameElement, pixelRatio = 2): Prom
       if (event.data?.capture !== capture) return;
       cleanup();
       if (typeof event.data.png === 'string' && event.data.png.startsWith('data:image/png;base64,'))
-        resolve(event.data.png);
-      else reject(Error('无法截取 HTML 卡片'));
+        resolve({
+          png: event.data.png,
+          cropped: Boolean(event.data.cropped),
+          fullHeight: typeof event.data.fullHeight === 'number' ? event.data.fullHeight : undefined,
+        });
+      else reject(Error(event.data?.error ? `无法截取 HTML 卡片：${String(event.data.error)}` : '无法截取 HTML 卡片'));
     };
     const timeout = setTimeout(() => {
       cleanup();
       reject(Error('HTML 卡片截图超时'));
-    }, 8000);
+    }, 15000);
     link.closed.addEventListener('abort', close, { once: true });
     // Editing mode can remount a card immediately before the user captures it.
     // Wait for the authenticated channel, within the same deadline as the capture.
@@ -90,13 +124,23 @@ export function captureHtmlFrame(frame: HTMLIFrameElement, pixelRatio = 2): Prom
       port = socket;
       try {
         socket.addEventListener('message', ready);
-        socket.postMessage({ capture, pixelRatio });
+        socket.postMessage({
+          capture,
+          pixelRatio,
+          ...(options.subcardId ? { subcardId: options.subcardId } : {}),
+          ...(options.cropTop !== undefined ? { cropTop: options.cropTop } : {}),
+          ...(options.cropHeight !== undefined ? { cropHeight: options.cropHeight } : {}),
+        });
       } catch {
         cleanup();
         reject(Error('无法连接 HTML 卡片'));
       }
     });
   });
+}
+
+export function captureHtmlFrame(frame: HTMLIFrameElement, pixelRatio = 2): Promise<string> {
+  return captureHtmlFrameResult(frame, { pixelRatio }).then((r) => r.png);
 }
 
 function nonce() {
@@ -114,9 +158,11 @@ function TrustedFrame({
   runtime: BoardRuntime;
 }) {
   const ref = useRef<HTMLIFrameElement>(null);
+  const [autoHeight, setAutoHeight] = useState<number | null>(null);
   const live = useRef({ runtime, data });
   live.current = { runtime, data };
   useLayoutEffect(() => {
+    setAutoHeight(null);
     const frame = ref.current!;
     const generation = nonce();
     const lifetime = new AbortController();
@@ -143,11 +189,44 @@ function TrustedFrame({
       port = socket;
       link.port = socket;
       connected(socket);
+      socket.postMessage({
+        event: '__bih_config',
+        detail: { canReference: Boolean(live.current.runtime.canReference) },
+      });
       socket.onmessage = async ({ data: msg }) => {
         if (!msg || typeof msg.op !== 'string') return;
         const env = live.current.runtime;
         if (msg.op === 'exit') {
           env.exit?.();
+          return;
+        }
+        if (msg.op === 'height') {
+          const h = Math.round(Number(msg.height));
+          if (Number.isFinite(h) && h >= 120) {
+            setAutoHeight(Math.min(h, 24000));
+          }
+          return;
+        }
+        if (msg.op === 'reference') {
+          if (!env.canReference || !env.reference) return;
+          const rawSub = msg.subcard;
+          const subcard: HtmlSubcardInfo | null =
+            rawSub && typeof rawSub === 'object' && typeof rawSub.id === 'string' && rawSub.id.trim()
+              ? {
+                  id: String(rawSub.id).trim().slice(0, 120),
+                  title: String(rawSub.title || rawSub.id).trim().slice(0, 120),
+                  summary: typeof rawSub.summary === 'string' ? rawSub.summary.trim().slice(0, 800) : undefined,
+                }
+              : null;
+          env.reference(widget.id, {
+            subcard,
+            withScreenshot: Boolean(msg.withScreenshot),
+            png:
+              typeof msg.png === 'string' && msg.png.startsWith('data:image/png;base64,') ? msg.png : undefined,
+            cropped: Boolean(msg.cropped),
+            fullHeight: typeof msg.fullHeight === 'number' ? msg.fullHeight : undefined,
+            captureError: typeof msg.captureError === 'string' ? msg.captureError : undefined,
+          });
           return;
         }
         if (!Number.isSafeInteger(msg.seq)) return;
@@ -190,18 +269,28 @@ function TrustedFrame({
   useEffect(() => {
     frames.get(ref.current!)?.port?.postMessage({ event: 'change' });
   }, [runtime.change]);
+  useEffect(() => {
+    frames
+      .get(ref.current!)
+      ?.port?.postMessage({ event: '__bih_config', detail: { canReference: Boolean(runtime.canReference) } });
+  }, [runtime.canReference]);
   return (
     <iframe
       ref={ref}
       title={widget.title || 'HTML 卡片'}
       data-bih-html=""
-      sandbox="allow-scripts"
+      sandbox="allow-scripts allow-downloads"
       referrerPolicy="no-referrer"
       className="bih-html-frame"
-      style={{ height: widget.height || 240 }}
+      style={{ height: autoHeight ?? (widget.height || 240) }}
     />
   );
 }
+async function sha256Hex(text: string): Promise<string> {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes), (n) => n.toString(16).padStart(2, '0')).join('');
+}
+
 function TrustPrompt({
   widget,
   data,
@@ -212,16 +301,22 @@ function TrustPrompt({
   runtime: BoardRuntime;
 }) {
   const [trusted, set] = useState(false);
-  const [digest, hash] = useState('');
+  const digestRef = useRef('');
   const key = 'bih.html.' + JSON.stringify([runtime.key, widget.id]);
+  const rawHtml = String(widget.html || '');
   useEffect(() => {
     let live = true;
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === key && digestRef.current && ev.newValue === digestRef.current) {
+        set(true);
+      }
+    };
+    window.addEventListener('storage', onStorage);
     void (async () => {
       try {
-        const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(widget.html || '')));
-        const sha = Array.from(new Uint8Array(bytes), (n) => n.toString(16).padStart(2, '0')).join('');
+        const sha = await sha256Hex(rawHtml);
         if (!live) return;
-        hash(sha);
+        digestRef.current = sha;
         set(localStorage.getItem(key) === sha);
       } catch {
         /* Restricted WebViews can grant trust for this mount only. */
@@ -229,8 +324,9 @@ function TrustPrompt({
     })();
     return () => {
       live = false;
+      window.removeEventListener('storage', onStorage);
     };
-  }, [key, widget.html]);
+  }, [key, rawHtml]);
   if (trusted) return <TrustedFrame widget={widget} data={data} runtime={runtime} />;
   if (runtime.raw) return <div className="bih-html-pending">HTML 卡片尚未获准运行</div>;
   return (
@@ -239,19 +335,23 @@ function TrustPrompt({
       <span>脚本可读写本看板的卡片、数据和视图。仅在信任来源时允许。代码变更后会再次询问。</span>
       <details>
         <summary>查看 HTML 和脚本</summary>
-        <pre>{String(widget.html || '')}</pre>
+        <pre>{rawHtml}</pre>
       </details>
       <button
         className="bih-btn"
         onClick={(e) => {
           e.stopPropagation();
           if (!e.nativeEvent.isTrusted) return;
-          try {
-            if (digest) localStorage.setItem(key, digest);
-          } catch {
-            /* ephemeral */
-          }
           set(true);
+          void (async () => {
+            try {
+              const sha = digestRef.current || (await sha256Hex(rawHtml));
+              digestRef.current = sha;
+              localStorage.setItem(key, sha);
+            } catch {
+              /* ephemeral */
+            }
+          })();
         }}
       >
         信任并运行

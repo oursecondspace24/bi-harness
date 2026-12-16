@@ -63,6 +63,7 @@ const labels: Record<string, string> = {
   layout: '排列方式',
   show_title: '显示标题',
   default_open: '默认展开',
+  hide_header: '隐藏分区标题栏',
   src: '图片',
   alt: '替代文本',
   fit: '填充方式',
@@ -345,11 +346,17 @@ function Text({
   const original = json ? JSON.stringify(value ?? null, null, 2) : String(value ?? '');
   const [text, set] = useState(original);
   const [err, error] = useState('');
+  const fieldRef = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
   const timer = useRef<number | undefined>(undefined);
   const composing = useRef(false);
   const pending = useRef(false);
+  const latestText = useRef(original);
+  latestText.current = text;
   useEffect(() => {
-    if (!pending.current) {
+    const focused = fieldRef.current && document.activeElement === fieldRef.current;
+    if (!pending.current || !focused) {
+      clearTimeout(timer.current);
+      pending.current = false;
       set(original);
       error('');
     }
@@ -372,7 +379,10 @@ function Text({
       error(json ? '请检查 JSON 格式' : '数值超出范围');
     }
   }
+  const flushRef = useRef(flush);
+  flushRef.current = flush;
   const props = {
+    ref: fieldRef,
     value: text,
     'aria-invalid': !!err,
     onCompositionStart: () => {
@@ -387,11 +397,18 @@ function Text({
   };
   function change(v: string) {
     set(v);
+    latestText.current = v;
     pending.current = true;
     clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => flush(v), 300);
+    timer.current = window.setTimeout(() => flushRef.current(v), 300);
   }
-  useEffect(() => () => clearTimeout(timer.current), []);
+  useEffect(
+    () => () => {
+      clearTimeout(timer.current);
+      if (pending.current && !composing.current) flushRef.current(latestText.current);
+    },
+    [],
+  );
   return (
     <>
       {json || multiline ? (
@@ -1093,6 +1110,7 @@ function Inspector({
     'layout',
     'show_title',
     'default_open',
+    'hide_header',
     'fold_group',
     'reference_lines',
     'id',
@@ -1326,7 +1344,11 @@ function Inspector({
                   ))}
               </UiSelect>
             </label>
-            {['layout', ...(w.layout === 'fold' ? ['default_open'] : ['show_title'])]
+            {[
+              'layout',
+              ...(w.layout === 'fold' ? ['default_open'] : ['show_title']),
+              ...(w.section_card ? ['hide_header'] : []),
+            ]
               .filter((k) => schema[k])
               .map(field)}
             {(w.parent_id ? ['span', 'height'] : ['section', 'section_title', 'span', 'height', 'fold_group']).map(

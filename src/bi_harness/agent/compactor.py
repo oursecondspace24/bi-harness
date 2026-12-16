@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from bi_harness.agent.llm_config import ResolvedLLMConfig, advertised_windows, output_limit
+from bi_harness.agent.llm_config import ResolvedLLMConfig, advertised_windows, llm_auth_headers, output_limit
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 
@@ -186,12 +186,7 @@ async def _llm_summarize(
                 url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
                 resp = await client.post(
                     url,
-                    headers={
-                        "x-api-key": llm_cfg.api_key,
-                        "Authorization": f"Bearer {llm_cfg.api_key}",
-                        "anthropic-version": "2023-06-01",
-                        "Content-Type": "application/json",
-                    },
+                    headers=llm_auth_headers(llm_cfg, content_type=True),
                     json={
                         "model": llm_cfg.model,
                         **output_limit(llm_cfg, 900),
@@ -208,10 +203,7 @@ async def _llm_summarize(
                 url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
                 resp = await client.post(
                     url,
-                    headers={
-                        "Authorization": f"Bearer {llm_cfg.api_key}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=llm_auth_headers(llm_cfg, content_type=True),
                     json={
                         "model": llm_cfg.model,
                         **output_limit(llm_cfg, 900),

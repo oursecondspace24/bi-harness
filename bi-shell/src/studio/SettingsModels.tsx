@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import type { LLMModelOption, PublicLLMStatus } from '../types';
 import { Combobox, Select, Radio } from '../components/ui';
 import { request } from './canvasStore';
-import { ModelCenter, type Provider } from './Harness';
+import { isLocalEndpoint, ModelCenter, type Provider } from './Harness';
 
 type Preset = 'manual';
 type Draft = {
@@ -54,7 +54,8 @@ export function SettingsModels({
   const saved = savedSelection(llmStatus);
   const { protocol, model, customModelInput = '', remoteModels } = { ...saved, ...drafts[mode] };
   const selectedModel = customModelInput.trim() || model;
-  const ready = showProfile || !!(apiKey.trim() || llmStatus?.manual.has_api_key);
+  const localEndpoint = isLocalEndpoint(baseUrl);
+  const ready = showProfile || !!(apiKey.trim() || llmStatus?.manual.has_api_key || localEndpoint);
   const changedConnection =
     protocol !== saved.protocol ||
     !!apiKey.trim() ||
@@ -113,6 +114,9 @@ export function SettingsModels({
   async function save() {
     const next = await request<PublicLLMStatus>('/api/llm/config', 'POST', {
       ...formPayload(),
+      ...(changedConnection && localEndpoint && !apiKey.trim() && llmStatus?.manual.has_api_key
+        ? { clear_api_key: true }
+        : {}),
       // The first refresh is a preview: only persist its exact result on explicit save.
       ...(changedConnection && remoteModels ? { discovered_models: remoteModels } : {}),
       ...(customModelInput.trim()
@@ -210,7 +214,13 @@ export function SettingsModels({
                     setApiKey(e.target.value);
                     update({ remoteModels: undefined });
                   }}
-                  placeholder={llmStatus?.manual.has_api_key ? '本地已有凭证，留空不修改' : '仅保存到本机'}
+                  placeholder={
+                    llmStatus?.manual.has_api_key
+                      ? '本地已有凭证，留空不修改'
+                      : localEndpoint
+                        ? '本地模型可留空'
+                        : '仅保存到本机'
+                  }
                 />
               </label>
             </div>

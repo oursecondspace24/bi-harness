@@ -36,7 +36,7 @@ impl LaunchTargets {
     pub(crate) fn add_finder_urls(&mut self, urls: &[tauri::Url]) {
         for url in urls {
             if let Ok(path) = url.to_file_path() {
-                if is_board(&path) {
+                if is_board(&path) || path.is_dir() {
                     self.push(path);
                 }
             }
@@ -112,5 +112,15 @@ mod tests {
         targets.add_finder_urls(&[tauri::Url::from_file_path(&path).unwrap()]);
         assert_eq!(targets.take_windows(), vec![path.to_string_lossy()]);
         assert!(targets.claim_main().is_none());
+    }
+
+    #[test]
+    fn finder_urls_accept_directories() {
+        let mut targets = LaunchTargets::default();
+        let dir = std::env::temp_dir();
+        let url = tauri::Url::from_file_path(&dir).unwrap();
+        let expected = url.to_file_path().unwrap();
+        targets.add_finder_urls(&[url]);
+        assert_eq!(targets.claim_main(), expected.to_str().map(String::from));
     }
 }

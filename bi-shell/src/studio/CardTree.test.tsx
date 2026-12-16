@@ -460,3 +460,47 @@ test("drop edges sort siblings while the center nests cards only in containers",
   expect(at(79, child)).toBe("after");
   expect(at(69, hero)).toBe("");
 });
+
+test("right-click opens card reference menu without entering edit mode in preview and raw mode", () => {
+  render(<StudioCanvas {...props} />);
+  expect(useCanvas.getState().editing).toBe(false);
+  fireEvent.contextMenu(node("child"), { clientX: 40, clientY: 30 });
+  const refBtn = screen.getByRole("button", { name: "引用卡片 Leaf" });
+  expect(screen.getByRole("button", { name: "引用并截图 Leaf" })).toBeDefined();
+  fireEvent.click(refBtn);
+  expect(props.reference).toHaveBeenCalledWith(child);
+  expect(useCanvas.getState().editing).toBe(false);
+
+  cleanup();
+  props.reference.mockClear();
+  setCanvas({ focus: true, editing: false });
+  render(<StudioCanvas {...props} />);
+  fireEvent.contextMenu(node("child"), { clientX: 40, clientY: 30 });
+  fireEvent.click(screen.getByRole("button", { name: "引用卡片 Leaf" }));
+  expect(props.reference).toHaveBeenCalledWith(child);
+});
+
+test("single default 00 section wrapping a full-width HtmlCard hides 00 核心概览 header automatically", () => {
+  const htmlSection: WidgetSpec = {
+    id: "__bih_section_00",
+    type: "card",
+    title: "核心概览",
+    section: "00",
+    section_card: true,
+    show_title: false,
+  };
+  const htmlWidget: WidgetSpec = {
+    id: "deal_html",
+    type: "html",
+    title: "成交看板",
+    span: 12,
+    html: "<div>demo</div>",
+    parent_id: "__bih_section_00",
+  };
+  setCanvas({
+    page: { ...page, widgets: [hero, htmlSection, htmlWidget] },
+    byId: { [hero.id]: hero, [htmlSection.id]: htmlSection, [htmlWidget.id]: htmlWidget },
+  });
+  render(<StudioCanvas {...props} />);
+  expect(document.querySelector(".bih-section-header")).toBeNull();
+});

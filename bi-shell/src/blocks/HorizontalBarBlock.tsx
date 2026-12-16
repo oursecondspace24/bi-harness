@@ -3,6 +3,7 @@ import type { EChartsOption } from 'echarts';
 import type { ThemePalette } from '../themes/tokens';
 import type { WidgetQueryResult, WidgetSpec } from '../types';
 import { formatValue, formatWanAxis } from '../runtime/format';
+import { escapeHtml } from '../runtime/sanitize';
 import { EChartBox } from './EChartBox';
 
 interface HorizontalTabSpec {
@@ -73,10 +74,10 @@ export function HorizontalBarBlock({
         const it = first?.dataIndex !== undefined ? items[first.dataIndex] : undefined;
         if (!it) return '';
         if (valueMode === 'rate') {
-          return `${it.full}<br/><b>${formatValue(it.val, valueFormat)}</b>`;
+          return `${escapeHtml(it.full)}<br/><b>${escapeHtml(formatValue(it.val, valueFormat))}</b>`;
         }
         const pctStr = `${((it.val / total) * 100).toFixed(1)}%`;
-        return `${it.full}<br/><b>${formatValue(it.val, valueFormat)}</b>（${pctStr}）`;
+        return `${escapeHtml(it.full)}<br/><b>${escapeHtml(formatValue(it.val, valueFormat))}</b>（${pctStr}）`;
       },
     },
     grid: { left: 8, right: 58, top: 10, bottom: 16, containLabel: true },

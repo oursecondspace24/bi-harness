@@ -110,7 +110,7 @@ export function FolderPickerModal({ open, recent, onClose, onSelectPath }: Folde
             value={manualInput}
             onChange={(e) => setManualInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') void browse(manualInput);
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) void browse(manualInput);
             }}
             placeholder="/Users/.../你的分析目录"
           />

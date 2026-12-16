@@ -164,13 +164,53 @@ def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str
         return _save_llm_settings(workspace, payload)
 
 
+def _is_local_base_url(url: str) -> bool:
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        import ipaddress
+        from urllib.parse import urlparse
+
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        host = parsed.hostname.lower().strip("[]")
+        if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+            return True
+        try:
+            ip = ipaddress.ip_address(host)
+            return bool(ip.is_loopback or ip.is_private)
+        except ValueError:
+            return False
+    except Exception:
+        return False
+
+
+def _is_manual_configured(saved: dict[str, Any]) -> bool:
+    return bool(saved.get("api_key") or (_is_local_base_url(saved.get("base_url") or "") and saved.get("model")))
+
+
+def llm_auth_headers(cfg: ResolvedLLMConfig, *, content_type: bool = False) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if content_type:
+        headers["Content-Type"] = "application/json"
+    if cfg.api_key:
+        headers["Authorization"] = f"Bearer {cfg.api_key}"
+    if cfg.protocol == "anthropic":
+        headers["anthropic-version"] = "2023-06-01"
+        if cfg.api_key:
+            headers["x-api-key"] = cfg.api_key
+    return headers
+
+
 def _save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str, Any]:
     existing = load_saved_llm_settings(workspace)
     if "preferred_provider" in payload:
         pid = payload["preferred_provider"]
         if not isinstance(pid, str) or (pid != "manual" and pid not in providers()):
             raise HarnessError("服务商不存在，请刷新后重试")
-        if pid == "manual" and not existing.get("api_key"):
+        if pid == "manual" and not _is_manual_configured(existing):
             raise HarnessError("尚未配置自定义 API")
         # Change only the reference. Do not copy the profile's credentials,
         # or replace the saved manual connection when switching defaults.
@@ -188,6 +228,8 @@ def _save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[st
         .strip()
         .rstrip("/")
     )
+    if manual_base_url and not manual_base_url.startswith(("http://", "https://")):
+        raise HarnessError("API 地址无效")
 
     incoming_key = payload.get("api_key")
     if incoming_key is not None and str(incoming_key).strip():
@@ -202,7 +244,7 @@ def _save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[st
         or protocol != previous_protocol
     )
     models = None
-    if "discovered_models" in payload and manual_api_key:
+    if "discovered_models" in payload and (manual_api_key or manual_base_url):
         models = _model_options(payload["discovered_models"], draft=True)
     elif existing and (endpoint_changed or manual_api_key != existing.get("api_key", "")):
         # Changing an endpoint or account invalidates the old remote catalog.
@@ -249,7 +291,7 @@ def resolve_effective_llm_config(
     if pid:
         # Old session and queue references resolve only against BI Harness's saved API.
         if pid in ("claude", "manual"):
-            if not saved.get("api_key"):
+            if not _is_manual_configured(saved):
                 return None
             ov = {"mode": "manual", "model": ov.get("model") or manual_model}
         elif pid != "default":
@@ -267,29 +309,41 @@ def resolve_effective_llm_config(
     if pid == "default":
         mode = "env"
 
-    # 1. Explicit full override (e.g. from test button or per-request manual config)
-    if ov.get("api_key") and ov.get("base_url"):
-        proto = str(ov.get("protocol") or "openai").strip()
+    saved_url = str(saved.get("base_url") or "").strip().rstrip("/")
+    saved_key = str(saved.get("api_key") or "").strip()
+    ov_url = str(ov.get("base_url") or "").strip().rstrip("/")
+    ov_key = str(ov.get("api_key") or "").strip()
+
+    # 1. Explicit caller override (e.g. from test button, model discovery, or per-request manual config).
+    # Never send a persisted API key to a different caller-supplied base_url.
+    if ov_url:
+        proto = str(ov.get("protocol") or manual_protocol or "openai").strip()
         if proto not in ("anthropic", "openai"):
             proto = "openai"
+        if ov.get("clear_api_key"):
+            effective_key = ""
+        elif ov_key:
+            effective_key = ov_key
+        elif saved_url and ov_url == saved_url:
+            effective_key = saved_key
+        else:
+            effective_key = ""
         return ResolvedLLMConfig(
-            api_key=str(ov["api_key"]).strip(),
-            base_url=str(ov["base_url"]).strip().rstrip("/"),
+            api_key=effective_key,
+            base_url=ov_url,
             model=str(ov.get("model") or manual_model or "gpt-4o-mini").strip(),
             protocol=proto,
             source="override",
         )
 
     # 2. Persisted API configuration in .bih_llm.json.
-    manual_key = str(ov.get("api_key") or saved.get("api_key") or "").strip()
-    manual_url = str(ov.get("base_url") or saved.get("base_url") or "").strip().rstrip("/")
-    if manual_key and mode != "env":
+    if mode != "env" and (ov_key or _is_manual_configured(saved)):
         proto = str(ov.get("protocol") or manual_protocol).strip()
         if proto not in ("anthropic", "openai"):
             proto = "openai"
         return ResolvedLLMConfig(
-            api_key=manual_key,
-            base_url=manual_url
+            api_key=ov_key or saved_key,
+            base_url=saved_url
             or ("https://api.anthropic.com/v1" if proto == "anthropic" else "https://api.openai.com/v1"),
             model=str(ov.get("model") or manual_model or "gpt-4o-mini").strip(),
             protocol=proto,
@@ -381,9 +435,7 @@ async def fetch_remote_models(
     if cfg is None:
         return {"ok": False, "models": [], "error": "尚未配置可用的 API 凭证。"}
     url = _normalize_models_url(cfg.base_url)
-    headers = {"Authorization": f"Bearer {cfg.api_key}"}
-    if cfg.protocol == "anthropic":
-        headers.update({"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"})
+    headers = llm_auth_headers(cfg)
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(url, headers=headers)
@@ -429,12 +481,7 @@ async def test_llm_connection(
                 url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
                 resp = await client.post(
                     url,
-                    headers={
-                        "x-api-key": cfg.api_key,
-                        "Authorization": f"Bearer {cfg.api_key}",
-                        "anthropic-version": "2023-06-01",
-                        "Content-Type": "application/json",
-                    },
+                    headers=llm_auth_headers(cfg, content_type=True),
                     json={
                         "model": cfg.model,
                         **output_limit(cfg, 32),
@@ -453,10 +500,7 @@ async def test_llm_connection(
                 url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
                 resp = await client.post(
                     url,
-                    headers={
-                        "Authorization": f"Bearer {cfg.api_key}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=llm_auth_headers(cfg, content_type=True),
                     json={
                         "model": cfg.model,
                         **output_limit(cfg, 32),
@@ -546,16 +590,14 @@ def _thinking_mode(model):
 def _known_efforts(protocol, model):
     mid = model.lower()
     if protocol == "openai":
-        if re.match(r"^gpt-5\.[2-9](?:-|$)", mid) and not re.search(r"-(chat|pro)(-|$)", mid):
+        if re.match(r"^(?:o[134]|gpt-5(?:\.[1-9])?)(?:-|$)", mid) and not re.search(r"-(chat|pro|preview)(-|$)", mid):
             return list(EFFORTS[:4])
-        if re.match(r"^(?:o[134]|gpt-5(?:\.1)?)(?:-|$)", mid) and not re.search(r"-(chat|pro|preview)(-|$)", mid):
-            return list(EFFORTS[:3])
     elif protocol == "anthropic" and (mode := _thinking_mode(mid)):
         if mode == "budget":
             return list(EFFORTS[:4])
         if "opus" in mid:
-            return list(EFFORTS) if re.search(r"4[.-][7-9]", mid) else [*EFFORTS[:3], "max"]
-        return list(EFFORTS[:3])
+            return list(EFFORTS)
+        return list(EFFORTS[:4])
     return []
 
 
@@ -569,7 +611,7 @@ def _effort_options(protocol, model, pid, settings, advertised):
         if not levels:
             # These are opt-in request values, not a claim about the provider's capabilities.
             unverified = True
-            levels = list(EFFORTS[:4] if protocol == "openai" else EFFORTS[:3])
+            levels = list(EFFORTS[:4])
     manual = pref.get("levels")
     choices = levels if manual is None else manual
     default = pref.get("default")
@@ -654,8 +696,12 @@ def _save_provider(payload):
             key: str(payload.get(key) or old.get(key) or "").strip()
             for key in ("name", "protocol", "api_key", "base_url", "model")
         }
-        if item["protocol"] not in ("anthropic", "openai") or not all(item.values()):
-            raise HarnessError("请填写服务商名称、协议、地址、密钥和模型")
+        if payload.get("clear_api_key"):
+            item["api_key"] = ""
+        if item["protocol"] not in ("anthropic", "openai") or not all(
+            item[k] for k in ("name", "protocol", "base_url", "model")
+        ):
+            raise HarnessError("请填写服务商名称、协议、地址和模型")
         if not item["base_url"].startswith(("http://", "https://")):
             raise HarnessError("API 地址无效")
         if "discovered_models" in payload:
@@ -719,7 +765,7 @@ def catalog(ws, *, with_capabilities=False):
     if status["active_source"] == "env":
         items.append({"id": "default", "name": "默认接口", "models": [status["model"]]})
     m = status["manual"]
-    if m["has_api_key"]:
+    if m["has_api_key"] or (m["base_url"] and m["model"]):
         items.append(
             {
                 "id": "manual",
@@ -790,9 +836,7 @@ async def benchmark(ws, ref):
         return {"ok": False, "error": "接口未配置"}
     anth = cfg.protocol == "anthropic"
     url = _normalize_models_url(cfg.base_url).removesuffix("models") + ("messages" if anth else "chat/completions")
-    headers = {"Authorization": f"Bearer {cfg.api_key}"}
-    if anth:
-        headers.update({"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"})
+    headers = llm_auth_headers(cfg)
     body = {
         "model": cfg.model,
         **output_limit(cfg, 64),

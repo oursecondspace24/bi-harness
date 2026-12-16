@@ -274,7 +274,7 @@
 }
 .bih-reference-hold {
   position: absolute;
-  z-index: 8;
+  z-index: 18;
   top: 8px;
   right: 8px;
   padding: 6px 10px;
@@ -282,9 +282,33 @@
   background: var(--bih-surface, white);
   border: 1px solid var(--bih-border, var(--line));
   border-radius: 8px;
-  box-shadow: 0 4px 14px #192d5326;
+  box-shadow: 0 6px 20px #192d532b;
   font-size: 12px;
   font-weight: 600;
+}
+.bih-reference-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  min-width: 120px;
+}
+.bih-reference-menu > button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.bih-reference-menu > button:hover {
+  background: var(--wash, #eff6ff);
+  color: var(--blue);
 }
 .bih-reference-hold:hover {
   color: var(--blue);

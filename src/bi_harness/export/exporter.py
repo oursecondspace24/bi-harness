@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import html as html_lib
 import json
 import re
 import tempfile
@@ -21,11 +22,13 @@ from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 from bi_harness.data.duckdb_conn import (
     copy_table,
     get_relation_schema,
+    list_relations,
     open_project_db,
     quote_ident,
 )
 from bi_harness.page.manager import PageManager
 from bi_harness.query.compiler import (
+    compile_semantic_query,
     extract_extra_view_columns_for_pruning,
     extract_query_columns_for_pruning,
 )
@@ -103,19 +106,36 @@ def _default_global_filter_values(page: dict[str, Any]) -> dict[str, Any]:
     for f in page.get("global_filters", []):
         if f.get("default") is not None:
             vals[f["id"]] = f["default"]
+    for sec_ctls in (page.get("section_controls") or {}).values():
+        for ctl in sec_ctls or []:
+            if ctl.get("default") is not None:
+                vals.setdefault(ctl["id"], ctl["default"])
+    for w in page.get("widgets", []):
+        if w.get("type") == "control_bar":
+            for ctl in w.get("controls") or []:
+                if ctl.get("default") is not None:
+                    vals.setdefault(ctl["id"], ctl["default"])
+        elif w.get("type") == "input" and w.get("default") is not None:
+            fid = w.get("filter_id") or w.get("id")
+            if fid:
+                vals.setdefault(fid, w["default"])
     return vals
 
 
 def _fallback_html_shell(payload: dict[str, Any]) -> str:
     """Minimal self-contained fallback HTML if bi-shell/dist/export/shell.html has not been built yet."""
     page = payload["page"]
+    safe_title = html_lib.escape(str(page.get("title", "BI Harness Report")), quote=True)
+    safe_subtitle = html_lib.escape(str(page.get("subtitle", "")), quote=True)
+    safe_mode = html_lib.escape(str(payload.get("mode") or ""), quote=True)
+    safe_exported_at = html_lib.escape(str(payload.get("exported_at") or ""), quote=True)
     payload_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{page.get("title", "BI Harness Report")}</title>
+  <title>{safe_title}</title>
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; background: #f3f6fb; color: #0f2350; }}
     .wrap {{ max-width: 1180px; margin: 24px auto; padding: 0 20px; }}
@@ -127,9 +147,9 @@ def _fallback_html_shell(payload: dict[str, Any]) -> str:
 <body>
   <div class="wrap">
     <div class="hero">
-      <h1>{page.get("title", "BI Harness Report")}</h1>
-      <p>{page.get("subtitle", "")}</p>
-      <small>Export mode: {payload.get("mode")} · Generated at {payload.get("exported_at")}</small>
+      <h1>{safe_title}</h1>
+      <p>{safe_subtitle}</p>
+      <small>Export mode: {safe_mode} · Generated at {safe_exported_at}</small>
     </div>
     <div class="card">
       <p>Frozen BI Shell bundle not built yet. Build <code>bi-shell</code> for full interactive ECharts rendering.</p>
@@ -178,15 +198,6 @@ def export_page(
 
     eff_data_date = resolve_project_data_date(project, page)
     default_filters = _default_global_filter_values(page)
-    for sec_ctls in (page.get("section_controls") or {}).values():
-        for ctl in sec_ctls or []:
-            if ctl.get("default") is not None:
-                default_filters.setdefault(ctl["id"], ctl["default"])
-    for w in page.get("widgets", []):
-        if w.get("type") == "control_bar":
-            for ctl in w.get("controls") or []:
-                if ctl.get("default") is not None:
-                    default_filters.setdefault(ctl["id"], ctl["default"])
     # An explicit empty selection from Studio is distinct from a CLI export
     # with no override. Store the very same state used to compute the rows.
     if active_global_filters is not None:
@@ -203,32 +214,70 @@ def export_page(
             for ctl in w.get("controls") or []:
                 if ctl.get("id") and ctl["id"] not in global_filter_ids:
                     global_filter_ids.append(ctl["id"])
+        elif w.get("type") == "input":
+            fid = w.get("filter_id") or w.get("id")
+            if fid and fid not in global_filter_ids:
+                global_filter_ids.append(fid)
+
+    # Enforce BIHX v3 reference-only sharing policy on HTML/WASM exports so
+    # local reference tables and their derived views never leak into HTML files.
+    omitted_datasets: list[str] = []
+    excluded_folded: set[str] = set()
+    external_mod = None
+    if project.document_id:
+        from bi_harness.page import external as _external
+
+        external_mod = _external
+        local_meta_path = project.document_dir / "local.json"
+        if local_meta_path.is_file():
+            doc_meta = json.loads(local_meta_path.read_text(encoding="utf-8"))
+            all_names = list(doc_meta.get("datasets") or [])
+            included_names = set(_external.included(doc_meta, all_names))
+            omitted_datasets = sorted((set(all_names) - included_names) | set(doc_meta.get("missing") or []))
+            excluded_folded = {n.lower() for n in omitted_datasets}
 
     # Collect referenced views & pruned columns
     view_to_columns: dict[str, set[str]] = {}
     with open_project_db(project, read_only=True, attach_scratch=True) as con:
+        available_relations = {r["name"].lower(): r["name"] for r in list_relations(con)}
         for w in page.get("widgets", []):
             q = w.get("query")
             if q and q.get("view"):
                 v = q["view"]
-                schema = get_relation_schema(con, v)
-                pruned = extract_query_columns_for_pruning(q, schema, global_filter_ids, data_date=eff_data_date)
-                view_to_columns.setdefault(v, set()).update(pruned)
-                for ev in q.get("extra_views") or []:
-                    ev_schema = get_relation_schema(con, ev)
-                    ev_pruned = extract_extra_view_columns_for_pruning(
-                        q,
-                        schema,
-                        ev,
-                        ev_schema,
-                        global_filter_ids,
-                        data_date=eff_data_date,
-                    )
-                    view_to_columns.setdefault(ev, set()).update(ev_pruned)
+                if v.lower() not in excluded_folded and v.lower() in available_relations:
+                    schema = get_relation_schema(con, v)
+                    pruned = extract_query_columns_for_pruning(q, schema, global_filter_ids, data_date=eff_data_date)
+                    view_to_columns.setdefault(v, set()).update(pruned)
+                    extra_names: list[str] = list(q.get("extra_views") or [])
+                    if q.get("sql_query"):
+                        try:
+                            compiled = compile_semantic_query(
+                                q, schema, active_global_filters={}, data_date=eff_data_date
+                            )
+                            for rv in compiled.referenced_views:
+                                if rv != v.lower() and rv not in {e.lower() for e in extra_names}:
+                                    canon = available_relations.get(rv)
+                                    if canon:
+                                        extra_names.append(canon)
+                        except Exception:
+                            pass
+                    for ev in extra_names:
+                        if ev.lower() in excluded_folded or ev.lower() not in available_relations:
+                            continue
+                        ev_schema = get_relation_schema(con, ev)
+                        ev_pruned = extract_extra_view_columns_for_pruning(
+                            q,
+                            schema,
+                            ev,
+                            ev_schema,
+                            global_filter_ids,
+                            data_date=eff_data_date,
+                        )
+                        view_to_columns.setdefault(ev, set()).update(ev_pruned)
             if w.get("type") == "kpi_strip":
                 for item in w.get("items", []):
                     sv = item.get("sparkline_view")
-                    if sv:
+                    if sv and sv.lower() not in excluded_folded and sv.lower() in available_relations:
                         schema = get_relation_schema(con, sv)
                         valid = {c["name"] for c in schema}
                         cols = {c for c in (item.get("sparkline_x"), item.get("sparkline_y")) if c in valid}
@@ -250,7 +299,11 @@ def export_page(
         # 2. Evaluate snapshot queries (always embedded as instant initial state + snapshot fallback)
         snapshots: dict[str, Any] = {}
         for w in page.get("widgets", []):
-            snapshots[w["id"]] = pm.query_widget_data(w["id"], default_filters, con=con, candidate=w, snapshot=page)
+            blocked = external_mod.missing_result(w, omitted_datasets) if (external_mod and omitted_datasets) else None
+            if blocked is not None:
+                snapshots[w["id"]] = blocked
+            else:
+                snapshots[w["id"]] = pm.query_widget_data(w["id"], default_filters, con=con, candidate=w, snapshot=page)
 
         # 3. For `wasm` mode: export column-pruned Parquet tables + check size budget
         wasm_parquets: dict[str, dict[str, Any]] = {}
@@ -327,6 +380,7 @@ def export_page(
         "wasm_parquets": wasm_parquets if mode == "wasm" else None,
         "wasm_assets": wasm_assets,
         "pii_warnings": pii_findings,
+        "omitted_datasets": omitted_datasets,
     }
 
     shell_tpl = workspace.root / "bi-shell" / "dist" / "export" / "shell.html"
@@ -366,6 +420,7 @@ def export_page(
         "pruned_views": {v: sorted(cols) for v, cols in view_to_columns.items()},
         "total_parquet_bytes": total_parquet_bytes,
         "pii_warnings": pii_findings,
+        "omitted_datasets": omitted_datasets,
         "with_lineage": with_lineage,
         "shell_template": used_shell,
     }

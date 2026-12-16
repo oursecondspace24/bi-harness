@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { authorizePreview, PreviewBridge, runPreview, usePreviewChat } from './PreviewBridge';
+import { authorizePreview, computeSafePixelRatio, PreviewBridge, runPreview, usePreviewChat } from './PreviewBridge';
 import { setCanvas } from './canvasStore';
 
 const attach = vi.fn();
@@ -96,4 +96,13 @@ it('waits for the latest canvas patch and fills only a marked local input', asyn
   await request;
   expect(field.value).toBe('East');
   expect(api.mock.calls.at(-1)?.[0]).toBe('/api/preview/complete/1');
+});
+
+it('scales screenshot pixelRatio safely below WebKit 16.7M canvas limit for tall cards', () => {
+  expect(computeSafePixelRatio(800, 600, 2)).toBe(2);
+  const tallRatio = computeSafePixelRatio(1280, 4800, 2);
+  expect(tallRatio).toBeLessThan(2);
+  expect(Math.round(1280 * tallRatio) * Math.round(4800 * tallRatio)).toBeLessThanOrEqual(12_000_000);
+  const hugeRatio = computeSafePixelRatio(2400, 4800, 2);
+  expect(Math.round(2400 * hugeRatio) * Math.round(4800 * hugeRatio)).toBeLessThanOrEqual(12_000_000);
 });

@@ -30,6 +30,15 @@ export function CatalogSidePanel({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
+  const handleApplyTheme = async (themeId: ThemeId) => {
+    setStatusMsg(null);
+    try {
+      await onApplyTheme(themeId);
+    } catch (e) {
+      setStatusMsg(`应用主题失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
   const handleInsertModule = async (moduleId: string) => {
     if (!hasPage) {
       setStatusMsg('请先初始化 BI 看板，再一键插入模块卡片。');
@@ -46,13 +55,21 @@ export function CatalogSidePanel({
           id_prefix: `m_${Date.now().toString(36).slice(-3)}`,
         }),
       });
-      const d = await r.json();
+      const text = await r.text();
+      let d: Record<string, any> = {};
+      try {
+        d = text ? JSON.parse(text) : {};
+      } catch {
+        d = { detail: text };
+      }
       if (!r.ok || d.error) {
         setStatusMsg(`插入失败：${d.message || d.detail || '未知错误'}`);
       } else {
         setStatusMsg(`已插入组件：${(d.inserted_widget_ids || []).join(', ')}`);
         await onCatalogMutated();
       }
+    } catch (e) {
+      setStatusMsg(`插入失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusyId(null);
     }
@@ -130,7 +147,7 @@ export function CatalogSidePanel({
                     type="button"
                     className="cdx-btn cdx-btn-sm"
                     disabled={!hasPage}
-                    onClick={() => void onApplyTheme(t.id)}
+                    onClick={() => void handleApplyTheme(t.id)}
                   >
                     {activeThemeId === t.id ? '当前使用中' : '应用主题'}
                   </button>
@@ -156,7 +173,7 @@ export function CatalogSidePanel({
                     type="button"
                     className="cdx-btn cdx-btn-sm"
                     disabled={!hasPage}
-                    onClick={() => void onApplyTheme(t.id)}
+                    onClick={() => void handleApplyTheme(t.id)}
                   >
                     {activeThemeId === t.id ? '当前使用中' : '应用主题'}
                   </button>

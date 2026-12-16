@@ -9,6 +9,7 @@ import {
 import type { WidgetQueryResult, WidgetSpec } from "../types";
 import { DatePicker, Select, Switch } from "./ui";
 import { downloadRowsAsCsv } from "../runtime/format";
+import { safeImageSrc } from "../runtime/sanitize";
 import { HtmlCard } from "../blocks/HtmlCard";
 import "./cardNodes.css";
 
@@ -219,14 +220,16 @@ export function CardNode({
       return <hr />;
     case "html":
       return <HtmlCard widget={w} data={results[w.id]} />;
-    case "image":
-      return typeof w.src === "string" && w.src ? (
+    case "image": {
+      const safeSrc = safeImageSrc(w.src);
+      return safeSrc ? (
         <img
-          src={w.src}
+          src={safeSrc}
           alt={String(w.alt || w.title)}
           style={{ objectFit: w.fit || "contain", height: w.height || "auto" }}
         />
       ) : null;
+    }
     case "button": {
       const target = String(w.target_widget_id || "");
       const data = results[target];

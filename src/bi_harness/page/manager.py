@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -669,6 +670,12 @@ class PageManager:
         else:
             raise HarnessError("Either markdown or md_file must be provided.")
 
+        slot_id = str(slot_id or "").strip()
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", slot_id):
+            raise HarnessError(
+                f"Invalid insight slot_id '{slot_id}'. Must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,127}}$."
+            )
+        self.project.insights_dir.mkdir(parents=True, exist_ok=True)
         saved_path = self.project.insights_dir / f"{slot_id}.md"
         saved_path.write_text(content, encoding="utf-8")
         page.setdefault("insights", {})[slot_id] = content

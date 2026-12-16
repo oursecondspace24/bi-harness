@@ -13,6 +13,8 @@ import { CardNode, cardIndex, rawFrame } from "./CardNodes";
 import { BlockRenderer } from "../blocks/BlockRenderer";
 import { downloadRowsAsCsv } from "../runtime/format";
 import { resolveDynamicDatePreset } from "../runtime/queryCompiler";
+import { safeHref } from "../runtime/sanitize";
+import { isTauriRuntime, openExternalUrl } from "../platform/bridge";
 import {
   HeroFilterBar,
   shouldRenderAsDropdown,
@@ -435,42 +437,58 @@ export function PageCanvas({
                 anchoredControlsMap.set(ctl.anchor_before_widget_id, list);
               }
             }
+            const autoHideDefaultHtmlHeader =
+              groupedSections.length === 1 &&
+              sec.code === "00" &&
+              sec.title === "核心概览" &&
+              !meta?.subtitle &&
+              !(meta?.chips && meta.chips.length > 0) &&
+              !sec.caliber &&
+              sec.widgets.length === 1 &&
+              sec.widgets[0].type === "html" &&
+              (sec.widgets[0].span ?? 12) >= 12 &&
+              !sec.widgets[0].section_title;
+            const hideHeader =
+              sec.card.hide_header === true ||
+              (sec.card.hide_header !== false && autoHideDefaultHtmlHeader);
             return (
               <Fragment key={sec.card.id}>
                 {frame(
                   sec.card,
                   <section>
-                    <div className="bih-section-header">
-                      <div className="bih-section-title-group">
-                        <span className="bih-section-num tabular">
-                          {sec.code}
-                        </span>
-                        <h2 className="bih-section-heading">{sec.title}</h2>
-                        {meta?.chips && meta.chips.length > 0 ? (
-                          meta.chips.map((c, idx) => (
-                            <span
-                              key={idx}
-                              className={`bih-pill ${c.warn ? "bih-pill-caliber" : "bih-pill-neutral"} tabular`}
-                            >
-                              {c.text}
-                            </span>
-                          ))
-                        ) : (
-                          <>
-                            {page.data_date && (
-                              <span className="bih-pill bih-pill-neutral tabular">
-                                数据日 {page.data_date}
+                    {!hideHeader && (
+                      <div className="bih-section-header">
+                        <div className="bih-section-title-group">
+                          <span className="bih-section-num tabular">
+                            {sec.code}
+                          </span>
+                          <h2 className="bih-section-heading">{sec.title}</h2>
+                          {meta?.chips && meta.chips.length > 0 ? (
+                            meta.chips.map((c, idx) => (
+                              <span
+                                key={idx}
+                                className={`bih-pill ${c.warn ? "bih-pill-caliber" : "bih-pill-neutral"} tabular`}
+                              >
+                                {c.text}
                               </span>
-                            )}
-                            {sec.caliber && (
-                              <span className="bih-pill bih-pill-caliber">
-                                {sec.caliber}
-                              </span>
-                            )}
-                          </>
-                        )}
+                            ))
+                          ) : (
+                            <>
+                              {page.data_date && (
+                                <span className="bih-pill bih-pill-neutral tabular">
+                                  数据日 {page.data_date}
+                                </span>
+                              )}
+                              {sec.caliber && (
+                                <span className="bih-pill bih-pill-caliber">
+                                  {sec.caliber}
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     {meta?.subtitle && (
                       <p className="bih-sec-sub">{meta.subtitle}</p>
@@ -667,29 +685,38 @@ export function PageCanvas({
 
                     {meta?.jump_cards && meta.jump_cards.length > 0 && (
                       <div className="bih-jump-grid">
-                        {meta.jump_cards.map((jc, jIdx) => (
-                          <div key={jIdx} className="bih-jump-card">
-                            <div className="bih-jump-head">
-                              <b>{jc.title}</b>
-                              <a
-                                className="bih-jump-link"
-                                href={jc.url}
-                                target={
-                                  jc.target ||
-                                  (jc.url.startsWith("#") ? "_self" : "_blank")
-                                }
-                                rel={
-                                  jc.url.startsWith("#")
-                                    ? undefined
-                                    : "noopener noreferrer"
-                                }
-                              >
-                                {jc.link_label}
-                              </a>
+                        {meta.jump_cards.map((jc, jIdx) => {
+                          const href = safeHref(jc.url);
+                          const isAnchor = Boolean(href && href.startsWith("#"));
+                          return (
+                            <div key={jIdx} className="bih-jump-card">
+                              <div className="bih-jump-head">
+                                <b>{jc.title}</b>
+                                {href ? (
+                                  <a
+                                    className="bih-jump-link"
+                                    href={href}
+                                    target={jc.target || (isAnchor ? "_self" : "_blank")}
+                                    rel={isAnchor ? undefined : "noopener noreferrer"}
+                                    onClick={(e) => {
+                                      if (!isAnchor && isTauriRuntime()) {
+                                        e.preventDefault();
+                                        void openExternalUrl(href);
+                                      }
+                                    }}
+                                  >
+                                    {jc.link_label}
+                                  </a>
+                                ) : (
+                                  <span className="bih-jump-link" aria-disabled="true">
+                                    {jc.link_label}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="bih-jump-desc">{jc.desc}</p>
                             </div>
-                            <p className="bih-jump-desc">{jc.desc}</p>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </section>,

@@ -2,6 +2,7 @@ import type { EChartsOption } from 'echarts';
 import type { ThemePalette } from '../themes/tokens';
 import type { WidgetQueryResult, WidgetSpec } from '../types';
 import { downloadRowsAsCsv, formatValue, formatWanAxis, interpolateRowTemplate } from '../runtime/format';
+import { escapeHtml } from '../runtime/sanitize';
 import { EChartBox } from './EChartBox';
 
 type YAxisFormat = 'raw' | 'wan' | 'percent' | 'currency' | 'number';
@@ -160,7 +161,7 @@ export function TrendDualAxisBlock({
       formatter: (params: unknown) => {
         const list = Array.isArray(params) ? params : [params];
         if (list.length === 0) return '';
-        const header = String(
+        const header = escapeHtml(
           (list[0] as { axisValueLabel?: unknown; name?: unknown })?.axisValueLabel ??
             (list[0] as { name?: unknown })?.name ??
             '',
@@ -170,7 +171,7 @@ export function TrendDualAxisBlock({
           const sName = String(item.seriesName || '');
           const fmt = seriesFormatByName[sName] || 'number';
           const formatted = item.value === null || item.value === undefined ? '—' : formatValue(item.value, fmt);
-          lines.push(`${item.marker || ''}${sName}：<b>${formatted}</b>`);
+          lines.push(`${item.marker || ''}${escapeHtml(sName)}：<b>${escapeHtml(formatted)}</b>`);
         }
         return lines.join('<br/>');
       },

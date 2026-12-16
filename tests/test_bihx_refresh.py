@@ -240,7 +240,7 @@ async def test_legacy_bihx_hero_card_patch_roundtrips_page_heading(board, legacy
 
     current = await call("document_read")
     assert current["title"] == current["page"]["title"] == patch["title"]
-    target = tmp_path / "hero-edited.bihx"
+    target = project.root / "hero-edited.bihx"
     await call("document_save", revision=current["revision"], path=str(target))
     with zipfile.ZipFile(target) as archive:
         packaged = json.loads(archive.read("dashboard.json"))

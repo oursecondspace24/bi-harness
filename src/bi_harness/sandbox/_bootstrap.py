@@ -11,7 +11,10 @@ from typing import Any
 
 import duckdb
 
-FORBIDDEN_SQL_RE = re.compile(r"\b(ATTACH|DETACH)\b", re.IGNORECASE)
+FORBIDDEN_SQL_RE = re.compile(
+    r"\b(ATTACH|DETACH|INSTALL|LOAD|PRAGMA|EXPORT\s+DATABASE|IMPORT\s+DATABASE)\b",
+    re.IGNORECASE,
+)
 COPY_TO_RE = re.compile(r"\bCOPY\b.*\bTO\b\s+'([^']+)'", re.IGNORECASE | re.DOTALL)
 
 
@@ -32,7 +35,7 @@ class GuardedConnection:
                 target = (Path.cwd() / target).resolve()
             else:
                 target = target.resolve()
-            if not str(target).startswith(str(self._allowed_write_root)):
+            if not target.is_relative_to(self._allowed_write_root):
                 raise PermissionError(
                     f"Sandbox COPY TO path '{target}' must stay inside ARTIFACT_DIR '{self._allowed_write_root}'."
                 )

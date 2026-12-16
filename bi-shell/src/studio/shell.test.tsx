@@ -438,10 +438,11 @@ test('new chat model selection stays local until the first message, then uses th
   fireEvent.click(picker());
   const list = within(screen.getByRole('dialog', { name: '模型与思考强度' }));
   fireEvent.click(list.getByRole('button', { name: 'beta · Demo API' }));
-  fireEvent.click(list.getByRole('button', { name: /思考强度/ }));
-  const effortMenu = within(list.getByRole('menu', { name: '选择思考强度' }));
-  fireEvent.click(effortMenu.getByRole('menuitemradio', { name: '高' }));
-  fireEvent.keyDown(effortMenu.getByRole('menuitemradio', { name: '高' }), { key: 'Escape' });
+  expect(screen.queryByRole('dialog', { name: '模型与思考强度' })).toBeNull();
+  fireEvent.click(screen.getByTitle('切换思考强度'));
+  const effortMenu = within(screen.getByRole('menu', { name: '选择思考强度' }));
+  fireEvent.click(effortMenu.getByRole('menuitemradio', { name: '高 (high)' }));
+  expect(screen.queryByRole('menu', { name: '选择思考强度' })).toBeNull();
   expect(picker().textContent).toContain('beta · Demo API');
   expect(picker().textContent).toContain('高');
   fireEvent.change(editor(), { target: { value: '  ' } });

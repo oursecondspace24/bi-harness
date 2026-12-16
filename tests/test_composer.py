@@ -101,10 +101,19 @@ def test_model_efforts_and_overrides(isolated_workspace):
         "thinking": {"type": "adaptive"},
         "output_config": {"effort": "max"},
     }
-    assert llm_config.effort_parameters(cfg, "xhigh") == {}
+    assert llm_config.effort_parameters(cfg, "xhigh") == {
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "xhigh"},
+    }
     cfg.model = "claude-sonnet-4-5"
     params = llm_config.effort_parameters(cfg, "medium")
     assert params["thinking"]["type"] == "enabled" and params["max_tokens"] > params["thinking"]["budget_tokens"]
+    xhigh_params = llm_config.effort_parameters(cfg, "xhigh")
+    assert xhigh_params["thinking"]["budget_tokens"] == 16384
+    # Unknown Anthropic/proxy models default to low/medium/high/xhigh opt-in levels.
+    synthetic_provider(ws, "custom-anthropic-proxy", "anthropic")
+    p_anth = api.get("/api/llm/providers").json()["providers"][0]
+    assert p_anth["effort_options"]["custom-anthropic-proxy"]["automatic"] == ["low", "medium", "high", "xhigh"]
 
 
 @pytest.mark.asyncio

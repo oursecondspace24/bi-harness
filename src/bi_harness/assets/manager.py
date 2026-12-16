@@ -22,6 +22,7 @@ VALID_IMAGE_TAGS = {
     "style_ref": "样式参考图",
     "schema_er": "表结构/ER图",
     "patch_ref": "定点修改示意",
+    "py_output": "Python 输出图表",
     "other": "其他参考图",
 }
 

@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import mimetypes
 import os
+import re
+import secrets
 import subprocess
 import sys
+import threading
 import time
+from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import parse_qs, quote, urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -274,6 +281,7 @@ class AgentStartRequest(BaseModel):
     file_refs: list[str] = []
     effort: str | None = None
     target_widget_id: str | None = None
+    target_subcard: dict[str, Any] | None = None
     revision: str | None = None
     active_global_filters: dict[str, Any] = {}
     session_id: str = "default"
@@ -303,6 +311,214 @@ class CompactRequest(BaseModel):
     keep_recent: int = 4
 
 
+class PreviewTicketRequest(BaseModel):
+    project_id: str
+    kind: Literal["export", "doc", "file"]
+    filename: str | None = None
+    doc_id: str | None = None
+    path: str | None = None
+    download: bool = False
+
+
+_ALLOWED_EXPLICIT_ORIGINS = frozenset(
+    {
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    }
+)
+_UPLOAD_PATH_RE = re.compile(r"^/api/projects/[^/]+(?:/documents/[a-f0-9]{32})?/(?:sources|assets|files)/upload$")
+_HTML_NO_QUERY_TOKEN_RE = re.compile(
+    r"^/api/projects/[^/]+(?:/documents/[a-f0-9]{32})?/(?:files/raw|exports/[^/]+|docs/[^/]+/preview)$"
+)
+_PREVIEW_TICKET_TTL_SEC = 180.0
+_PREVIEW_TICKET_MAX = 128
+
+
+@dataclass(frozen=True)
+class _PreviewTicket:
+    project_id: str
+    kind: str
+    safe_name: str
+    target_path: Path | None
+    doc_id: str | None
+    download: bool
+    expires_at: float
+
+
+def _extract_host(raw: str) -> str:
+    raw = raw.strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end != -1 else raw
+    return raw.split(":", 1)[0]
+
+
+def _normalize_netloc(scheme: str, netloc: str) -> str:
+    netloc = netloc.strip().lower()
+    if scheme == "http" and netloc.endswith(":80"):
+        return netloc[:-3]
+    if scheme == "https" and netloc.endswith(":443"):
+        return netloc[:-4]
+    return netloc
+
+
+def _is_allowed_host(scope: dict[str, Any], host_header: str) -> bool:
+    host = _extract_host(host_header)
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    client = scope.get("client")
+    client_host = str(client[0]) if client else ""
+    server = scope.get("server")
+    if host == "testserver" and client_host == "testclient":
+        return True
+    if server and server[1] is None and host == str(server[0]).lower():
+        return True
+    return False
+
+
+def _is_allowed_origin(origin: str, host_header: str, req_scheme: str) -> bool:
+    cleaned = origin.strip().lower().rstrip("/")
+    if not cleaned or cleaned == "null":
+        return False
+    if cleaned in _ALLOWED_EXPLICIT_ORIGINS:
+        return True
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    return _normalize_netloc(parsed.scheme, parsed.netloc) == _normalize_netloc(req_scheme, host_header)
+
+
+def _is_loopback_client(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    if host == "testclient":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _preview_csp(html_sample: bytes | str = "") -> str:
+    text = html_sample.decode("utf-8", errors="ignore") if isinstance(html_sample, bytes) else html_sample
+    cdn = " https://cdn.jsdelivr.net" if "cdn.jsdelivr.net" in text else ""
+    return (
+        "sandbox allow-scripts allow-downloads allow-popups; "
+        "default-src 'none'; "
+        f"script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:{cdn}; "
+        f"worker-src blob:{cdn}; "
+        f"style-src 'unsafe-inline'{cdn}; "
+        "img-src data: blob:; "
+        f"font-src data:{cdn}; "
+        f"connect-src data: blob:{cdn}; "
+        "frame-src 'none'; object-src 'none'; base-uri 'none'"
+    )
+
+
+def _preview_headers(html_sample: bytes | str = "") -> dict[str, str]:
+    return {
+        "Content-Security-Policy": _preview_csp(html_sample),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store",
+    }
+
+
+class _LocalSecurityMiddleware:
+    """Block DNS rebinding, cross-origin CSRF, and CORS-simple non-JSON POSTs on local API routes."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        method = str(scope.get("method") or "GET").upper()
+        if method == "OPTIONS":
+            return await self.app(scope, receive, send)
+        path = str(scope.get("path") or "")
+        headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers") or []}
+        host_header = headers.get("host", "")
+        if not _is_allowed_host(scope, host_header):
+            resp = JSONResponse(status_code=403, content={"error": True, "message": "Forbidden host header"})
+            await resp(scope, receive, send)
+            return
+
+        is_mutating = method in ("POST", "PUT", "PATCH", "DELETE")
+        if path.startswith("/api/") or is_mutating:
+            origin = headers.get("origin")
+            req_scheme = str(scope.get("scheme") or "http").lower()
+            if origin is not None and not _is_allowed_origin(origin, host_header, req_scheme):
+                resp = JSONResponse(status_code=403, content={"error": True, "message": "Forbidden origin"})
+                await resp(scope, receive, send)
+                return
+            sec_fetch_site = headers.get("sec-fetch-site", "").strip().lower()
+            if is_mutating and sec_fetch_site == "cross-site":
+                if not origin or not _is_allowed_origin(origin, host_header, req_scheme):
+                    resp = JSONResponse(
+                        status_code=403, content={"error": True, "message": "Forbidden cross-site request"}
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+        if method in ("POST", "PUT", "PATCH") and path.startswith("/api/") and not _UPLOAD_PATH_RE.match(path):
+            raw_ct = headers.get("content-type", "")
+            ct = raw_ct.split(";", 1)[0].strip().lower()
+            content_len = headers.get("content-length", "").strip()
+            has_body = bool(headers.get("transfer-encoding")) or (content_len.isdigit() and int(content_len) > 0)
+            if ct:
+                if ct != "application/json" and not ct.endswith("+json"):
+                    resp = JSONResponse(
+                        status_code=415,
+                        content={"error": True, "message": "Content-Type must be application/json"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+            elif has_body:
+                resp = JSONResponse(
+                    status_code=415,
+                    content={"error": True, "message": "Content-Type must be application/json"},
+                )
+                await resp(scope, receive, send)
+                return
+
+        return await self.app(scope, receive, send)
+
+
+class _SidecarAuthMiddleware:
+    """Require constant-time sidecar Bearer token on /api/*; forbid ?token= on HTML endpoints."""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        method = str(scope.get("method") or "GET").upper()
+        path = str(scope.get("path") or "")
+        if method == "OPTIONS" or path == "/api/health" or not path.startswith("/api/"):
+            return await self.app(scope, receive, send)
+        headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers") or []}
+        hdr = headers.get("authorization", "")
+        bearer = hdr[7:].strip() if hdr.lower().startswith("bearer ") else ""
+        bearer_ok = bool(bearer) and hmac.compare_digest(bearer, self.token)
+        query_ok = False
+        if not bearer_ok and method in ("GET", "HEAD") and not _HTML_NO_QUERY_TOKEN_RE.match(path):
+            qs = parse_qs((scope.get("query_string") or b"").decode("latin1"), keep_blank_values=False)
+            qtok = (qs.get("token") or [""])[0]
+            query_ok = bool(qtok) and hmac.compare_digest(qtok, self.token)
+        if not bearer_ok and not query_ok:
+            resp = JSONResponse(status_code=401, content={"error": True, "message": "Unauthorized sidecar token"})
+            await resp(scope, receive, send)
+            return
+        return await self.app(scope, receive, send)
+
+
 def _context_usage_model(ws: Workspace, planner_ref: str, fallback_model: str = "") -> tuple[str, str | None]:
     selection = model_ref(planner_ref) if planner_ref else {}
     cfg = resolve_effective_llm_config(ws, selection or None)
@@ -326,6 +542,9 @@ def create_app(
     app.include_router(preview_router())
     app.include_router(html_cards.router(ws))
     app.add_middleware(DocumentScope)
+    if effective_token:
+        app.add_middleware(_SidecarAuthMiddleware, token=effective_token)
+    app.add_middleware(_LocalSecurityMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -340,19 +559,16 @@ def create_app(
         allow_headers=["*"],
     )
 
-    if effective_token:
+    preview_tickets: dict[str, _PreviewTicket] = {}
+    preview_tickets_lock = threading.Lock()
 
-        @app.middleware("http")
-        async def _verify_sidecar_token(request: Request, call_next):
-            path = request.url.path
-            if request.method == "OPTIONS" or path == "/api/health" or not path.startswith("/api/"):
-                return await call_next(request)
-            hdr = request.headers.get("authorization") or ""
-            qtok = request.query_params.get("token") or ""
-            bearer = hdr[7:].strip() if hdr.lower().startswith("bearer ") else ""
-            if bearer != effective_token and qtok != effective_token:
-                return JSONResponse(status_code=401, content={"error": True, "message": "Unauthorized sidecar token"})
-            return await call_next(request)
+    def _prune_preview_tickets(now: float) -> None:
+        expired = [k for k, v in preview_tickets.items() if v.expires_at <= now]
+        for k in expired:
+            preview_tickets.pop(k, None)
+        while len(preview_tickets) >= _PREVIEW_TICKET_MAX:
+            oldest = next(iter(preview_tickets))
+            preview_tickets.pop(oldest, None)
 
     @app.exception_handler(HarnessError)
     async def harness_error_handler(_request: Request, exc: HarnessError):
@@ -871,8 +1087,102 @@ def create_app(
         if not target.exists():
             raise HTTPException(status_code=404, detail="Export file not found")
         if preview:
-            return FileResponse(target, media_type="text/html")
-        return FileResponse(target, media_type="text/html", filename=safe_name)
+            sample = target.read_bytes()[:65536]
+            return FileResponse(target, media_type="text/html", headers=_preview_headers(sample))
+        return FileResponse(
+            target,
+            media_type="text/html",
+            filename=safe_name,
+            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/preview-tickets")
+    def api_create_preview_ticket(body: PreviewTicketRequest):
+        p = ws.get_project(body.project_id)
+        target_path: Path | None = None
+        doc_id: str | None = None
+        safe_name = "preview.html"
+        if body.kind == "export":
+            if not body.filename:
+                raise HTTPException(status_code=400, detail="Missing filename")
+            safe_name = Path(body.filename).name
+            target = p.exports_dir / safe_name
+            if not target.exists():
+                alt = p.artifacts_dir / "exports" / safe_name
+                if alt.exists():
+                    target = alt
+            if not target.is_file():
+                raise HTTPException(status_code=404, detail="Export file not found")
+            target_path = target.resolve()
+        elif body.kind == "doc":
+            if not body.doc_id:
+                raise HTTPException(status_code=400, detail="Missing doc_id")
+            DataDocManager(ws, p).inspect_doc(body.doc_id)
+            doc_id = body.doc_id
+            safe_name = f"{Path(body.doc_id).name}.html"
+        elif body.kind == "file":
+            if not body.path:
+                raise HTTPException(status_code=400, detail="Missing path")
+            target = DirectorySandbox(ws, p).resolve_safe_path(body.path)
+            if not target.is_file():
+                raise HTTPException(status_code=404, detail=f"File not found: {body.path}")
+            target_path = target.resolve()
+            safe_name = target.name
+        ticket = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with preview_tickets_lock:
+            _prune_preview_tickets(now)
+            preview_tickets[ticket] = _PreviewTicket(
+                project_id=p.project_id,
+                kind=body.kind,
+                safe_name=safe_name,
+                target_path=target_path,
+                doc_id=doc_id,
+                download=body.download,
+                expires_at=now + _PREVIEW_TICKET_TTL_SEC,
+            )
+        return {
+            "ticket": ticket,
+            "url": f"/preview-doc/{ticket}/{quote(safe_name)}",
+            "expires_in": int(_PREVIEW_TICKET_TTL_SEC),
+        }
+
+    @app.get("/preview-doc/{ticket}/{filename}")
+    def api_serve_preview_ticket(ticket: str, filename: str, request: Request):
+        if not _is_loopback_client(request):
+            raise HTTPException(status_code=404, detail="Not found")
+        now = time.monotonic()
+        with preview_tickets_lock:
+            _prune_preview_tickets(now)
+            entry = preview_tickets.get(ticket)
+        if entry is None or entry.safe_name != filename:
+            raise HTTPException(status_code=404, detail="Preview link expired or not found")
+        if entry.kind == "doc" and entry.doc_id:
+            p = ws.get_project(entry.project_id)
+            _, html_text = DataDocManager(ws, p).render_html(entry.doc_id)
+            if entry.download:
+                return Response(
+                    content=html_text.encode("utf-8"),
+                    media_type="text/html; charset=utf-8",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="{entry.safe_name}"',
+                        "X-Content-Type-Options": "nosniff",
+                        "Cache-Control": "no-store",
+                    },
+                )
+            return HTMLResponse(content=html_text, headers=_preview_headers(html_text))
+        target = entry.target_path
+        if target is None or not target.is_file():
+            raise HTTPException(status_code=404, detail="Preview file not found")
+        if entry.download:
+            return FileResponse(
+                target,
+                media_type="text/html",
+                filename=entry.safe_name,
+                headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+            )
+        sample = target.read_bytes()[:65536]
+        return FileResponse(target, media_type="text/html", headers=_preview_headers(sample))
 
     # --- Dataset Documentation (`data-doc`) CRUD, Preview & Export ---
     @app.get("/api/projects/{project_id}/docs")
@@ -900,7 +1210,7 @@ def create_app(
     def api_preview_doc(project_id: str, doc_id: str):
         p = ws.get_project(project_id)
         _, html_text = DataDocManager(ws, p).render_html(doc_id)
-        return HTMLResponse(content=html_text)
+        return HTMLResponse(content=html_text, headers=_preview_headers(html_text))
 
     @app.post("/api/projects/{project_id}/docs/{doc_id}/export")
     async def api_export_doc(project_id: str, doc_id: str, request: Request):
@@ -910,6 +1220,8 @@ def create_app(
         except Exception:
             body = {}
         out_path = body.get("output_path") if isinstance(body, dict) else None
+        if out_path:
+            out_path = str(DirectorySandbox(ws, p).resolve_safe_path(str(out_path)))
         return DataDocManager(ws, p).export_doc(doc_id, output_path=out_path)
 
     @app.post("/api/projects/{project_id}/docs/export-all")
@@ -920,6 +1232,8 @@ def create_app(
         except Exception:
             body = {}
         out_dir = body.get("output_dir") if isinstance(body, dict) else None
+        if out_dir:
+            out_dir = str(DirectorySandbox(ws, p).resolve_safe_path(str(out_dir), allow_root=True))
         return DataDocManager(ws, p).export_all_docs(output_dir=out_dir)
 
     # --- V4 Open-Folder Workspaces, Global Settings, MCP, Directory Sandbox & Streaming Chat ---
@@ -1163,8 +1477,13 @@ def create_app(
     async def api_resolve_approval(approval_id: str, body: ApprovalDecisionRequest):
         return GLOBAL_APPROVAL_BROKER.resolve(approval_id, decision=body.decision, feedback=body.feedback)
 
+    @app.post("/api/projects/{project_id}/sessions/{session_id}/approvals/clear")
+    def api_clear_session_approvals(project_id: str, session_id: str):
+        GLOBAL_APPROVAL_BROKER.clear_session_allows(project_id, session_id=session_id)
+        return {"ok": True}
+
     @app.post("/api/projects/{project_id}/chat/stream")
-    async def api_chat_stream(project_id: str, body: StreamChatRequest, session_id: str = "default"):
+    async def api_chat_stream(project_id: str, body: StreamChatRequest, request: Request, session_id: str = "default"):
         job = GLOBAL_JOB_MANAGER.start_job(
             ws,
             ws.get_project(project_id),
@@ -1176,7 +1495,14 @@ def create_app(
         )
 
         async def stream():
-            async for ev in GLOBAL_JOB_MANAGER.subscribe(project_id, session_id=session_id, job_id=job.job_id):
+            async for ev in GLOBAL_JOB_MANAGER.subscribe(
+                project_id, session_id=session_id, job_id=job.job_id, heartbeat_sec=15.0
+            ):
+                if await request.is_disconnected():
+                    break
+                if ev is None:
+                    yield ": keepalive\n\n"
+                    continue
                 yield f"data: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
 
         return StreamingResponse(stream(), media_type="text/event-stream")
@@ -1254,7 +1580,16 @@ def create_app(
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail=f"File not found: {path}")
         mime, _ = mimetypes.guess_type(str(target))
-        return FileResponse(target, media_type=mime or "application/octet-stream")
+        effective_mime = mime or "application/octet-stream"
+        headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
+        if target.suffix.lower() in (".html", ".htm", ".xhtml", ".svg") or effective_mime in (
+            "text/html",
+            "application/xhtml+xml",
+            "image/svg+xml",
+        ):
+            headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+            return FileResponse(target, media_type=effective_mime, filename=target.name, headers=headers)
+        return FileResponse(target, media_type=effective_mime, headers=headers)
 
     # --- V5 4-Layer Declarative BI Catalog ---
 
@@ -1323,6 +1658,7 @@ def create_app(
             file_refs=body.file_refs,
             effort=body.effort,
             target_widget_id=body.target_widget_id,
+            target_subcard=body.target_subcard,
             revision=body.revision,
             filters=body.active_global_filters,
             session_id=body.session_id,
@@ -1355,10 +1691,13 @@ def create_app(
 
         async def _sse():
             async for ev in GLOBAL_JOB_MANAGER.subscribe(
-                project_id, session_id=session_id, after_seq=after_seq, job_id=job_id
+                project_id, session_id=session_id, after_seq=after_seq, job_id=job_id, heartbeat_sec=15.0
             ):
                 if await request.is_disconnected():
                     break
+                if ev is None:
+                    yield ": keepalive\n\n"
+                    continue
                 yield f"data: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
 
         return StreamingResponse(

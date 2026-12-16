@@ -15,6 +15,7 @@ READ_TOOLS = {
     "external_inspect",
     "dataset_schema",
     "aggregate",
+    "view_list",
     "fs_tree",
     "fs_read",
     "fs_glob",
@@ -33,7 +34,6 @@ READ_TOOLS = {
     "widget_get",
     "skill_list",
     "skill_load",
-    "data_profile",
     "audit_discover",
     "audit_reconcile",
     "catalog_list",
@@ -46,7 +46,6 @@ WRITE_TOOLS = {
     "fs_write",
     "fs_edit",
     "fs_delete",
-    "view_upsert",
     "page_init",
     "widget_upsert",
     "widget_patch",
@@ -57,8 +56,6 @@ WRITE_TOOLS = {
     "asset_update_notes",
     "memory_upsert_caliber",
     "memory_add_note",
-    "data_ingest",
-    "source_materialize",
     "gate_request",
     "catalog_upsert_theme",
     "catalog_upsert_template",
@@ -67,19 +64,34 @@ WRITE_TOOLS = {
     "catalog_apply_module",
 }
 
-EXEC_TOOLS = {
+DATA_EXEC_TOOLS = {
     "external_pack",
     "external_add",
     "external_relink",
     "external_refresh",
-    "py_run",
-    "py_run_file",
     "sql_run",
     "skill_run",
-    "terminal_run",
     "view_upsert",
     "source_materialize",
     "data_ingest",
+}
+
+PYTHON_EXEC_TOOLS = {
+    "py_run",
+    "py_run_file",
+}
+
+SHELL_EXEC_TOOLS = {
+    "terminal_run",
+}
+
+EXEC_TOOLS = DATA_EXEC_TOOLS | PYTHON_EXEC_TOOLS | SHELL_EXEC_TOOLS
+
+SINGLE_USE_TOOLS = {
+    "skill_install",
+    "external_pack",
+    "terminal_run",
+    "fs_delete",
 }
 
 
@@ -92,8 +104,12 @@ def classify_tool_category(tool_name: str) -> str:
         return "mcp"
     if tool_name in READ_TOOLS:
         return "read"
-    if tool_name in EXEC_TOOLS:
-        return "exec"
+    if tool_name in SHELL_EXEC_TOOLS:
+        return "shell_exec"
+    if tool_name in PYTHON_EXEC_TOOLS:
+        return "python_exec"
+    if tool_name in DATA_EXEC_TOOLS:
+        return "data_exec"
     if tool_name in WRITE_TOOLS:
         return "write"
     return "write"
@@ -109,6 +125,7 @@ class PendingApproval:
     args: dict[str, Any]
     session_id: str = "default"
     diff_preview: str = ""
+    single_use: bool = False
     created_at: str = field(default_factory=utc_now_iso)
     decision: str | None = None  # allow_once | allow_category_session | reject | timeout (internal only)
     feedback: str = ""
@@ -124,6 +141,7 @@ class PendingApproval:
             "summary": self.summary,
             "args": self.args,
             "diff_preview": self.diff_preview,
+            "single_use": self.single_use,
             "created_at": self.created_at,
             "decision": self.decision,
             "feedback": self.feedback,
@@ -135,7 +153,7 @@ class ApprovalBroker:
 
     def __init__(self) -> None:
         self._pending: dict[str, PendingApproval] = {}
-        # project_id -> set of categories auto-allowed for current session
+        # (project_id, session_id) -> set of categories auto-allowed for current session
         self._session_allow: dict[tuple[str, str], set[str]] = {}
 
     def needs_approval(self, project_id: str, tool_name: str, permission_mode: str = "strict") -> bool:
@@ -146,13 +164,18 @@ class ApprovalBroker:
             return False
         if permission_mode in ("full", "auto_all"):
             return False
+        if tool_name in SINGLE_USE_TOOLS:
+            return True
         if cat in self._session_allow.get((project_id, current_session.get()), set()):
             return False
-        if permission_mode == "auto_write" and cat == "write" and tool_name != "fs_delete":
+        if permission_mode == "auto_write" and cat == "write":
             return False
         return True
 
-    def clear_session_allows(self, project_id: str) -> None:
+    def clear_session_allows(self, project_id: str, session_id: str | None = None) -> None:
+        if session_id is not None:
+            self._session_allow.pop((project_id, session_id), None)
+            return
         for k in list(self._session_allow):
             if k[0] == project_id:
                 self._session_allow.pop(k, None)
@@ -165,17 +188,21 @@ class ApprovalBroker:
         summary: str,
         args: dict[str, Any],
         diff_preview: str = "",
+        single_use: bool = False,
     ) -> PendingApproval:
         aid = f"apr_{uuid.uuid4().hex[:10]}"
+        category = classify_tool_category(tool_name)
+        must_single = bool(single_use or tool_name in SINGLE_USE_TOOLS or category in {"skill_install", "preview", "shell_exec"})
         item = PendingApproval(
             approval_id=aid,
             session_id=current_session.get(),
             project_id=project_id,
             tool_name=tool_name,
-            category=classify_tool_category(tool_name),
+            category=category,
             summary=summary,
             args=args,
             diff_preview=diff_preview,
+            single_use=must_single,
         )
         self._pending[aid] = item
         return item
@@ -203,7 +230,7 @@ class ApprovalBroker:
             return {"ok": False, "error": f"Invalid decision '{decision}'."}
         if item.category == "preview" and decision != "reject" and (not preview_bound or decision != "allow_once"):
             return {"ok": False, "error": "请在当前预览窗口中授权本轮操作。"}
-        if item.tool_name in {"skill_install", "external_pack"} and decision == "allow_category_session":
+        if (item.single_use or item.tool_name in SINGLE_USE_TOOLS) and decision == "allow_category_session":
             return {"ok": False, "error": "此操作仅支持单次确认"}
         item.decision = decision
         item.feedback = feedback.strip()

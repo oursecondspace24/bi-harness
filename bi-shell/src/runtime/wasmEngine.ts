@@ -72,7 +72,11 @@ export class OfflineWasmEngine {
     if (decoder) {
       initParquet({ module: await WebAssembly.compile(b64ToUint8Array(decoder)) });
     }
+    const identRe = /^[A-Za-z_][A-Za-z0-9_]*$/;
     for (const [viewName, info] of Object.entries(payload.wasm_parquets)) {
+      if (!identRe.test(viewName)) {
+        throw new Error(`Invalid exported view identifier: ${viewName}`);
+      }
       const buf = b64ToUint8Array(info.parquet_b64);
       if (decoder) {
         const stream = readParquet(buf).intoIPCStream();

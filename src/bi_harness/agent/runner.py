@@ -22,6 +22,7 @@ from bi_harness.agent.llm_config import (
     ResolvedLLMConfig,
     context_window_ref,
     effort_parameters,
+    llm_auth_headers,
     output_limit,
     resolve_effective_llm_config,
     supports_images,
@@ -231,6 +232,14 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "required": ["view_name", "sql_text"],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "view_list",
+            "description": "List saved DuckDB views, row counts, schemas, and contract metadata.",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -1044,24 +1053,29 @@ def dispatch_tool(workspace: Workspace, project: ProjectPaths, name: str, args: 
         if name == "fs_tree":
             return DirectorySandbox(workspace, project).list_tree(max_depth=int(args.get("max_depth", 4)))
         if name == "fs_read":
-            data = DirectorySandbox(workspace, project).read_file(args["path"])
+            files = DirectorySandbox(workspace, project)
+            data = files.read_file(args["path"])
             if file_versions.get() is not None:
-                file_versions.get()[args["path"]] = data.get("revision")
+                norm_key = data.get("path") or args["path"]
+                file_versions.get()[norm_key] = data.get("revision")
             return data
         if name == "fs_write":
             files = DirectorySandbox(workspace, project)
-            rev = (file_versions.get() or {}).get(args["path"])
+            norm_key = files.rel_posix(files.resolve_safe_path(args["path"]))
+            versions = file_versions.get() or {}
+            rev = versions.get(norm_key) or versions.get(args["path"])
             data = files.write_file(args["path"], args["content"], revision=rev, create=not rev)
             if file_versions.get() is not None:
-                file_versions.get()[args["path"]] = data["revision"]
+                file_versions.get()[data.get("path") or norm_key] = data["revision"]
             return data
         if name == "fs_edit":
-            rev = (file_versions.get() or {}).get(args["path"])
-            result = DirectorySandbox(workspace, project).edit_file(
-                args["path"], args["old_text"], args["new_text"], revision=rev
-            )
+            files = DirectorySandbox(workspace, project)
+            norm_key = files.rel_posix(files.resolve_safe_path(args["path"]))
+            versions = file_versions.get() or {}
+            rev = versions.get(norm_key) or versions.get(args["path"])
+            result = files.edit_file(args["path"], args["old_text"], args["new_text"], revision=rev)
             if file_versions.get() is not None:
-                file_versions.get()[args["path"]] = result["revision"]
+                file_versions.get()[result.get("path") or norm_key] = result["revision"]
             return result
         if name == "fs_glob":
             return DirectorySandbox(workspace, project).glob_files(args["pattern"])
@@ -1724,19 +1738,7 @@ async def run_agent_turn_stream(
         if is_anthropic
         else (f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions")
     )
-    headers = (
-        {
-            "x-api-key": cfg.api_key,
-            "Authorization": f"Bearer {cfg.api_key}",
-            "anthropic-version": "2023-06-01",
-            "Content-Type": "application/json",
-        }
-        if is_anthropic
-        else {
-            "Authorization": f"Bearer {cfg.api_key}",
-            "Content-Type": "application/json",
-        }
-    )
+    headers = llm_auth_headers(cfg, content_type=True)
 
     working_history.append(current_input)
     pending_steering: list[str] = []
@@ -2174,6 +2176,7 @@ async def run_agent_turn_stream(
                             summary=summary,
                             args=fn_args,
                             diff_preview=diff_prev,
+                            single_use=bool(outside or detail),
                         )
                         yield {"type": "approval_required", "approval": req.to_public()}
                         dec = await GLOBAL_APPROVAL_BROKER.wait_for_decision(req)
@@ -2219,12 +2222,40 @@ async def run_agent_turn_stream(
                                     changes.revisions(PageManager(workspace, project)._load_page_or_none())
                                 )
                                 yield {"type": "document_created", "document_id": project.document_id}
-                            # Never forward local source paths, data samples or the entire view SQL registry.
-                            result = {
+                            # Never forward local source paths, raw data samples or the entire view SQL registry.
+                            # Keep non-sensitive profile anomalies and contract audit summaries so the agent can react.
+                            filtered: dict[str, Any] = {
                                 k: result[k]
-                                for k in ("document_id", "title", "datasets", "revision", "dirty")
+                                for k in ("document_id", "title", "datasets", "revision", "dirty", "row_count")
                                 if k in result
                             }
+                            if isinstance(result.get("profile"), dict):
+                                prof = result["profile"]
+                                clean_findings = [
+                                    {k: v for k, v in f.items() if k != "samples"}
+                                    for f in (prof.get("noise_findings") or [])
+                                    if isinstance(f, dict)
+                                ]
+                                filtered["profile_summary"] = {
+                                    "table": prof.get("table"),
+                                    "row_count": prof.get("row_count"),
+                                    "column_count": prof.get("column_count") or len(prof.get("columns") or []),
+                                    "null_sentinels_normalized": prof.get("total_sentinel_empty"),
+                                    "noise_findings": clean_findings[:20],
+                                }
+                            if isinstance(result.get("audit"), dict):
+                                aud = result["audit"]
+                                grain = aud.get("grain")
+                                if isinstance(grain, dict):
+                                    grain = {k: v for k, v in grain.items() if k != "duplicate_samples"}
+                                filtered["audit_summary"] = {
+                                    "passed": aud.get("passed"),
+                                    "warnings": aud.get("warnings") or [],
+                                    "grain": grain,
+                                    "parent": aud.get("parent"),
+                                    "conservation": aud.get("conservation") or [],
+                                }
+                            result = filtered
                         is_err = bool(result.get("error")) or result.get("status") == "error"
 
                 timed_out = dec is not None and dec["decision"] == "timeout"
@@ -2373,10 +2404,9 @@ async def run_btw_question(
 
     base = cfg.base_url.rstrip("/")
     url = (base if base.endswith("/v1") else f"{base}/v1") + ("/messages" if is_anthropic else "/chat/completions")
-    headers = {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"}
+    headers = llm_auth_headers(cfg, content_type=True)
     payload = {"model": cfg.model, **output_limit(cfg, 1024), "messages": msgs}
     if is_anthropic:
-        headers.update({"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"})
         payload["system"] = system_prompt
     params = effort_parameters(cfg, effort)
     try:

@@ -117,6 +117,7 @@ export interface WidgetSpec {
   caliber_note?: string | null;
   section?: string;
   section_card?: boolean;
+  hide_header?: boolean;
   section_title?: string | null;
   caliber_badge?: string | null;
   span?: number;

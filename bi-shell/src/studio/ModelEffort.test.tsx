@@ -34,7 +34,7 @@ test('an unverified model can opt into effort in one menu; explicitly disabled p
   const trigger = screen.getByTitle('切换思考强度');
   fireEvent.click(trigger);
   expect(screen.getByText(/服务商未声明/)).toBeTruthy();
-  fireEvent.click(screen.getByRole('menuitemradio', { name: '高' }));
+  fireEvent.click(screen.getByRole('menuitemradio', { name: '高 (high)' }));
   expect(patch).toHaveBeenCalledWith({ effort: 'high' });
   expect(screen.queryByRole('menu')).toBeNull();
   const disabled = models([{ ...provider, effort_overrides: { [alias]: [] } }]);
@@ -59,7 +59,7 @@ test('the provider setting immediately updates a following conversation with the
   const view = render(<ModelCenter onProvidersLoaded={onProvidersLoaded} />);
   fireEvent.click(await screen.findByText('思考强度'));
   fireEvent.click(screen.getByLabelText('默认思考强度'));
-  fireEvent.click(screen.getByRole('option', { name: '高' }));
+  fireEvent.click(screen.getByRole('option', { name: '高 (high)' }));
   fireEvent.click(screen.getByText('保存'));
   await screen.findByText(/已更新此模型/);
   expect(preferred).toBe('high');
@@ -67,7 +67,7 @@ test('the provider setting immediately updates a following conversation with the
   const trigger = screen.getByTitle('切换思考强度');
   expect(trigger.textContent).toContain('高');
   fireEvent.click(trigger);
-  expect(screen.getByRole('menuitemradio', { name: '跟随设置 · 高' }).getAttribute('aria-checked')).toBe('true');
+  expect(screen.getByRole('menuitemradio', { name: '跟随设置 · 高 (high)' }).getAttribute('aria-checked')).toBe('true');
 });
 
 test.each([

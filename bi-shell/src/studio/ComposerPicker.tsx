@@ -16,6 +16,14 @@ const labels: Record<string, string> = {
   xhigh: '极高',
   max: '最高',
 };
+const menuLabels: Record<string, string> = {
+  default: '默认',
+  low: '低 (low)',
+  medium: '中 (medium)',
+  high: '高 (high)',
+  xhigh: '极高 (xhigh)',
+  max: '最高 (max)',
+};
 const supported = (model?: ModelChoice) => ['default', ...(model?.efforts || [])];
 
 export function effectiveEffort(model: ModelChoice | undefined, requested = 'default') {
@@ -104,6 +112,7 @@ export function ComposerPicker({
             key={effort}
             onClick={() => {
               patch({ effort });
+              setEffortOpen(false);
               if (quick) {
                 close();
                 quickButton.current?.focus();
@@ -111,7 +120,9 @@ export function ComposerPicker({
             }}
           >
             <span>
-              {effort === 'default' && preferred !== 'default' ? `跟随设置 · ${labels[preferred]}` : labels[effort]}
+              {effort === 'default' && preferred !== 'default'
+                ? `跟随设置 · ${menuLabels[preferred] || labels[preferred]}`
+                : menuLabels[effort] || labels[effort]}
             </span>
             {level === effort && <span aria-hidden="true">✓</span>}
           </button>
@@ -263,8 +274,10 @@ export function ComposerPicker({
                 e.preventDefault();
                 options.current?.querySelector('button')?.focus();
               }
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing && items[0]) {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && items[0]) {
                 e.preventDefault();
+                close();
+                trigger.current?.focus();
                 void choose(items[0].id);
               }
             }}
@@ -289,7 +302,8 @@ export function ComposerPicker({
                   title={m.id}
                   aria-pressed={active}
                   onClick={() => {
-                    setEffortOpen(false);
+                    close();
+                    trigger.current?.focus();
                     void choose(m.id);
                   }}
                 >

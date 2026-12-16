@@ -303,7 +303,7 @@ export function ExternalDataDialog({
           </>
         ) : status ? (
           <>
-            <p>默认只保存引用，本机保留只读快照。分享前可导入表快照或完整原文件，再保存看板。</p>
+            <p>默认只保存引用，本机保留只读快照。分享前可导入表快照（打包所引用表/工作表的全部行列，不做字段裁剪）或完整原文件，再保存看板。</p>
             <div className="hs-external-line">
               <button className="cdx-btn" disabled={busy} onClick={() => choose({ kind: 'add' })}>
                 <IconPlus /> 添加数据

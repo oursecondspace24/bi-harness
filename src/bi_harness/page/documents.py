@@ -18,7 +18,7 @@ from pathlib import Path
 import duckdb
 
 from bi_harness.core.errors import HarnessError, NotFoundError
-from bi_harness.core.macros import resolve_project_data_date
+from bi_harness.core.macros import resolve_filter_defaults, resolve_project_data_date
 from bi_harness.core.storage import RevisionConflict, fingerprint, replace_json
 from bi_harness.core.workspace import standalone_home, utc_now_iso
 from bi_harness.data.duckdb_conn import (
@@ -298,11 +298,13 @@ def _runtime(ws, folder):
     shutil.copyfile(wasm / "duckdb-browser-mvp.worker.js", runtime / "duckdb.worker.js")
     text = html.read_text("utf8")
     js = re.search(r'<script type="module"[^>]*>(.*?)</script>', text, re.S)
-    css = re.search(r"<style[^>]*>(.*?)</style>", text, re.S)
-    if not js or not css:
+    non_script = (text[: js.start()] + text[js.end() :]) if js else text
+    css_blocks = re.findall(r"<style[^>]*>(.*?)</style>", non_script, re.S)
+    css_text = "\n".join(b for b in css_blocks if b.strip())
+    if not js or not css_text:
         raise HarnessError("看板运行时格式不匹配")
     (runtime / "dashboard.js").write_text(js[1], encoding="utf8")
-    (runtime / "dashboard.css").write_text(css[1], encoding="utf8")
+    (runtime / "dashboard.css").write_text(css_text, encoding="utf8")
     (folder / "index.html").write_text(
         """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="runtime/dashboard.css"><div id="root"></div>
@@ -403,7 +405,7 @@ def save(ws, d, path=None, revision=None, datasets=None):
             lineage = models.write_package(folder, meta, page, names)
             board_assets.pack(folder, page)
             replace_json(folder / "dashboard.json", page)
-            defaults = _default_global_filter_values(page)
+            defaults = resolve_filter_defaults(_default_global_filter_values(page), page["data_date"])
             pm = PageManager(ws, d)
             # Resolve queries against exactly the selected relations. A custom SQL
             # widget may have forgotten to declare an extra relation in extra_views.
@@ -520,15 +522,36 @@ def open_file(ws, path, p=None):
             ):
                 raise HarnessError("不支持的看板版本或 ID")
 
+            unpacked_bytes = 0
+
+            def _charge(n: int) -> None:
+                nonlocal unpacked_bytes
+                unpacked_bytes += n
+                if unpacked_bytes > _MAX_UNPACKED_BYTES:
+                    raise HarnessError("文件重复或超出 4 GiB 上限")
+
             # v1 files created before the inline decoder was added remain readable.
             required = _RUNTIME_FILES | ({"runtime/parquet.wasm"} if "runtime/parquet.wasm" in m["sha256"] else set())
             for name in required:
+                checksum = hashlib.sha256()
                 with z.open(name) as stream:
-                    if hashlib.file_digest(stream, "sha256").hexdigest() != m["sha256"][name]:
-                        raise HarnessError("看板运行时校验失败")
+                    while block := stream.read(1024 * 1024):
+                        _charge(len(block))
+                        checksum.update(block)
+                if checksum.hexdigest() != m["sha256"][name]:
+                    raise HarnessError("看板运行时校验失败")
 
             def read(name):
-                raw = _read_json_member(z, name) if name in _EAGER_JSON_MEMBERS else z.read(name)
+                if name in _EAGER_JSON_MEMBERS:
+                    raw = _read_json_member(z, name)
+                    _charge(len(raw))
+                else:
+                    buf = bytearray()
+                    with z.open(name) as stream:
+                        while block := stream.read(1024 * 1024):
+                            _charge(len(block))
+                            buf.extend(block)
+                    raw = bytes(buf)
                 if fingerprint(raw) != m["sha256"][name]:
                     raise HarnessError("看板内容校验失败")
                 return raw
@@ -595,6 +618,7 @@ def open_file(ws, path, p=None):
                     checksum = hashlib.sha256()
                     with z.open(key) as source, dest.open("wb") as target:
                         while block := source.read(1024 * 1024):
+                            _charge(len(block))
                             checksum.update(block)
                             target.write(block)
                     if checksum.hexdigest() != m["sha256"][key]:

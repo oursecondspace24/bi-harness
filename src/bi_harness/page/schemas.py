@@ -438,6 +438,7 @@ class ContainerSpec(BaseWidgetSpec):
     layout: Literal["grid", "flex", "stack", "tabs", "fold"] = "grid"
     show_title: bool = True
     default_open: bool = True
+    hide_header: bool = False
 
 
 class ImageSpec(BaseWidgetSpec):

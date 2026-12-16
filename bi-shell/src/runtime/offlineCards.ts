@@ -113,7 +113,10 @@ export function editOffline(page: PageSpec, op: string, args: Params) {
 export class OfflineCards {
   private version = 0;
   private writing = false;
-  constructor(public page: PageSpec) {}
+  private readonly trustKey: string;
+  constructor(public page: PageSpec) {
+    this.trustKey = JSON.stringify(['export', location.pathname, page.project_id || '', page.title || '']);
+  }
   runtime(
     engine: OfflineWasmEngine | null,
     data: Record<string, WidgetQueryResult>,
@@ -122,7 +125,7 @@ export class OfflineCards {
     publish: (page: PageSpec, updates: Record<string, WidgetQueryResult>) => void,
   ): BoardRuntime {
     return {
-      key: JSON.stringify(['export', location.pathname, this.page.project_id, this.page.title]),
+      key: this.trustKey,
       change: this.page,
       filters,
       send: async (op, args, cardId) => {
@@ -131,7 +134,7 @@ export class OfflineCards {
         const widget = this.page.widgets.find((w) => w.id === id);
         if (op === 'board') return { widgets: this.page.widgets, title: this.page.title, revision, filters };
         if (op === 'node') return { widget, revision, subtree_revision: revision };
-        if (op === 'data') return data[id];
+        if (op === 'data') return Object.hasOwn(data, id) ? data[id] : undefined;
         if (op === 'model') {
           const schemas = engine?.getTableSchemas() || {};
           return {
@@ -144,7 +147,19 @@ export class OfflineCards {
             revision,
           };
         }
-        if (op === 'setFilters') return setFilters({ ...filters, ...(args.filters as Params) });
+        if (op === 'setFilters') {
+          const patch = args.filters;
+          if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+            throw Error('筛选参数必须是对象');
+          }
+          const next: Params = { ...filters };
+          for (const [k, v] of Object.entries(patch as Params)) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+            next[k] = v;
+          }
+          await setFilters(next);
+          return next;
+        }
         if (op === 'query') {
           if (!engine?.isReady()) throw Error('需要可交互的离线数据');
           return engine.queryWidget(

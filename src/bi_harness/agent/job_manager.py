@@ -114,6 +114,7 @@ class AgentJob:
     steering_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     target_widget_id: str | None = None
+    target_subcard: dict[str, str] | None = None
     session_id: str = "default"
     journal: Journal | None = None
     partial: bool = False
@@ -169,6 +170,7 @@ class AgentJob:
             "project_title": self.project_title,
             "document_id": self.journal.project.document_id if self.journal else "",
             "target_widget_id": self.target_widget_id,
+            "target_subcard": self.target_subcard,
             "session_id": self.session_id,
             "partial": self.partial,
             "status": self.status,
@@ -197,6 +199,20 @@ class AgentJobManager:
     def key(project_id, session_id):
         return project_id if session_id == "default" else f"{project_id}:{session_id}"
 
+    @staticmethod
+    def _clean_subcard(raw: Any) -> dict[str, str] | None:
+        if not isinstance(raw, dict):
+            return None
+        sid = str(raw.get("id") or "").strip()[:120]
+        title = str(raw.get("title") or sid).strip()[:120]
+        if not sid and not title:
+            return None
+        out: dict[str, str] = {"id": sid or title, "title": title or sid}
+        summary = str(raw.get("summary") or "").strip()[:800]
+        if summary:
+            out["summary"] = summary
+        return out
+
     def enqueue(
         self,
         ws,
@@ -208,6 +224,7 @@ class AgentJobManager:
         file_refs=None,
         effort=None,
         target_widget_id=None,
+        target_subcard=None,
         revision=None,
     ):
         key = self.key(project.project_id, sid)
@@ -225,6 +242,7 @@ class AgentJobManager:
             item = changes.get_widget(PageManager(ws, project), target_widget_id)
             changes.check_revision(item["widget"], revision)
             revision = item["revision"]
+        clean_subcard = self._clean_subcard(target_subcard) if target_widget_id else None
         qid = uuid.uuid4().hex
         record = {
             "id": qid,
@@ -232,6 +250,7 @@ class AgentJobManager:
             "permission": permission(project, override)[0],
             "document_id": project.document_id,
             "target_widget_id": target_widget_id,
+            "target_subcard": clean_subcard,
             "revision": revision,
             "subtree_revision": item["subtree_revision"] if target_widget_id else None,
             "file_refs": DirectorySandbox(ws, project).file_references(file_refs),
@@ -289,6 +308,7 @@ class AgentJobManager:
             permission_mode=item["permission"],
             file_refs=item.get("file_refs") or [],
             target_widget_id=item.get("target_widget_id"),
+            target_subcard=item.get("target_subcard"),
             revision=item.get("revision"),
             subtree_revision=item.get("subtree_revision"),
             frozen_options=item.get("options"),
@@ -355,6 +375,7 @@ class AgentJobManager:
                     permission_mode=item["permission"],
                     file_refs=item["file_refs"],
                     target_widget_id=item["target_widget_id"],
+                    target_subcard=item.get("target_subcard"),
                     revision=item["revision"],
                     subtree_revision=item.get("subtree_revision"),
                     frozen_options=item["options"],
@@ -402,6 +423,7 @@ class AgentJobManager:
         command_mode: str | None = None,
         mode: str = "full",
         target_widget_id: str | None = None,
+        target_subcard: dict[str, Any] | None = None,
         filters: dict | None = None,
         revision: str | None = None,
         subtree_revision: str | None = None,
@@ -455,9 +477,11 @@ class AgentJobManager:
             if subtree_revision is not None and item["subtree_revision"] != subtree_revision:
                 raise RevisionConflict("引用的子卡片已变更，请重新确认。")
             mode = "patch_widget"
+        clean_subcard = self._clean_subcard(target_subcard) if target_widget_id else None
         user = {
             "role": "user",
             "target_widget_id": target_widget_id,
+            "target_subcard": clean_subcard,
             "document_id": project.document_id,
             "job_id": gid,
             "content": message,
@@ -474,6 +498,7 @@ class AgentJobManager:
         job = AgentJob(
             job_id=gid,
             target_widget_id=target_widget_id,
+            target_subcard=clean_subcard,
             journal=journal,
             session_id=session_id,
             project_id=project.project_id,
@@ -533,14 +558,15 @@ class AgentJobManager:
         documents.selected.set((project.project_id, project.document_id))
         turn_scope.set(None)
         if job.target_widget_id:
-            turn_scope.set(
-                {
-                    "target_widget_id": job.target_widget_id,
-                    "revision": target_revisions[job.target_widget_id],
-                    "allowed_widgets": list(target_revisions),
-                    "revisions": target_revisions,
-                }
-            )
+            scope: dict[str, Any] = {
+                "target_widget_id": job.target_widget_id,
+                "revision": target_revisions[job.target_widget_id],
+                "allowed_widgets": list(target_revisions),
+                "revisions": target_revisions,
+            }
+            if job.target_subcard:
+                scope["target_subcard"] = job.target_subcard
+            turn_scope.set(scope)
         stream_fn = runner_fn or run_agent_turn_stream
 
         async def _on_user_prompt(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -725,8 +751,14 @@ class AgentJobManager:
                 self.queue.pop(key, None)
 
     async def subscribe(
-        self, project_id: str, *, session_id="default", after_seq: int = 0, job_id: str | None = None
-    ) -> AsyncIterator[dict[str, Any]]:
+        self,
+        project_id: str,
+        *,
+        session_id="default",
+        after_seq: int = 0,
+        job_id: str | None = None,
+        heartbeat_sec: float | None = None,
+    ) -> AsyncIterator[dict[str, Any] | None]:
         # A wake-up is not a message: slow consumers always resume from the log.
         job = self._jobs.get(self.key(project_id, session_id))
         if not job or (job_id and job.job_id != job_id):
@@ -742,7 +774,17 @@ class AgentJobManager:
             if job.status in TERMINAL_STATUSES:
                 return
             job.changed.clear()
-            await job.changed.wait()
+            if cursor < len(job.events):
+                continue
+            if job.status in TERMINAL_STATUSES:
+                return
+            if heartbeat_sec is not None:
+                try:
+                    await asyncio.wait_for(job.changed.wait(), timeout=heartbeat_sec)
+                except asyncio.TimeoutError:
+                    yield None
+            else:
+                await job.changed.wait()
 
     def submit_user_answer(
         self,

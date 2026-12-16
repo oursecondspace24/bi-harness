@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { renderSafeMarkdownInto } from '../runtime/sanitize';
+import { renderSafeMarkdownInto, safeHref } from '../runtime/sanitize';
+import { isTauriRuntime, openExternalUrl } from '../platform/bridge';
 import { path, request, setCanvas, useCanvas } from './canvasStore';
 import { IconFile, IconFolder } from '../components/Icons';
 
@@ -10,7 +11,7 @@ export function Message({ value }: { value: string }) {
     if (!el) return;
     const box = document.createElement('div');
     let stale = false;
-    void renderSafeMarkdownInto(box, value)
+    void renderSafeMarkdownInto(box, value, () => stale)
       .then(() => {
         if (!stale) el.replaceChildren(...box.childNodes);
       })
@@ -21,7 +22,21 @@ export function Message({ value }: { value: string }) {
       stale = true;
     };
   }, [value]);
-  return <div className="chat-markdown" ref={ref} />;
+  return (
+    <div
+      className="chat-markdown"
+      ref={ref}
+      onClick={(e) => {
+        if (!isTauriRuntime()) return;
+        const anchor = (e.target as HTMLElement | null)?.closest('a');
+        const href = safeHref(anchor?.getAttribute('href'));
+        if (href && !href.startsWith('#')) {
+          e.preventDefault();
+          void openExternalUrl(href);
+        }
+      }}
+    />
+  );
 }
 type Suggestion = { kind: string; name: string; path: string; note?: string };
 export function draftRefs(key: string): string[] {
@@ -40,6 +55,7 @@ export function useMentions(projectId: string, input: string, setInput: (s: stri
   const list = useRef<HTMLDivElement>(null);
   const [cursor, moveCursor] = useState(0);
   const [index, setIndex] = useState(0);
+  const [dismissedAt, setDismissedAt] = useState<number | null>(null);
   const [paths, setPaths] = useState<Suggestion[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -48,8 +64,15 @@ export function useMentions(projectId: string, input: string, setInput: (s: stri
     if (fileRefs.length) sessionStorage.setItem(draftKey + ':refs', JSON.stringify(fileRefs));
     else sessionStorage.removeItem(draftKey + ':refs');
   }, [draftKey, fileRefs]);
-  const mention = input.slice(0, cursor).match(/(?<![\w.])@([^@\n]*)$/u);
-  const query = mention?.[1];
+  const mention = input.slice(0, cursor).match(/(?<![A-Za-z0-9_.])@([^\s@\n]*)$/u);
+  const mentionIndex = mention ? (mention.index ?? 0) : null;
+  const mentionActive = mention !== null && dismissedAt !== mentionIndex;
+  const query = mentionActive ? mention[1] : undefined;
+  useEffect(() => {
+    if (mentionIndex === null || (dismissedAt !== null && dismissedAt !== mentionIndex)) {
+      setDismissedAt(null);
+    }
+  }, [mentionIndex, dismissedAt]);
   useEffect(() => {
     setPaths([]);
     setIndex(0);
@@ -90,13 +113,17 @@ export function useMentions(projectId: string, input: string, setInput: (s: stri
       return;
     } else setFileRefs((prev) => [...new Set([...prev, item.path])]);
     const pos = mention.index ?? 0;
-    setInput(input.slice(0, pos) + input.slice(cursor));
+    const next = input.slice(0, pos) + input.slice(cursor);
+    setInput(next);
     setIndex(0);
+    setDismissedAt(null);
     moveCursor(pos);
     editor.current?.focus();
-    requestAnimationFrame(() => editor.current?.setSelectionRange(pos, pos));
+    requestAnimationFrame(() => {
+      if (editor.current?.value === next) editor.current.setSelectionRange(pos, pos);
+    });
   }
-  const popup = mention && (
+  const popup = mentionActive && (
     <div ref={list} className="cdx-slash-menu bih-mentions" role="listbox" aria-label="引用文件或目录">
       {suggestions.map((item, i) => (
         <button
@@ -118,10 +145,10 @@ export function useMentions(projectId: string, input: string, setInput: (s: stri
     </div>
   );
   function key(e: React.KeyboardEvent) {
-    if (!mention) return false;
+    if (!mentionActive) return false;
     if (e.key === 'Escape') {
       e.preventDefault();
-      moveCursor(0);
+      setDismissedAt(mentionIndex);
       return true;
     }
     if (!suggestions.length) return false;
@@ -137,5 +164,5 @@ export function useMentions(projectId: string, input: string, setInput: (s: stri
     }
     return false;
   }
-  return { target, editor, cursor, moveCursor, key, popup, fileRefs, setFileRefs };
+  return { target, editor, cursor, moveCursor, key, popup, fileRefs, setFileRefs, mentionActive };
 }

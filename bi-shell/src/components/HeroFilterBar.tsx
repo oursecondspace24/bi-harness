@@ -2,6 +2,8 @@ import { Select, DatePicker } from './ui';
 import { useEffect, useState, type ReactNode } from 'react';
 import type { GlobalFilterSpec, PageSpec, WidgetSpec } from '../types';
 import { resolveDynamicDatePreset } from '../runtime/queryCompiler';
+import { safeHref } from '../runtime/sanitize';
+import { isTauriRuntime, openExternalUrl } from '../platform/bridge';
 
 export function shouldRenderAsDropdown(ctl: GlobalFilterSpec): boolean {
   if (ctl.type !== 'select') return false;
@@ -301,31 +303,42 @@ export function HeroFilterBar({
                     指标树
                   </button>
                 )}
-                {(page.header_links || []).map((lnk, idx) => (
-                  <a
-                    key={idx}
-                    href={lnk.url}
-                    target={lnk.target || '_blank'}
-                    rel="noopener noreferrer"
-                    className="bih-hero-link"
-                    style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-                  >
-                    <span>{lnk.label}</span>
-                    {lnk.badge && (
-                      <span
-                        style={{
-                          fontSize: '11px',
-                          opacity: 0.85,
-                          padding: '1px 6px',
-                          borderRadius: '999px',
-                          background: 'rgba(255,255,255,0.16)',
-                        }}
-                      >
-                        {lnk.badge}
-                      </span>
-                    )}
-                  </a>
-                ))}
+                {(page.header_links || []).map((lnk, idx) => {
+                  const href = safeHref(lnk.url);
+                  if (!href) return null;
+                  const isAnchor = href.startsWith('#');
+                  return (
+                    <a
+                      key={idx}
+                      href={href}
+                      target={lnk.target || (isAnchor ? '_self' : '_blank')}
+                      rel={isAnchor ? undefined : 'noopener noreferrer'}
+                      onClick={(e) => {
+                        if (!isAnchor && isTauriRuntime()) {
+                          e.preventDefault();
+                          void openExternalUrl(href);
+                        }
+                      }}
+                      className="bih-hero-link"
+                      style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                    >
+                      <span>{lnk.label}</span>
+                      {lnk.badge && (
+                        <span
+                          style={{
+                            fontSize: '11px',
+                            opacity: 0.85,
+                            padding: '1px 6px',
+                            borderRadius: '999px',
+                            background: 'rgba(255,255,255,0.16)',
+                          }}
+                        >
+                          {lnk.badge}
+                        </span>
+                      )}
+                    </a>
+                  );
+                })}
               </div>
             )}
             {heading.subtitle && <p className="bih-hero-subtitle">{heading.subtitle}</p>}
@@ -396,21 +409,32 @@ export function HeroFilterBar({
                   </div>
                 </div>
               ))}
-              {(page.nav_links || []).map((nl, nIdx) => (
-                <div key={`navlink-${nIdx}`} style={{ display: 'inline-flex', alignItems: 'center' }}>
-                  <span className="bih-sn-sep" aria-hidden="true" />
-                  <div className="bih-sn-group">
-                    <a
-                      href={nl.url}
-                      target={nl.target || '_blank'}
-                      rel="noopener noreferrer"
-                      className={nl.tone === 'amber' ? 'bih-sn-ext amber' : 'bih-sn-ext'}
-                    >
-                      {nl.label}
-                    </a>
+              {(page.nav_links || []).map((nl, nIdx) => {
+                const href = safeHref(nl.url);
+                if (!href) return null;
+                const isAnchor = href.startsWith('#');
+                return (
+                  <div key={`navlink-${nIdx}`} style={{ display: 'inline-flex', alignItems: 'center' }}>
+                    <span className="bih-sn-sep" aria-hidden="true" />
+                    <div className="bih-sn-group">
+                      <a
+                        href={href}
+                        target={nl.target || (isAnchor ? '_self' : '_blank')}
+                        rel={isAnchor ? undefined : 'noopener noreferrer'}
+                        onClick={(e) => {
+                          if (!isAnchor && isTauriRuntime()) {
+                            e.preventDefault();
+                            void openExternalUrl(href);
+                          }
+                        }}
+                        className={nl.tone === 'amber' ? 'bih-sn-ext amber' : 'bih-sn-ext'}
+                      >
+                        {nl.label}
+                      </a>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             sections.map((sec) => (

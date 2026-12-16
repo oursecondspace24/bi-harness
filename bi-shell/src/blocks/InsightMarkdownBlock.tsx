@@ -1,7 +1,8 @@
 import { useEffect, useRef } from 'react';
 import type { WidgetQueryResult, WidgetSpec } from '../types';
 import { interpolateRowTemplate } from '../runtime/format';
-import { renderSafeMarkdownInto } from '../runtime/sanitize';
+import { renderSafeMarkdownInto, safeHref } from '../runtime/sanitize';
+import { isTauriRuntime, openExternalUrl } from '../platform/bridge';
 
 export function InsightMarkdownBlock({
   widget,
@@ -28,9 +29,13 @@ export function InsightMarkdownBlock({
   const refs = (widget.lineage_refs as string[]) || [];
 
   useEffect(() => {
-    if (bodyRef.current && variant === 'callout') {
-      void renderSafeMarkdownInto(bodyRef.current, markdown);
-    }
+    const target = bodyRef.current;
+    if (!target || variant !== 'callout') return;
+    let cancelled = false;
+    void renderSafeMarkdownInto(target, markdown, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, [markdown, variant]);
 
   if (variant === 'banner') {
@@ -45,7 +50,19 @@ export function InsightMarkdownBlock({
     <div className="insight-callout">
       <span className="insight-badge">{badge}</span>
       <div style={{ flex: 1, minWidth: 0 }}>
-        <div ref={bodyRef} className="insight-body" />
+        <div
+          ref={bodyRef}
+          className="insight-body"
+          onClick={(e) => {
+            if (!isTauriRuntime()) return;
+            const anchor = (e.target as HTMLElement | null)?.closest('a');
+            const href = safeHref(anchor?.getAttribute('href'));
+            if (href && !href.startsWith('#')) {
+              e.preventDefault();
+              void openExternalUrl(href);
+            }
+          }}
+        />
         {refs.length > 0 && (
           <div className="insight-refs">
             {refs.map((r) => (

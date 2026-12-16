@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { apiFetch, apiUrl } from '../platform/bridge';
+import { apiFetch, openPreviewInNewTab } from '../platform/bridge';
 import { IconDatabase, IconGlobe } from '../components/Icons';
 import { request, path } from './canvasStore';
 import { Dialog } from '../components/ui';
@@ -23,6 +23,9 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
   const [fileSize, setFileSize] = useState<number>(0);
   const [err, setErr] = useState<string | null>(null);
   const [embedHtml, setEmbedHtml] = useState(false);
+  const [htmlDoc, setHtmlDoc] = useState<string | null>(null);
+  const [htmlLoading, setHtmlLoading] = useState(false);
+  const [htmlErr, setHtmlErr] = useState<string | null>(null);
   const [table, setTable] = useState('');
   const [sample, setSample] = useState<{ columns: string[]; rows: unknown[][] }>();
   const [sampleError, setSampleError] = useState('');
@@ -32,7 +35,31 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
     setSample(undefined);
     setSampleError('');
     setEmbedHtml(false);
+    setHtmlDoc(null);
+    setHtmlErr(null);
   }, [root, filePath, kind]);
+
+  useEffect(() => {
+    if (kind !== 'html' || !embedHtml) return;
+    const controller = new AbortController();
+    setHtmlLoading(true);
+    setHtmlErr(null);
+    void (async () => {
+      try {
+        const r = await apiFetch(`${root}/files/raw?path=${encodeURIComponent(filePath)}`, {
+          signal: controller.signal,
+        });
+        if (!r.ok) throw new Error(await r.text());
+        const text = await r.text();
+        if (!controller.signal.aborted) setHtmlDoc(text);
+      } catch (e) {
+        if (!controller.signal.aborted) setHtmlErr(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!controller.signal.aborted) setHtmlLoading(false);
+      }
+    })();
+    return () => controller.abort();
+  }, [kind, embedHtml, root, filePath]);
   useEffect(() => {
     if (!table) return;
     const controller = new AbortController();
@@ -78,32 +105,46 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
   }, [projectId, filePath, kind]);
 
   if (kind === 'html') {
-    const rawUrl = apiUrl(`${root}/files/raw?path=${encodeURIComponent(filePath)}`);
+    const openExternal = () => {
+      setHtmlErr(null);
+      void openPreviewInNewTab({ project_id: projectId, kind: 'file', path: filePath }).catch((e) => {
+        setHtmlErr(e instanceof Error ? e.message : String(e));
+      });
+    };
     return (
       <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
         <div className="cdx-smart-bar">
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <IconGlobe size={15} />
             <code style={{ fontWeight: 600, fontSize: '12.5px' }}>{filePath}</code>
-            <span className="cdx-cat-badge">HTML 导出报告（智能预览，避免编辑器卡顿）</span>
+            <span className="cdx-cat-badge">HTML 导出报告（沙箱预览，避免编辑器卡顿）</span>
           </div>
           <div style={{ display: 'flex', gap: '8px' }}>
             <button type="button" className="cdx-btn cdx-btn-sm" onClick={() => setEmbedHtml((v) => !v)}>
               {embedHtml ? '关闭内嵌预览' : '在当前标签页预览'}
             </button>
-            <a
-              href={rawUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="cdx-btn cdx-btn-dark cdx-btn-sm"
-              style={{ textDecoration: 'none' }}
-            >
+            <button type="button" className="cdx-btn cdx-btn-dark cdx-btn-sm" onClick={openExternal}>
               新标签页打开 ↗
-            </a>
+            </button>
           </div>
         </div>
+        {htmlErr && (
+          <div style={{ padding: '10px 16px', color: '#dc2626', fontSize: '12.5px' }}>预览加载失败：{htmlErr}</div>
+        )}
         {embedHtml ? (
-          <iframe title={filePath} src={rawUrl} style={{ flex: 1, width: '100%', border: 0, background: '#ffffff' }} />
+          htmlLoading ? (
+            <div style={{ padding: '32px', textAlign: 'center', color: 'var(--ui-muted)', fontSize: '13px' }}>
+              正在安全加载 HTML 报告...
+            </div>
+          ) : (
+            <iframe
+              title={filePath}
+              sandbox="allow-scripts allow-downloads"
+              referrerPolicy="no-referrer"
+              srcDoc={htmlDoc || ''}
+              style={{ flex: 1, width: '100%', border: 0, background: '#ffffff' }}
+            />
+          )
         ) : (
           <div style={{ padding: '40px 24px', textAlign: 'center', color: 'var(--ui-muted)', fontSize: '13px' }}>
             已识别为导出的 HTML 单文件报告（可能包含大型内联 DuckDB-WASM 资产，因此跳过文本编辑器渲染）。
@@ -111,15 +152,9 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
               <button type="button" className="cdx-btn" onClick={() => setEmbedHtml(true)}>
                 立即在当前标签页内预览
               </button>
-              <a
-                href={rawUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="cdx-btn cdx-btn-dark"
-                style={{ textDecoration: 'none' }}
-              >
+              <button type="button" className="cdx-btn cdx-btn-dark" onClick={openExternal}>
                 新标签页全屏打开 ↗
-              </a>
+              </button>
             </div>
           </div>
         )}

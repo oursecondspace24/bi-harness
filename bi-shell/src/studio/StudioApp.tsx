@@ -56,6 +56,7 @@ import {
   openBoardWindow,
   openFolderDialogNative,
   openFolderInNewWindow,
+  openPreviewInNewTab,
   startNativeFolderWatch,
   subscribeNativeEvents,
 } from '../platform/bridge';
@@ -284,10 +285,10 @@ export function StudioApp() {
   const [activeTabId, setActiveTabId] = useState<string>('bi');
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || document.querySelector('.settings-page,dialog[open]')) return;
+      if (e.defaultPrevented || document.querySelector('.settings-page,dialog[open],[role="dialog"]')) return;
       if (e.key === 'Escape') {
         setShowNav(false);
-        if (!document.querySelector('dialog[open]')) setCanvas({ focus: false });
+        setCanvas({ focus: false });
       }
       if (
         (e.metaKey || e.ctrlKey) &&
@@ -340,14 +341,23 @@ export function StudioApp() {
   const [exportMode, setExportMode] = useState<'snapshot' | 'wasm'>('snapshot');
   const [exportWasmRuntime, setExportWasmRuntime] = useState<'inline' | 'cdn'>('inline');
   const [exportWithLineage, setExportWithLineage] = useState(true);
+  const [exportAllowPii, setExportAllowPii] = useState(false);
   const [exportResult, setExportResult] = useState<Record<string, unknown> | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
+  const [focusApprovalPending, setFocusApprovalPending] = useState(false);
 
   // Keep refs for event listeners (Tauri close guard / drag resize)
   const dirtyFilesRef = useRef(dirtyFiles);
   dirtyFilesRef.current = dirtyFiles;
   const allJobsRef = useRef(allJobs);
   allJobsRef.current = allJobs;
+  const overviewRef = useRef(overview);
+  overviewRef.current = overview;
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => dragCleanupRef.current?.(), []);
+  useEffect(() => {
+    if (!focus) setFocusApprovalPending(false);
+  }, [focus]);
 
   const updateUiState = useCallback((patch: Partial<UIStateConfig>) => {
     setUiState((prev) => {
@@ -1029,20 +1039,32 @@ export function StudioApp() {
         controller.abort();
         window.clearTimeout(closeTimer);
         const unsaved = [...unsavedContent(), ...files];
+        const curOv = overviewRef.current;
+        const dirtyBihx =
+          quit || curOv?.standalone
+            ? (curOv?.documents || []).filter((d) => d.dirty && d.path).map((d) => d.title)
+            : [];
         if (quit && !running) parts.push('无法确认后台任务状态，退出可能中断正在运行的任务。');
         if (running?.length)
           parts.push(
             `后台任务（${running.length} 个）：${running.map((j) => j.project_title || j.project_id).join('、')}`,
           );
         if (unsaved.length) parts.push(`尚未保存的内容（${unsaved.length} 个）：${unsaved.join('、')}`);
+        if (dirtyBihx.length)
+          parts.push(
+            `尚未写回 .bihx 文件的看板草稿（本地草稿已保留，不会丢失）：${dirtyBihx.join('、')}`,
+          );
         if (!parts.length) {
           void confirmAppExitNative(quit, files);
           return;
         }
+        const onlyBihxNotice = !unsaved.length && !running?.length && !(quit && !running) && dirtyBihx.length > 0;
         setGuardDialog({
           title: quit ? '确认退出 BI Harness Studio？' : '关闭这个窗口？',
-          body: `检测到以下未完成状态：\n${parts.join('\n')}\n${quit ? '退出将停止后台任务并放弃未保存更改。' : '关闭将放弃本窗口未保存的更改。'}`,
-          confirmLabel: quit ? '放弃并退出' : '放弃并关闭',
+          body: onlyBihxNotice
+            ? `提示：\n${parts.join('\n')}\n下次打开时仍可继续编辑本地草稿。`
+            : `检测到以下未完成状态：\n${parts.join('\n')}\n${quit ? '退出将停止后台任务并放弃未保存更改。' : '关闭将放弃本窗口未保存的更改。'}`,
+          confirmLabel: onlyBihxNotice ? (quit ? '仍要退出' : '仍要关闭') : quit ? '放弃并退出' : '放弃并关闭',
           onConfirm: () => {
             setGuardDialog(null);
             void confirmAppExitNative(quit, files);
@@ -1084,7 +1106,7 @@ export function StudioApp() {
       onFsChanged: (ev) => {
         const selectedProjectId = currentPid.current;
         if (selectedProjectId && ev.project_id === selectedProjectId) {
-          if (ev.paths?.some((p) => p.endsWith('/page.json'))) {
+          if (ev.paths?.some((p) => p === 'page.json' || p.endsWith('/page.json') || p.endsWith('\\page.json'))) {
             window.clearTimeout(pageTimer);
             pageTimer = window.setTimeout(() => {
               if (currentPid.current !== selectedProjectId) return;
@@ -1191,6 +1213,7 @@ export function StudioApp() {
   // Left & Right Sidebar Drag Resize
   const startDragResize = (side: 'left' | 'right' | 'preview', e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    dragCleanupRef.current?.();
     const startX = e.clientX;
     const startW = side === 'left' ? uiState.left_width : side === 'preview' ? previewWidth : uiState.right_width;
     document.body.style.cursor = 'col-resize';
@@ -1202,7 +1225,8 @@ export function StudioApp() {
         const nextW = Math.max(200, Math.min(460, startW + dx));
         updateUiState({ left_width: Math.round(nextW), left_open: true });
       } else if (side === 'preview') {
-        updateUiState({ preview_width: Math.round(Math.max(360, Math.min(window.innerWidth - 350, startW - dx))) });
+        const maxPreview = Math.max(360, window.innerWidth - leftWidth - toolsWidth - 395);
+        updateUiState({ preview_width: Math.round(Math.max(360, Math.min(maxPreview, startW - dx))) });
       } else {
         const nextW = Math.max(300, Math.min(620, startW - dx));
         updateUiState({ right_width: Math.round(nextW), right_open: true });
@@ -1214,7 +1238,9 @@ export function StudioApp() {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      if (dragCleanupRef.current === onUp) dragCleanupRef.current = null;
     };
+    dragCleanupRef.current = onUp;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
@@ -1409,8 +1435,7 @@ export function StudioApp() {
     updateUiState({ right_panel: 'properties', right_open: true });
   };
   const reference = (w: WidgetSpec) => {
-    setCanvas({ target: w.id, selected: w.id });
-    setCanvas({ focus: false });
+    setCanvas({ target: w.id, targetSubcard: null, selected: w.id, focus: false });
     if (window.innerWidth < 810) updateUiState({ preview_open: false, right_open: false });
     requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.cdx-composer-input')?.focus());
   };
@@ -1521,6 +1546,7 @@ export function StudioApp() {
           mode: exportMode,
           with_lineage: exportWithLineage,
           wasm_runtime: exportWasmRuntime,
+          allow_pii: exportAllowPii,
         }),
       );
       if (!data.output_path) throw Error(String(data.message || data.detail || '导出失败'));
@@ -1609,8 +1635,11 @@ export function StudioApp() {
       ? width
       : Math.max(360, Math.min(uiState.preview_width || 668, width - leftWidth - toolsWidth - 395));
   const toggleNav = () => {
-    if (compact) setShowNav(!showNav);
-    else updateUiState({ left_open: !uiState.left_open });
+    if (compact) {
+      const next = !showNav;
+      setShowNav(next);
+      if (next && overlayTools) updateUiState({ right_open: false });
+    } else updateUiState({ left_open: !uiState.left_open });
   };
   const hidePreview = () => {
     setCanvas({ focus: false });
@@ -1637,7 +1666,10 @@ export function StudioApp() {
     />
   );
   const openExport = () => {
-    if (!exportBusy) setExportResult(null);
+    if (!exportBusy) {
+      setExportResult(null);
+      setExportAllowPii(false);
+    }
     setExportModalOpen(true);
   };
   const tools = [
@@ -1663,6 +1695,43 @@ export function StudioApp() {
         >
           {notice || bgToast}
         </Toast>
+      )}
+      {focus && preview && !settingsOpen && activeTabId === 'bi' && (
+        <div
+          style={{
+            position: 'fixed',
+            top: 12,
+            right: 20,
+            zIndex: 60,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            maxWidth: 'calc(100vw - 32px)',
+          }}
+        >
+          {focusApprovalPending && (
+            <button
+              type="button"
+              className="cdx-btn cdx-btn-dark cdx-btn-sm"
+              onClick={() => {
+                setFocusApprovalPending(false);
+                setCanvas({ focus: false });
+                if (stacked) updateUiState({ preview_open: false, right_open: false });
+              }}
+            >
+              当前会话有待审批操作 · 返回处理
+            </button>
+          )}
+          <button
+            type="button"
+            className="cdx-btn cdx-btn-sm"
+            style={{ opacity: 0.88, backdropFilter: 'blur(6px)', whiteSpace: 'nowrap' }}
+            title="退出原始看板 (Esc)"
+            onClick={() => setCanvas({ focus: false })}
+          >
+            退出原始看板 (Esc)
+          </button>
+        </div>
       )}
       <NativeDialog open={!!conflict} title="组件已在其他窗口更新" onClose={() => setCanvas({ conflict: undefined })}>
         {conflict && (
@@ -1843,7 +1912,10 @@ export function StudioApp() {
                   onBoard={revealAgentDocument}
                   onRevealPreview={preview && activeTabId === 'bi' ? undefined : () => showPreview('bi')}
                   onShowApproval={() => {
-                    if (focus) return;
+                    if (focus) {
+                      setFocusApprovalPending(true);
+                      return;
+                    }
                     if (stacked) updateUiState({ preview_open: false, right_open: false });
                     else if (overlayTools) updateUiState({ right_open: false });
                   }}
@@ -1867,7 +1939,16 @@ export function StudioApp() {
                   availableModels={quickModelOptions}
                   draftPrompt={agentDraftPrompt}
                   onConsumeDraftPrompt={() => setAgentDraftPrompt(null)}
-                  onChangePermissionMode={(mode) => setTemporary((prev) => ({ ...prev, [sessionKey]: mode }))}
+                  onChangePermissionMode={(mode) => {
+                    setTemporary((prev) => ({ ...prev, [sessionKey]: mode }));
+                    if (mode === 'strict' && overview) {
+                      void request(
+                        `${path(overview.project_id)}/sessions/${encodeURIComponent(overview.session.session_id)}/approvals/clear`,
+                        'POST',
+                        {},
+                      ).catch(() => {});
+                    }
+                  }}
                   onQuickSwitchModel={(modelId) => void editSession(overview.session.session_id, { planner: modelId })}
                   onOpenLlmSettings={() => {
                     setSettingsSection('llm');
@@ -2078,13 +2159,17 @@ export function StudioApp() {
                         />
                       </StudioHtml>
                     ) : (
-                      <BlankBoard create={newBoard} open={() => showPanel('boards')} />
+                      <BlankBoard
+                        create={newBoard}
+                        open={overview.documents.length > 0 ? () => showPanel('boards') : pickBoard}
+                      />
                     )}
                   </div>
                 )}
                 {overview.memory && (
                   <div role="tabpanel" hidden={activeTabId !== 'memory'} aria-label="记忆与口径">
                     <MemoryWorkspace
+                      key={overview.project_id}
                       projectId={overview.project_id}
                       memory={overview.memory}
                       onDirtyChange={handleDirtyChange}
@@ -2524,6 +2609,7 @@ export function StudioApp() {
             aria-pressed={exportMode === 'snapshot'}
             onClick={() => {
               setExportMode('snapshot');
+              setExportAllowPii(false);
               setExportResult(null);
             }}
           >
@@ -2534,6 +2620,7 @@ export function StudioApp() {
             aria-pressed={exportMode === 'wasm'}
             onClick={() => {
               setExportMode('wasm');
+              setExportAllowPii(false);
               setExportResult(null);
             }}
           >
@@ -2569,42 +2656,77 @@ export function StudioApp() {
           <div className="cdx-muted-box">
             {exportResult.error ? (
               <div style={{ color: '#dc2626', fontSize: '12.5px' }}>
-                <strong>导出拦截：</strong> {String(exportResult.message)}
+                <div>
+                  <strong>导出拦截：</strong> {String(exportResult.message)}
+                </div>
+                {/pii|敏感/i.test(String(exportResult.message || '')) && (
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      marginTop: '10px',
+                      color: 'var(--ui-fg)',
+                    }}
+                  >
+                    <Checkbox
+                      disabled={exportBusy}
+                      checked={exportAllowPii}
+                      onChange={(e) => setExportAllowPii(e.target.checked)}
+                    />
+                    我已确认脱敏或获得授权，允许导出含疑似敏感字段的离线报告
+                  </label>
+                )}
               </div>
             ) : (
               <div style={{ fontSize: '12.5px' }}>
                 <div style={{ color: '#15803d', fontWeight: 600 }}>
                   导出成功（{String(exportResult.file_size_mb)} MB）
                 </div>
-                <div style={{ marginTop: '4px', wordBreak: 'break-all', fontSize: '11.5px', color: '#52525b' }}>
+                {Array.isArray(exportResult.omitted_datasets) && exportResult.omitted_datasets.length > 0 && (
+                  <div style={{ marginTop: '6px', color: 'var(--ui-muted)', fontSize: '12px' }}>
+                    已跳过「仅引用」数据集及其派生视图（不会写入离线 HTML）：
+                    {(exportResult.omitted_datasets as string[]).join('、')}
+                  </div>
+                )}
+                <div style={{ marginTop: '4px', wordBreak: 'break-all', fontSize: '11.5px', color: 'var(--ui-muted)' }}>
                   <code>{String(exportResult.output_path)}</code>
                 </div>
                 {selectedProjectId &&
                   typeof exportResult.output_path === 'string' &&
                   (() => {
                     const name = exportResult.output_path.split(/[/\\]/).pop() || '';
-                    const exportFile = encodeURIComponent(name);
                     const relativePath = (overview?.layout === 'folder' ? 'exports/' : 'artifacts/exports/') + name;
-                    const exportBase = `/api/projects/${encodeURIComponent(selectedProjectId)}/exports/${exportFile}`;
                     return (
-                      <div style={{ display: 'flex', gap: '8px', marginTop: '10px' }}>
-                        <a
+                      <div style={{ display: 'flex', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
                           className="cdx-btn cdx-btn-dark cdx-btn-sm"
-                          style={{ textDecoration: 'none' }}
-                          href={apiUrl(exportBase)}
-                          download
+                          onClick={() =>
+                            void openPreviewInNewTab({
+                              project_id: selectedProjectId,
+                              kind: 'export',
+                              filename: name,
+                              download: true,
+                            }).catch((e) => setExportResult({ error: true, message: String(e) }))
+                          }
                         >
                           下载 HTML
-                        </a>
-                        <a
+                        </button>
+                        <button
+                          type="button"
                           className="cdx-btn cdx-btn-sm"
-                          style={{ textDecoration: 'none' }}
-                          href={apiUrl(`${exportBase}?preview=1`)}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                          onClick={() =>
+                            void openPreviewInNewTab({
+                              project_id: selectedProjectId,
+                              kind: 'export',
+                              filename: name,
+                              download: false,
+                            }).catch((e) => setExportResult({ error: true, message: String(e) }))
+                          }
                         >
                           新标签页预览 ↗
-                        </a>
+                        </button>
                         {getConnectionSync().isTauri && (
                           <button
                             className="cdx-btn"

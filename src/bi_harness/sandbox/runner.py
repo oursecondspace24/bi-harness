@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from bi_harness.core.env import sanitized_subprocess_env
 from bi_harness.core.errors import HarnessError, NotFoundError, SandboxViolationError
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 
@@ -30,11 +31,63 @@ FORBIDDEN_PATH_TOKENS = (
 FORBIDDEN_CALLS = {
     "os.system",
     "os.popen",
+    "os.execl",
+    "os.execle",
+    "os.execlp",
+    "os.execlpe",
+    "os.execv",
+    "os.execve",
+    "os.execvp",
+    "os.execvpe",
+    "os.spawnl",
+    "os.spawnle",
+    "os.spawnlp",
+    "os.spawnlpe",
+    "os.spawnv",
+    "os.spawnve",
+    "os.spawnvp",
+    "os.spawnvpe",
+    "os.fork",
+    "os.kill",
+    "os.killpg",
     "subprocess.run",
     "subprocess.Popen",
     "subprocess.call",
+    "subprocess.check_call",
     "subprocess.check_output",
     "shutil.rmtree",
+    "eval",
+    "exec",
+    "__import__",
+    "compile",
+}
+FORBIDDEN_IMPORTS = {"subprocess", "pty", "ctypes", "cffi", "importlib", "multiprocessing", "socket"}
+FORBIDDEN_FROM_ATTRS: dict[str, set[str]] = {
+    "os": {
+        "system",
+        "popen",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "fork",
+        "kill",
+        "killpg",
+    },
+    "shutil": {"rmtree"},
+    "builtins": {"eval", "exec", "__import__", "compile"},
 }
 
 
@@ -46,7 +99,30 @@ def _static_ast_check(script_text: str) -> None:
         raise SandboxViolationError(f"Python syntax error in script: {exc}") from exc
 
     for node in ast.walk(tree):
-        # Block subprocess / os.system / shutil.rmtree calls
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".", 1)[0]
+                if root_mod in FORBIDDEN_IMPORTS:
+                    raise SandboxViolationError(
+                        f"Sandbox forbids importing module '{alias.name}' in exploration scripts.",
+                        details={"module": alias.name},
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            root_mod = (node.module or "").split(".", 1)[0]
+            if root_mod in FORBIDDEN_IMPORTS:
+                raise SandboxViolationError(
+                    f"Sandbox forbids importing from module '{node.module}' in exploration scripts.",
+                    details={"module": node.module},
+                )
+            banned = FORBIDDEN_FROM_ATTRS.get(root_mod)
+            if banned:
+                for alias in node.names:
+                    if alias.name == "*" or alias.name in banned:
+                        raise SandboxViolationError(
+                            f"Sandbox forbids importing '{root_mod}.{alias.name}' in exploration scripts.",
+                            details={"call": f"{root_mod}.{alias.name}"},
+                        )
+        # Block subprocess / os.system / shutil.rmtree / eval / exec calls
         if isinstance(node, ast.Call):
             dotted = None
             if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
@@ -132,9 +208,12 @@ def run_python_sandbox(
         "hypothesis": hypothesis.strip(),
     }
 
-    env = os.environ.copy()
-    env["BIH_SANDBOX_CONFIG"] = json.dumps(cfg, ensure_ascii=False)
-    env["PYTHONUNBUFFERED"] = "1"
+    env = sanitized_subprocess_env(
+        {
+            "BIH_SANDBOX_CONFIG": json.dumps(cfg, ensure_ascii=False),
+            "PYTHONUNBUFFERED": "1",
+        }
+    )
 
     t0 = time.monotonic()
     timed_out = False

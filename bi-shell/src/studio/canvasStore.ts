@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { confirmAction, apiFetch, apiUrl } from '../platform/bridge';
+import type { HtmlSubcardInfo } from '../blocks/HtmlCard';
 import { diffFilterKeys, getWidgetFilterDependencies, resolveFilterDefaults } from '../runtime/queryCompiler';
 import type { GlobalFilterSpec, PageSpec, WidgetQueryResult, WidgetSpec } from '../types';
 
@@ -42,6 +43,7 @@ export type CanvasState = {
   cursor: number;
   selected: string | null;
   target: string | null;
+  targetSubcard: HtmlSubcardInfo | null;
   editing: boolean;
   focus: boolean;
   notice: string;
@@ -65,6 +67,7 @@ function empty(): CanvasState {
     cursor: 0,
     selected: null,
     target: null,
+    targetSubcard: null,
     editing: false,
     focus: false,
     notice: '',
@@ -73,7 +76,22 @@ function empty(): CanvasState {
 }
 export const useCanvas = create<CanvasState>(() => empty());
 const get = useCanvas.getState;
-export const setCanvas = useCanvas.setState;
+export function setCanvas(
+  partial: Partial<CanvasState> | ((state: CanvasState) => Partial<CanvasState>),
+  replace?: boolean,
+) {
+  if (replace) {
+    useCanvas.setState(partial as CanvasState, true);
+    return;
+  }
+  useCanvas.setState((state) => {
+    const next = typeof partial === 'function' ? partial(state) : partial;
+    if ('target' in next && !('targetSubcard' in next) && next.target !== state.target) {
+      return { ...next, targetSubcard: null };
+    }
+    return next;
+  });
+}
 
 // An inspector edit can still be debounced when the user presses Mod+S. Blurring
 // flushes it synchronously; wait for the PATCH response before reading the revision.
@@ -201,6 +219,7 @@ export function initCanvas(s: CanvasSnapshot, reload: () => void) {
       ? {
           selected: live(previous.selected),
           target: live(previous.target),
+          targetSubcard: live(previous.target) ? previous.targetSubcard : null,
           editing: previous.editing,
           results: previous.results,
           focus: previous.focus,

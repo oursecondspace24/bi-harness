@@ -20,6 +20,7 @@ let _conn: BackendConnection = {
 };
 
 let _initPromise: Promise<BackendConnection> | null = null;
+let _initialized = false;
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -49,6 +50,7 @@ export async function initPlatformConnection(): Promise<BackendConnection> {
           initialFolder: queryFolder || info.initial_folder || null,
           isTauri: true,
         };
+        _initialized = true;
         return _conn;
       } catch (err) {
         console.warn('[BIH bridge] Failed to query Tauri backend connection, falling back to relative URL:', err);
@@ -61,6 +63,7 @@ export async function initPlatformConnection(): Promise<BackendConnection> {
       initialFolder: queryFolder || null,
       isTauri: false,
     };
+    _initialized = true;
     return _conn;
   })();
   return _initPromise;
@@ -75,7 +78,7 @@ export function apiUrl(path: string): string {
 }
 
 export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
-  if (!_initPromise) {
+  if (isTauriRuntime() && !_initialized) {
     await initPlatformConnection();
   }
   const normalized = path.startsWith('/') ? path : `/${path}`;
@@ -85,6 +88,72 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
     headers.set('Authorization', `Bearer ${_conn.token}`);
   }
   return fetch(url, { ...init, headers });
+}
+
+export async function openExternalUrl(rawUrl: string): Promise<void> {
+  const url = String(rawUrl || '').trim();
+  if (!/^(?:https?:\/\/|mailto:)/i.test(url)) return;
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('open_external_url', { url });
+      return;
+    } catch (err) {
+      console.warn('[BIH bridge] open_external_url failed:', err);
+    }
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+export interface PreviewTicketParams {
+  project_id: string;
+  kind: 'export' | 'doc' | 'file';
+  filename?: string;
+  doc_id?: string;
+  path?: string;
+  download?: boolean;
+}
+
+export async function mintPreviewTicketUrl(params: PreviewTicketParams): Promise<string> {
+  const res = await apiFetch('/api/preview-tickets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    throw new Error(await res.text());
+  }
+  const data = (await res.json()) as { url: string };
+  return `${_conn.baseUrl}${data.url}`;
+}
+
+export async function openPreviewInNewTab(params: PreviewTicketParams): Promise<void> {
+  if (isTauriRuntime()) {
+    const url = await mintPreviewTicketUrl(params);
+    await openExternalUrl(url);
+    return;
+  }
+  const popup = params.download ? null : window.open('about:blank', '_blank');
+  try {
+    const url = await mintPreviewTicketUrl(params);
+    if (params.download) {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = params.filename || 'export.html';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } else if (popup) {
+      popup.opener = null;
+      popup.location.replace(url);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  } catch (err) {
+    popup?.close();
+    throw err;
+  }
 }
 
 /**
@@ -214,11 +283,14 @@ export async function subscribeNativeEvents(handlers: {
       );
     }
     if (handlers.onCloseRequested) {
+      const { invoke } = await import('@tauri-apps/api/core');
       unsubs.push(
         await listen<{ quit: boolean; files: string[] }>('bih-close-requested', (ev) => {
+          void invoke('ack_close_request').catch(() => {});
           handlers.onCloseRequested?.(ev.payload);
         }),
       );
+      void invoke('mark_close_handler_ready').catch(() => {});
     }
     if (handlers.onNativeDropFiles) {
       unsubs.push(

@@ -1,6 +1,7 @@
 import { marked } from 'marked';
 
 const ALLOWED_ELEMENTS = [
+  'a',
   'p',
   'br',
   'strong',
@@ -26,7 +27,33 @@ const ALLOWED_ELEMENTS = [
   'hr',
   'span',
 ];
-const ALLOWED_ATTRS = ['class'];
+const ALLOWED_ATTRS = ['class', 'href', 'title', 'target', 'rel'];
+
+const SAFE_HREF_RE = /^(?:https?:\/\/|mailto:|#)/i;
+const SAFE_IMAGE_SRC_RE = /^(?:data:image\/(?:png|webp|jpeg|gif|avif);base64,[A-Za-z0-9+/=\s]+|assets\/[a-f0-9]{64}\.[a-z0-9]{1,8})$/i;
+
+export function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+export function safeHref(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !SAFE_HREF_RE.test(trimmed)) return null;
+  if (/[\u0000-\u001f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function safeImageSrc(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return SAFE_IMAGE_SRC_RE.test(trimmed) ? trimmed : null;
+}
 
 type DOMPurifyLike = {
   sanitize: (dirty: string, cfg: Record<string, unknown>) => string;
@@ -39,24 +66,46 @@ function loadDOMPurify(): Promise<DOMPurifyLike> {
   return domPurifyPromise;
 }
 
-/**
- * Render Markdown safely via native Sanitizer API (`Element.prototype.setHTML`)
- * with dynamic DOMPurify fallback matching native sanitizer semantics.
- */
-export async function renderSafeMarkdownInto(el: HTMLElement, markdown: string): Promise<void> {
-  const rawHtml = await marked.parse(markdown || '', { async: true, gfm: true, breaks: true });
-  if ('setHTML' in Element.prototype) {
-    (el as HTMLElement & { setHTML: (html: string, opts?: unknown) => void }).setHTML(rawHtml, {
-      sanitizer: { elements: ALLOWED_ELEMENTS, attributes: ALLOWED_ATTRS },
-    });
-  } else {
-    const DOMPurify = await loadDOMPurify();
-    el.innerHTML = DOMPurify.sanitize(rawHtml, {
-      ALLOWED_TAGS: [...ALLOWED_ELEMENTS, '#text'],
-      ALLOWED_ATTR: ALLOWED_ATTRS,
-      ALLOW_ARIA_ATTR: false,
-      ALLOW_DATA_ATTR: false,
-      KEEP_CONTENT: false,
-    });
+function hardenLinks(container: HTMLElement): void {
+  for (const anchor of Array.from(container.querySelectorAll('a'))) {
+    const clean = safeHref(anchor.getAttribute('href'));
+    if (!clean) {
+      anchor.replaceWith(document.createTextNode(anchor.textContent || ''));
+      continue;
+    }
+    anchor.setAttribute('href', clean);
+    if (clean.startsWith('#')) {
+      anchor.removeAttribute('target');
+      anchor.removeAttribute('rel');
+    } else {
+      anchor.setAttribute('target', '_blank');
+      anchor.setAttribute('rel', 'noopener noreferrer');
+    }
   }
+}
+
+/**
+ * Render Markdown safely via DOMPurify / native Sanitizer API with strict link-scheme enforcement.
+ * Preserves inner text when disallowed links or tags are stripped.
+ */
+export async function renderSafeMarkdownInto(
+  el: HTMLElement,
+  markdown: string,
+  isCancelled?: () => boolean,
+): Promise<void> {
+  const rawHtml = await marked.parse(markdown || '', { async: true, gfm: true, breaks: true });
+  if (isCancelled?.()) return;
+  const DOMPurify = await loadDOMPurify();
+  if (isCancelled?.()) return;
+  const clean = DOMPurify.sanitize(rawHtml, {
+    ALLOWED_TAGS: [...ALLOWED_ELEMENTS, '#text'],
+    ALLOWED_ATTR: ALLOWED_ATTRS,
+    FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'svg', 'math'],
+    ALLOW_ARIA_ATTR: false,
+    ALLOW_DATA_ATTR: false,
+    KEEP_CONTENT: true,
+  });
+  if (isCancelled?.()) return;
+  el.innerHTML = clean;
+  hardenLinks(el);
 }

@@ -259,21 +259,22 @@ function Step({ step: t }: { step: ToolRecord }) {
         <details key={idx}>
           <summary>
             {table.title === 'sql_run' ? '查看结果表' : `${table.title} · ${table.row_count} 行`}
+            {(table.rows.length > 20 || table.row_count > 20) && `（仅显示前 20 / ${Math.max(table.row_count, table.rows.length)} 行）`}
           </summary>
           <div style={{ overflow: 'auto' }}>
             <table>
               <thead>
                 <tr>
-                  {table.columns.map((c) => (
-                    <th key={c}>{c}</th>
+                  {table.columns.map((c, ci) => (
+                    <th key={`${c}:${ci}`}>{c}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
                 {table.rows.slice(0, 20).map((row, i) => (
                   <tr key={i}>
-                    {table.columns.map((c) => (
-                      <td key={c}>{String(row[c] ?? '—')}</td>
+                    {table.columns.map((c, ci) => (
+                      <td key={`${c}:${ci}`}>{String(row[c] ?? '—')}</td>
                     ))}
                   </tr>
                 ))}
@@ -296,7 +297,7 @@ export function ToolFeed({ tools, live = false }: { tools: ToolRecord[]; live?: 
   return (
     <div className="bih-activity" aria-label="执行过程">
       {rows.map((step, i) => (
-        <Step key={i} step={step} />
+        <Step key={`${step.tool}:${step.prompt_id || step.approval_id || i}`} step={step} />
       ))}
     </div>
   );
