@@ -41,6 +41,11 @@ def validate(app, *, smoke=False):
         info = plistlib.load(f)
     if info["CFBundleIdentifier"] != CONFIG["identifier"] or info["CFBundleShortVersionString"] != VERSION:
         raise RuntimeError("Unexpected Studio bundle or version")
+    if not any(
+        doc.get("CFBundleTypeRole") == "Editor" and "bihx" in doc.get("CFBundleTypeExtensions", [])
+        for doc in info.get("CFBundleDocumentTypes", [])
+    ):
+        raise RuntimeError("Missing .bihx document association")
     binary = bundle / "MacOS" / info["CFBundleExecutable"]
     backend = bundle / "MacOS" / "bih-server"
     runtime = bundle / "Resources" / "runtime"
@@ -50,6 +55,7 @@ def validate(app, *, smoke=False):
     ):
         raise RuntimeError("The desktop bundle is incomplete")
     if smoke:
+        run("codesign", "--verify", "--strict", app)
         run(sys.executable, "packaging/smoke.py", backend, runtime)
 
 

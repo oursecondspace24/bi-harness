@@ -120,7 +120,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 return json.load(res)
 
         assert api("health")["status"] == "ok"
+        assert api("agent/jobs")["running"] == []
         assert not json.loads(Path(tmp, ".bih_server.json").read_text(encoding="utf8")).get("notify_url")
+        assert not api("studio/bootstrap?explicit=true", {})["project_id"]
+        assert not (Path(tmp) / "documents" / "BI Harness").exists()
         profile = api("studio/bootstrap", {})
         project = "projects/" + profile["project_id"]
         root = Path(profile["default_root"])
@@ -168,7 +171,7 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         # The MCP process opens the archive by a project-relative path in a different
         # project from the source draft, so it must import the BIHX, not reuse a cache.
-        file = root / "demo.bihx"
+        file = root / "收入 #50% 与预算.BIHX"
         api(
             "projects/smoke/documents/" + draft["document_id"] + "/save",
             {"path": str(file), "revision": draft["revision"]},

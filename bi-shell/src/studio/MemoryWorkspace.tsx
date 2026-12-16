@@ -8,10 +8,11 @@ interface MemoryWorkspaceProps {
   memory: ProjectMemoryData;
   onRefresh: () => Promise<void>;
   onDirtyChange: (id: string, dirty: boolean) => void;
+  onSaving?: (name: string, task: Promise<unknown>) => void;
 }
 
 const views = ['指标口径', '工作备忘', '跨项目检索'];
-export function MemoryWorkspace({ projectId, memory, onRefresh, onDirtyChange }: MemoryWorkspaceProps) {
+export function MemoryWorkspace({ projectId, memory, onRefresh, onDirtyChange, onSaving }: MemoryWorkspaceProps) {
   const [tab, select] = useState(views[0]);
   const [notes, edit] = useState<string | null>(null);
   const [metric, setMetric] = useState('');
@@ -23,15 +24,19 @@ export function MemoryWorkspace({ projectId, memory, onRefresh, onDirtyChange }:
   const [error, fail] = useState('');
   const [search, query] = useState('');
   const [hits, show] = useState<MemorySearchHit[] | null>(null);
-  const dirty = Boolean(metric || formula || diff || (notes !== null && notes !== memory.manual_notes));
+  const metricDirty = Boolean(metric || formula || diff);
+  const notesDirty = notes !== null && notes !== memory.manual_notes;
+  const dirty = metricDirty || notesDirty;
   useEffect(() => onDirtyChange('项目记忆草稿', dirty), [dirty, onDirtyChange]);
-  async function run(fn: () => Promise<void>) {
+  async function run(fn: () => Promise<void>, saving = false) {
     if (busy) return;
     setBusy(true);
     notify('');
     fail('');
     try {
-      await fn();
+      const task = fn();
+      if (saving) onSaving?.('项目记忆草稿', task);
+      await task;
     } catch (e) {
       fail(e instanceof Error ? e.message : String(e));
     } finally {
@@ -43,8 +48,12 @@ export function MemoryWorkspace({ projectId, memory, onRefresh, onDirtyChange }:
       await request(`${path(projectId)}/memory/${route}`, 'POST', body);
       notify(route.endsWith('promote') ? '已提交至共享审批队列' : '已保存');
       await onRefresh();
-      done?.();
-    });
+      if (done) {
+        done();
+        // A native close may already be awaiting this write. Keep any draft in the other pane.
+        onDirtyChange('项目记忆草稿', route === 'manual' ? metricDirty : notesDirty);
+      }
+    }, true);
   }
   return (
     <div className="st-memory">

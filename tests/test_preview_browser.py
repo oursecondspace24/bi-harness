@@ -47,12 +47,18 @@ class StudioBrowser:
 
     def click(self, target, hold=0):
         point = self.wait(
-            """(() => {
+            """(async () => {
           const el = ("""
             + target
             + """); if(!el || el.disabled) return;
-          el.scrollIntoView({block:'center'});
+          el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+          // A focus restoration or the editor toolbar can move the target on
+          // the next frame. Dispatch a real click only after the hit box settles.
+          await new Promise(r=>requestAnimationFrame(r));
+          const a = el.getBoundingClientRect();
+          await new Promise(r=>requestAnimationFrame(r));
           const b = el.getBoundingClientRect();
+          if(!el.isConnected || a.x !== b.x || a.y !== b.y || !b.width || !b.height)return;
           const x = b.x + b.width/2, y = b.y + b.height/2;
           if(el.contains(document.elementFromPoint(x,y)))return {x,y};
         })()"""
@@ -64,6 +70,31 @@ class StudioBrowser:
 
     def button(self, title):
         self.click(f"[...document.querySelectorAll('button')].find(b=>b.innerText.trim()==='{title}')")
+
+    def key(self, key, modifiers=0):
+        code = {"Enter": 13, "Backspace": 8}[key]
+        for event in ("keyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent", type=event, key=key, code=key, windowsVirtualKeyCode=code, modifiers=modifiers)
+        # The composer restores the caret on the next frame after accepting or removing a token.
+        self.js("new Promise(resolve => requestAnimationFrame(() => resolve(true)))")
+
+
+def exercise_queue(browser, editor):
+    # The synthetic model is paused, so neither queue item can start before withdrawal.
+    rows = "document.querySelectorAll('.hs-queue')"
+    for n, (modifier, message) in enumerate([(1, "按月份统计"), (4, "先分析差额")], 1):  # Alt, Meta
+        browser.click(editor)
+        browser.call("Input.insertText", text=message)
+        browser.wait("document.querySelector('.bih-enqueue')?.textContent === '引导'")
+        browser.key("Enter", modifier)
+        browser.wait(f"{rows}.length === {n} && !{editor}.value")
+    assert browser.js(f"{rows}[0].innerText.includes('按月份统计')")
+    browser.click(f"{rows}[1].querySelector('button')")
+    browser.wait(f"{rows}[0].innerText.includes('先分析差额')")
+    browser.button("撤回")
+    browser.wait(f"{rows}.length === 1 && {editor}.value === '先分析差额'")
+    browser.button("撤回")
+    browser.wait(f"{rows}.length === 0 && {editor}.value === '先分析差额\\n按月份统计'")
 
 
 @pytest.mark.skipif(os.environ.get("BIH_TEST_BROWSER") != "1", reason="Requires local Chrome and a built Studio")
@@ -135,7 +166,7 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
         turns.append(last if isinstance(last, str) else "image")
         if index == 1:
             # Give the test user the opportunity to confirm the HTML trust prompt.
-            if not await asyncio.to_thread(trusted.wait, 18):
+            if not await asyncio.to_thread(trusted.wait, 30):
                 raise RuntimeError("No trust decision")
         if index and isinstance(last, list):
             screenshots.append(base64.b64decode(last[-1]["image_url"]["url"].split(",")[1]))
@@ -190,17 +221,33 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
         with connect(_wait_cdp_ws_url(cdp), max_size=None) as socket:
             browser = StudioBrowser(socket)
             browser.call("Page.navigate", url=f"http://127.0.0.1:{port}/")
-            browser.click("document.querySelector('textarea.cdx-composer-input')")
-            browser.call("Input.insertText", text="Create a sales comparison")
-            for event in ("keyDown", "keyUp"):
-                browser.call("Input.dispatchKeyEvent", type=event, key="Enter", code="Enter", windowsVirtualKeyCode=13)
+            editor = "document.querySelector('textarea.cdx-composer-input')"
+            browser.click(editor)
+            browser.call("Input.insertText", text="请对比销售额 /pl")
+            browser.wait("document.querySelector('.cdx-slash-item.active code')?.textContent === '/plan'")
+            browser.key("Enter")
+            browser.wait("document.querySelector('.bih-command-token code')?.textContent === '/plan'")
+            assert browser.js(f"{editor}.value") == "请对比销售额 /plan "
+            browser.key("Backspace")
+            assert browser.js(f"{editor}.value") == "请对比销售额 "
+            assert browser.js("!document.querySelector('.bih-command-token')")
+            browser.call("Input.insertText", text="@actual")
+            browser.wait("document.querySelector('.bih-mentions [aria-selected=true]')?.title === 'actual.csv'")
+            browser.key("Enter")
+            browser.wait("""!!document.querySelector('.bih-ref-chips [title="actual.csv"]')""")
+            assert browser.js(f"{editor}.value") == "请对比销售额 "
+            assert browser.js("""!document.querySelector('.mention-tag[title="解除引用"]')""")
+            assert not turns
+            browser.key("Enter")
             browser.wait("!!document.querySelector('.bih-html-pending')")
+            assert "actual.csv" in turns[0] and "/plan" not in turns[0]
             browser.button("仅允许本轮预览")
             until = time.monotonic() + 6
             while len(turns) < 2 and time.monotonic() < until:
                 time.sleep(0.03)
             assert len(turns) == 2 and json.loads(turns[1])["error"], turns
             assert browser.js("!document.querySelector('iframe[data-bih-html]')")
+            exercise_queue(browser, editor)
             browser.button("信任并运行")
             browser.wait("!!document.querySelector('iframe[data-bih-html]')")
             browser.js("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))")
@@ -252,6 +299,13 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
         assets = AssetManager(ws, p).list_assets()
         assert len(assets) == 3 and len(turns) == 4
         journal = next((p.runtime_dir / "sessions").glob("*/events.jsonl")).read_text()
+        events = [json.loads(line) for line in journal.splitlines()]
+        [user] = [e["data"] for e in events if e["type"] == "message" and e["data"]["role"] == "user"]
+        assert user["file_refs"] == ["actual.csv"] and not user["target_widget_id"]
+        queue_events = [e for e in events if e["type"] in {"queued", "queue_priority", "withdrawn"}]
+        assert [e["type"] for e in queue_events] == ["queued", "queued", "queue_priority", "withdrawn", "withdrawn"]
+        assert queue_events[1]["turn_id"] == queue_events[2]["turn_id"] == queue_events[3]["turn_id"]
+        assert queue_events[0]["turn_id"] == queue_events[4]["turn_id"]
         assert all(item["asset_id"] in journal for item in assets[1:]) and "iVBORw0KGgo" not in journal
         assert assets[0]["asset_id"] not in journal  # Manual attachment is a draft, pending explicit Send.
     finally:

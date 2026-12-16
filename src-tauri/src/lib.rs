@@ -1,3 +1,6 @@
+mod launch;
+
+use launch::LaunchTargets;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -9,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
 
 static WIN_COUNTER: AtomicUsize = AtomicUsize::new(1);
 static EXIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
@@ -36,7 +40,6 @@ struct FsChangedPayload {
 struct SidecarState {
     base_url: String,
     token: String,
-    initial_folder: Option<String>,
     child: Mutex<Option<Child>>,
     watchers: Mutex<HashMap<String, RecommendedWatcher>>,
     dirty: Mutex<HashMap<String, Vec<String>>>,
@@ -186,19 +189,37 @@ struct CloseRequest {
     files: Vec<String>,
 }
 
-fn ask_close(app: &AppHandle, label: &str, quit: bool) {
-    let st = app.state::<SidecarState>();
+fn other_edits(dirty: &Mutex<HashMap<String, Vec<String>>>, label: &str) -> Vec<String> {
+    let Ok(map) = dirty.lock() else {
+        return vec!["无法确认其他窗口的保存状态".into()];
+    };
     let mut files = Vec::new();
-    if quit {
-        if let Ok(dirty) = st.dirty.lock() {
-            for (key, paths) in dirty.iter() {
-                if key != label {
-                    files.extend(paths.iter().map(|p| format!("{} · {}", key, p)))
-                }
-            }
+    for (key, paths) in map.iter() {
+        if key != label {
+            files.extend(paths.iter().map(|p| format!("{} · {}", key, p)))
         }
     }
+    files.sort();
+    files
+}
+
+fn ask_close(app: &AppHandle, label: &str, quit: bool) {
+    let files = if quit {
+        other_edits(&app.state::<SidecarState>().dirty, label)
+    } else {
+        Vec::new()
+    };
     let _ = app.emit_to(label, "bih-close-requested", CloseRequest { quit, files });
+}
+
+fn pending_count(dirty: &Mutex<HashMap<String, Vec<String>>>) -> Result<usize, String> {
+    let map = dirty.lock().map_err(|_| "无法确认所有窗口的保存状态")?;
+    Ok(map.values().map(Vec::len).sum())
+}
+
+#[tauri::command]
+fn pending_editor_count(state: tauri::State<'_, SidecarState>) -> Result<usize, String> {
+    pending_count(&state.dirty)
 }
 
 #[tauri::command]
@@ -208,14 +229,44 @@ fn window_dirty(window: tauri::Window, state: tauri::State<'_, SidecarState>, fi
     }
 }
 
-#[tauri::command]
-fn confirm_app_exit(app: AppHandle, window: tauri::Window, quit: bool) {
-    if !quit && app.webview_windows().len() > 1 {
-        let _ = window.destroy();
-        return;
+#[derive(Debug, PartialEq)]
+enum CloseAction {
+    Window,
+    CheckQuit,
+    Exit,
+}
+
+fn close_action(quit: bool, windows: usize) -> CloseAction {
+    if quit {
+        CloseAction::Exit
+    } else if windows > 1 {
+        CloseAction::Window
+    } else {
+        // Another window closed while this window was awaiting confirmation.
+        // A window-only check didn't include running jobs.
+        CloseAction::CheckQuit
     }
-    EXIT_CONFIRMED.store(true, Ordering::SeqCst);
-    app.exit(0);
+}
+
+#[tauri::command]
+fn confirm_app_exit(app: AppHandle, window: tauri::Window, quit: bool, files: Vec<String>) {
+    match close_action(quit, app.webview_windows().len()) {
+        CloseAction::Window => {
+            let _ = window.destroy();
+        }
+        CloseAction::CheckQuit => ask_close(&app, window.label(), true),
+        CloseAction::Exit => {
+            // A different window may have started another edit while we
+            // waited for the backend or the user's decision in this window.
+            let latest = other_edits(&app.state::<SidecarState>().dirty, window.label());
+            if latest.iter().any(|file| !files.contains(file)) {
+                ask_close(&app, window.label(), true);
+                return;
+            }
+            EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+            app.exit(0);
+        }
+    }
 }
 
 #[tauri::command]
@@ -229,16 +280,17 @@ fn unwatch_folders(window: tauri::Window, state: tauri::State<'_, SidecarState>)
 fn get_backend_connection(
     window: tauri::Window,
     state: tauri::State<'_, SidecarState>,
-) -> BackendConnection {
-    BackendConnection {
+    launch: tauri::State<'_, Mutex<LaunchTargets>>,
+) -> Result<BackendConnection, String> {
+    Ok(BackendConnection {
         base_url: state.base_url.clone(),
         token: state.token.clone(),
         initial_folder: if window.label() == "main" {
-            state.initial_folder.clone()
+            launch.lock().map_err(|_| "无法读取启动文件")?.claim_main()
         } else {
             None
         },
-    }
+    })
 }
 
 #[tauri::command]
@@ -260,6 +312,27 @@ fn open_folder_window(app: AppHandle, folder_path: String) -> Result<String, Str
         .build()
         .map_err(|e| format!("Failed to open new window: {}", e))?;
     Ok(label)
+}
+
+fn open_pending_windows(app: &AppHandle) {
+    if app.try_state::<SidecarState>().is_none() {
+        return;
+    }
+    let launch = app.state::<Mutex<LaunchTargets>>();
+    let pending = match launch.lock() {
+        Ok(mut targets) => targets.take_windows(),
+        Err(_) => {
+            app.dialog().message("无法读取待打开的文件。").show(|_| {});
+            return;
+        }
+    };
+    for target in pending {
+        if let Err(error) = open_folder_window(app.clone(), target.clone()) {
+            app.dialog()
+                .message(format!("无法打开 {target}：{error}"))
+                .show(|_| {});
+        }
+    }
 }
 
 #[tauri::command]
@@ -343,7 +416,6 @@ fn url_encode(input: &str) -> String {
 #[tauri::command]
 async fn save_card_png(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
     use tauri::ipc::InvokeBody;
-    use tauri_plugin_dialog::DialogExt;
 
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("截图格式无效".into());
@@ -391,22 +463,54 @@ fn updates_enabled(app: AppHandle) -> bool {
         .and_then(|v| v.as_str())
         .is_some_and(|s| !s.trim().is_empty())
 }
+
 #[tauri::command]
-fn restart_updated_app(app: AppHandle) {
+async fn open_release_page() -> Result<(), String> {
+    const RELEASES: &str = "https://github.com/oursecondspace24/bi-harness/releases";
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "macos")]
+        let mut command = Command::new("/usr/bin/open");
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut cmd = Command::new("rundll32.exe");
+            cmd.arg("url.dll,FileProtocolHandler");
+            cmd
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let mut command = Command::new("xdg-open");
+        match command.arg(RELEASES).status() {
+            Ok(status) if status.success() => Ok(()),
+            _ => Err("无法打开正式发布页".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn restart_updated_app(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<SidecarState>();
+    if pending_count(&state.dirty)? > 0 {
+        return Err("仍有未保存的内容，请先保存再重启。".into());
+    }
     EXIT_CONFIRMED.store(true, Ordering::SeqCst);
-    app.state::<SidecarState>().terminate_sidecar();
+    state.terminate_sidecar();
     app.restart();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let launch = LaunchTargets::from_args(std::env::args_os().skip(1).map(PathBuf::from));
     let app = tauri::Builder::default()
+        .manage(Mutex::new(launch))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_backend_connection,
             save_card_png,
             updates_enabled,
+            pending_editor_count,
+            open_release_page,
             restart_updated_app,
             open_folder_window,
             watch_folder,
@@ -449,15 +553,11 @@ pub fn run() {
             };
             std::fs::create_dir_all(&data)?;
             let token = generate_session_token();
-            let initial_folder = std::env::args()
-                .nth(1)
-                .filter(|a| Path::new(a).is_dir() || a.to_lowercase().ends_with(".bihx"));
             let (base_url, child) = spawn_python_sidecar(&ws_root, &token, bundled, &data)
                 .map_err(std::io::Error::other)?;
             app.manage(SidecarState {
                 base_url,
                 token,
-                initial_folder,
                 child: Mutex::new(Some(child)),
                 watchers: Mutex::new(HashMap::new()),
                 dirty: Mutex::new(HashMap::new()),
@@ -467,6 +567,11 @@ pub fn run() {
                 .build(app)?;
             let new_win_item = MenuItemBuilder::with_id("new_window", "新建窗口")
                 .accelerator("CmdOrCtrl+Shift+N")
+                .build(app)?;
+            // Native macOS Quit calls terminate: directly, bypassing the
+            // application-wide unsaved work and background job check.
+            let quit_item = MenuItemBuilder::with_id("quit_app", "退出 BI Harness Studio")
+                .accelerator("CmdOrCtrl+Q")
                 .build(app)?;
 
             let file_menu = SubmenuBuilder::new(app, "文件")
@@ -493,7 +598,7 @@ pub fn run() {
                 .hide_others()
                 .show_all()
                 .separator()
-                .quit()
+                .item(&quit_item)
                 .build()?;
 
             let menu = MenuBuilder::new(app)
@@ -502,6 +607,7 @@ pub fn run() {
             app.set_menu(menu)?;
 
             app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+                "quit_app" => app_handle.exit(0),
                 "open_folder" => {
                     if let Some(win) = app_handle
                         .webview_windows()
@@ -534,21 +640,15 @@ pub fn run() {
         .expect("error while building BI Harness Studio Tauri app");
 
     app.run(|app_handle, event| {
+        if let RunEvent::Ready = event {
+            open_pending_windows(app_handle);
+        }
         #[cfg(target_os = "macos")]
         if let RunEvent::Opened { ref urls } = event {
-            for url in urls {
-                if let Ok(file) = url.to_file_path() {
-                    if file
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("bihx"))
-                    {
-                        let _ = open_folder_window(
-                            app_handle.clone(),
-                            file.to_string_lossy().into_owned(),
-                        );
-                    }
-                }
+            if let Ok(mut targets) = app_handle.state::<Mutex<LaunchTargets>>().lock() {
+                targets.add_finder_urls(urls);
             }
+            open_pending_windows(app_handle);
         }
         if let RunEvent::ExitRequested { ref api, .. } = event {
             if !EXIT_CONFIRMED.load(Ordering::SeqCst) {
@@ -569,4 +669,49 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recheck_jobs_when_window_becomes_last() {
+        assert_eq!(close_action(false, 2), CloseAction::Window);
+        assert_eq!(close_action(false, 1), CloseAction::CheckQuit);
+        assert_eq!(close_action(true, 1), CloseAction::Exit);
+        assert_eq!(close_action(true, 2), CloseAction::Exit);
+    }
+
+    #[test]
+    fn update_checks_include_other_windows() {
+        let dirty = Mutex::new(HashMap::new());
+        assert_eq!(pending_count(&dirty), Ok(0));
+        dirty
+            .lock()
+            .unwrap()
+            .insert("main".into(), vec!["one.md".into()]);
+        dirty
+            .lock()
+            .unwrap()
+            .insert("win2".into(), vec!["one.md".into(), "另存看板".into()]);
+        assert_eq!(pending_count(&dirty), Ok(3));
+        assert_eq!(other_edits(&dirty, "win2"), vec!["main · one.md"]);
+        dirty.lock().unwrap().remove("win2");
+        assert_eq!(pending_count(&dirty), Ok(1));
+        assert!(other_edits(&dirty, "main").is_empty());
+    }
+
+    #[test]
+    fn window_query_roundtrips_special_characters() {
+        let name = "/含空格 路径/收入#预算+30%&费用.BIHX";
+        let url = tauri::Url::parse(&format!(
+            "tauri://localhost/index.html?folder={}",
+            url_encode(name)
+        ))
+        .unwrap();
+        let (key, value) = url.query_pairs().next().unwrap();
+        assert_eq!(key, "folder");
+        assert_eq!(value, name);
+    }
 }

@@ -70,6 +70,7 @@ export function BoardDialog({
   board,
   action,
   close,
+  onSaving,
   onComplete,
   legacy,
 }: {
@@ -77,6 +78,7 @@ export function BoardDialog({
   board?: Board;
   action: 'create' | 'save';
   close: () => void;
+  onSaving?: (name: string, task: Promise<unknown>) => void;
   onComplete: (result: Board) => void;
   legacy: boolean;
 }) {
@@ -117,19 +119,20 @@ export function BoardDialog({
     setError('');
     try {
       const root = path(project) + '/documents';
-      const result =
+      const task =
         action === 'create'
-          ? await request<Board>(root, 'POST', {
+          ? request<Board>(root, 'POST', {
               title: name.trim() || '未命名看板',
               datasets: selected,
               legacy: copy,
             })
-          : await request<Board>(`${root}/${board!.document_id}/save`, 'POST', {
+          : request<Board>(`${root}/${board!.document_id}/save`, 'POST', {
               path: name.trim(),
               revision: board!.revision,
               ...(board?.format_version === 3 ? {} : { datasets: selected }),
             });
-      onComplete(result);
+      onSaving?.(name.trim() || '未命名看板', task);
+      onComplete(await task);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -594,57 +597,4 @@ export function ModelCenter({
   );
 }
 
-export function UpdatePanel() {
-  const [message, setMessage] = useState(''),
-    [busy, setBusy] = useState(false);
-  const check = async () => {
-    setBusy(true);
-    try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      if (!(await invoke<boolean>('updates_enabled'))) {
-        setMessage('暂无可用版本 · 正式更新签名尚未配置');
-        return;
-      }
-      const { check } = await import('@tauri-apps/plugin-updater');
-      const update = await check({ timeout: 15000 });
-      if (!update) {
-        setMessage('暂无可用版本');
-        return;
-      }
-      try {
-        if (
-          !(await confirmAction(`发现 ${update.version}\n${update.body || ''}\n请先保存文档、结束任务。下载并安装？`))
-        )
-          return;
-        let total = 0,
-          done = 0;
-        await update.downloadAndInstall((ev) => {
-          if (ev.event === 'Started') total = ev.data.contentLength || 0;
-          if (ev.event === 'Progress') {
-            done += ev.data.chunkLength;
-            setMessage(
-              total ? `正在下载 ${Math.floor((done * 100) / total)}%` : `已下载 ${Math.floor(done / 1024)} KB`,
-            );
-          }
-          if (ev.event === 'Finished') setMessage('下载完成，正在校验签名…');
-        });
-        setMessage('更新完成，重新启动后生效');
-        if (await confirmAction('现在重新启动 BI Harness？')) await invoke('restart_updated_app');
-      } finally {
-        await update.close();
-      }
-    } catch (e) {
-      setMessage(String(e).includes('404') ? '暂无可用版本' : `检查或安装失败：${String(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return isTauriRuntime() ? (
-    <div className="hs-stack">
-      <button className="cdx-btn" disabled={busy} onClick={() => void check()}>
-        检查应用更新
-      </button>
-      <small>{message}</small>
-    </div>
-  ) : null;
-}
+export { UpdatePanel } from './UpdatePanel';

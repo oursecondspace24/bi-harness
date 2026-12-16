@@ -1,7 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { apiFetch } from '../platform/bridge';
+import { EditorView } from 'codemirror';
+import {
+  apiFetch,
+  confirmAppExitNative,
+  getConnectionSync,
+  reportDirty,
+  subscribeNativeEvents,
+} from '../platform/bridge';
 import { clearCanvas, useCanvas } from './canvasStore';
 import type { Session } from './Harness';
 import { StudioApp } from './StudioApp';
@@ -12,15 +19,31 @@ vi.mock('../platform/bridge', async (original) => ({
   ...(await original<typeof import('../platform/bridge')>()),
   apiFetch: vi.fn(),
   apiUrl: (path: string) => path,
-  getConnectionSync: () => ({ initialFolder: null, isTauri: false }),
+  getConnectionSync: vi.fn(),
   startNativeFolderWatch: vi.fn(),
   unwatchFolders: vi.fn(),
   reportDirty: vi.fn(),
-  subscribeNativeEvents: async () => () => {},
+  confirmAppExitNative: vi.fn(),
+  subscribeNativeEvents: vi.fn(async () => () => {}),
 }));
 vi.mock('./StudioCanvas', () => ({ StudioCanvas: () => <div>Test board preview</div> }));
 const http = vi.mocked(apiFetch);
 const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+const connection = { baseUrl: '', token: '', initialFolder: null, isTauri: false };
+function startNative(initialFolder: string | null = null) {
+  vi.mocked(getConnectionSync).mockReturnValue({ ...connection, initialFolder, isTauri: true });
+  start();
+}
+async function requestClose(quit: boolean, files: string[] = []) {
+  const handlers = vi.mocked(subscribeNativeEvents).mock.calls.at(-1)![0];
+  await act(async () => {
+    handlers.onCloseRequested!({ quit, files });
+  });
+}
+function intercept(route: string, reply: () => Promise<Response>) {
+  const previous = http.getMockImplementation()!;
+  http.mockImplementation((url, init) => (url === route ? reply() : previous(url, init)));
+}
 const editor = () => screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
 const picker = () => screen.getByRole('button', { name: '切换模型与思考强度' });
 const urls = () => http.mock.calls.map(([url]) => url);
@@ -58,11 +81,14 @@ function start(configured = true) {
   };
   const project = { project_id: 'demo', title: '示例项目' };
   http.mockImplementation(async (url, init) => {
-    if (url === '/api/studio/bootstrap') return ok({ project_id: project.project_id, ui_state: {}, recent: [] });
+    if (url.startsWith('/api/studio/bootstrap'))
+      return ok({ project_id: project.project_id, ui_state: {}, recent: [] });
+    if (url === '/api/documents/open') return ok({ project_id: project.project_id, document_id: board.document_id });
+    if (url === '/api/projects/demo/documents') return ok({ documents: [board] });
     if (url === '/api/projects') return ok({ projects: [project] });
     if (url === '/api/llm/providers') return ok({ providers: configured ? [provider] : [] });
     if (url === '/api/llm/config') return ok(llm_status);
-    if (url === '/api/agent/jobs') return ok({ jobs: [] });
+    if (url === '/api/agent/jobs') return ok({ jobs: [], running: [] });
     if (url === '/api/settings/global') return ok({ settings: { default_permission_mode: 'strict' } });
     if (url === '/api/projects/demo/files/tree') return ok({ nodes: [], roots: [] });
     if (url === '/api/projects/demo/sessions') {
@@ -94,6 +120,7 @@ function start(configured = true) {
         history: {},
         change_cursor: 0,
         metadata_revision: document_id || 'none',
+        memory: { project_id: 'demo', manual_notes: '', memory_md: '', calibers: [], notes: [] },
         relations: [],
         explore_cards: [],
         skills: [{ name: 'gap' }],
@@ -123,6 +150,8 @@ function start(configured = true) {
 }
 
 beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(getConnectionSync).mockReturnValue(connection);
   http.mockReset();
   sessionStorage.clear();
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
@@ -135,6 +164,7 @@ beforeEach(() => {
   );
 });
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   clearCanvas();
   vi.unstubAllGlobals();
@@ -152,6 +182,171 @@ test('bootstrap enters a blank chat; tree loads on demand, not on startup', asyn
   fireEvent.click(screen.getByTitle('展开资源栏'));
   await waitFor(() => expect(urls()).toContain('/api/projects/demo/files/tree'));
   expect(sessionWrites()).toEqual([]);
+});
+
+test('a native BIHX launch opens the exact path in preview, without creating a session', async () => {
+  const path = '/Users/示例/销售 & 预算/收入差异 #1+2.BIHX';
+  startNative(path);
+  await screen.findByText('Test board preview');
+  expect(urls()).toContain('/api/studio/bootstrap?explicit=true');
+  const opened = http.mock.calls.filter(([url]) => url === '/api/documents/open');
+  expect(opened).toHaveLength(1);
+  expect(JSON.parse(String(opened[0][1]?.body))).toEqual({ path });
+  expect(useCanvas.getState().documentId).toBe(board.document_id);
+  expect(sessionWrites()).toEqual([]);
+});
+
+test('closing just one native window flushes the inspector without stopping or checking global tasks', async () => {
+  startNative();
+  await screen.findByPlaceholderText('和BI Harness一起工作');
+  const count = urls().filter((url) => url === '/api/agent/jobs').length;
+  const field = render(
+    <div className="inspector">
+      <input aria-label="编辑属性" onBlur={() => useCanvas.setState({ busy: 1 })} />
+    </div>,
+  );
+  field.getByLabelText('编辑属性').focus();
+  await requestClose(false);
+  expect(useCanvas.getState().busy).toBe(1);
+  expect(confirmAppExitNative).not.toHaveBeenCalled();
+  expect(reportDirty).toHaveBeenLastCalledWith(expect.arrayContaining([expect.stringContaining('看板')]));
+  await act(async () => {
+    useCanvas.setState({ busy: 0 });
+  });
+  expect(confirmAppExitNative).toHaveBeenCalledExactlyOnceWith(false, []);
+  expect(urls().filter((url) => url === '/api/agent/jobs')).toHaveLength(count);
+});
+
+test('quit rechecks live jobs, includes other windows and only quits after explicit confirmation', async () => {
+  startNative();
+  await screen.findByPlaceholderText('和BI Harness一起工作');
+  const files = ['window-2 · 年度汇总.sql'];
+  intercept('/api/agent/jobs', async () =>
+    ok({ jobs: [], running: [{ project_title: '等待审批的项目', status: 'waiting_approval' }] }),
+  );
+  await requestClose(true, files);
+  const dialog = within(screen.getByRole('dialog', { name: '确认退出 BI Harness Studio？' }));
+  expect(dialog.getByText(/等待审批的项目/).textContent).toContain(files[0]);
+  fireEvent.click(dialog.getByRole('button', { name: '取消' }));
+  expect(confirmAppExitNative).not.toHaveBeenCalled();
+  await requestClose(true, files);
+  fireEvent.click(screen.getByRole('button', { name: '放弃并退出' }));
+  expect(confirmAppExitNative).toHaveBeenCalledExactlyOnceWith(true, files);
+});
+
+test('a failed job check is a risk, not an empty job list; a fresh retry can exit cleanly', async () => {
+  startNative();
+  await screen.findByPlaceholderText('和BI Harness一起工作');
+  intercept('/api/agent/jobs', async () => new Response(null, { status: 503 }));
+  await requestClose(true);
+  const dialog = within(screen.getByRole('dialog', { name: '确认退出 BI Harness Studio？' }));
+  expect(dialog.getByText(/无法确认后台任务/)).toBeTruthy();
+  fireEvent.click(dialog.getByRole('button', { name: '取消' }));
+  expect(confirmAppExitNative).not.toHaveBeenCalled();
+  intercept('/api/agent/jobs', async () => ok({ jobs: [], running: [] }));
+  await requestClose(true);
+  expect(confirmAppExitNative).toHaveBeenCalledExactlyOnceWith(true, []);
+});
+
+test('a late job response cannot close the app after the timeout warning was cancelled', async () => {
+  startNative();
+  await screen.findByPlaceholderText('和BI Harness一起工作');
+  vi.useFakeTimers();
+  let finish!: (response: Response) => void;
+  intercept('/api/agent/jobs', () => new Promise((resolve) => (finish = resolve)));
+  await requestClose(true);
+  await act(async () => vi.advanceTimersByTimeAsync(10_000));
+  const dialog = within(screen.getByRole('dialog', { name: '确认退出 BI Harness Studio？' }));
+  expect(dialog.getByText(/超时/)).toBeTruthy();
+  fireEvent.click(dialog.getByRole('button', { name: '取消' }));
+  await act(async () => finish(ok({ jobs: [], running: [] })));
+  expect(confirmAppExitNative).not.toHaveBeenCalled();
+});
+
+test.each([true, false])('window close waits for a BIHX save (success=%s)', async (success) => {
+  startNative('/tmp/销售看板.bihx');
+  const button = await screen.findByTitle('保存看板 (Ctrl/⌘+S)');
+  let finish!: (response: Response) => void;
+  const route = '/api/projects/demo/documents/b1/save';
+  intercept(route, () => new Promise((resolve) => (finish = resolve)));
+  fireEvent.click(button);
+  await waitFor(() => expect(urls()).toContain(route));
+  await requestClose(false);
+  expect(confirmAppExitNative).not.toHaveBeenCalled();
+  await act(async () => finish(success ? ok(board) : new Response(null, { status: 500 })));
+  if (!success) {
+    expect(confirmAppExitNative).not.toHaveBeenCalled();
+    const dialog = within(screen.getByRole('dialog', { name: '关闭这个窗口？' }));
+    expect(dialog.getByText(/保存/)).toBeTruthy();
+    fireEvent.click(dialog.getByRole('button', { name: '放弃并关闭' }));
+  }
+  expect(confirmAppExitNative).toHaveBeenCalledExactlyOnceWith(false, []);
+});
+
+test('an unfinished Save As dialog is protected; a submitted Save As is awaited', async () => {
+  startNative('/tmp/销售看板.bihx');
+  const preview = within(await screen.findByRole('region', { name: '预览' }));
+  fireEvent.keyDown(preview.getByTitle('保存看板 (Ctrl/⌘+S)'), { key: 's', metaKey: true, shiftKey: true });
+  const saveAs = within(await screen.findByRole('dialog', { name: '另存为 BIHX' }));
+  await requestClose(false);
+  const warning = within(screen.getByRole('dialog', { name: '关闭这个窗口？' }));
+  expect(warning.getByText(/另存看板/)).toBeTruthy();
+  fireEvent.click(warning.getByRole('button', { name: '取消' }));
+  let finish!: (response: Response) => void;
+  intercept('/api/projects/demo/documents/b1/save', () => new Promise((resolve) => (finish = resolve)));
+  fireEvent.click(saveAs.getByRole('button', { name: '保存文件' }));
+  await requestClose(false);
+  expect(confirmAppExitNative).not.toHaveBeenCalled();
+  await act(async () => finish(ok({ ...board, path: 'sales 副本.bihx' })));
+  expect(confirmAppExitNative).toHaveBeenCalledExactlyOnceWith(false, []);
+});
+
+test.each([true, false])(
+  'closing waits for file writes and protects only subsequent edits (edited=%s)',
+  async (edited) => {
+    Range.prototype.getClientRects ??= () => document.body.getClientRects();
+    Range.prototype.getBoundingClientRect ??= () => document.body.getBoundingClientRect();
+    startNative();
+    await screen.findByPlaceholderText('和BI Harness一起工作');
+    const file = { path: 'summary.sql', name: 'summary.sql', kind: 'code', ext: '.sql' };
+    intercept('/api/projects/demo/files/tree', async () => ok({ nodes: [file] }));
+    intercept('/api/projects/demo/files/read?path=summary.sql', async () => ok({ revision: 'v1', content: '' }));
+    let finish!: (response: Response) => void;
+    intercept('/api/projects/demo/files/write', () => new Promise((resolve) => (finish = resolve)));
+    fireEvent.click(screen.getByTitle('展开资源栏'));
+    fireEvent.click(await screen.findByTitle('summary.sql'));
+    await waitFor(() => expect(document.querySelector('.cm-content')).not.toBeNull());
+    const cm = EditorView.findFromDOM(document.querySelector<HTMLElement>('.cm-content')!)!;
+    act(() => cm.dispatch({ changes: { from: 0, insert: 'SELECT 1' } }));
+    await requestClose(false);
+    const warning = within(screen.getByRole('dialog', { name: '关闭这个窗口？' }));
+    expect(warning.getByText(/summary\.sql/)).toBeTruthy();
+    fireEvent.click(warning.getByRole('button', { name: '取消' }));
+    fireEvent.click(screen.getByRole('button', { name: /保存 \(/ }));
+    if (edited) act(() => cm.dispatch({ changes: { from: 0, insert: '-- ' } }));
+    await requestClose(false);
+    expect(confirmAppExitNative).not.toHaveBeenCalled();
+    await act(async () => finish(ok({ revision: 'v2' })));
+    if (edited) {
+      expect(confirmAppExitNative).not.toHaveBeenCalled();
+      expect(screen.getByText('已保存上一版本，仍有更改')).toBeTruthy();
+      expect(screen.getByRole('dialog', { name: '关闭这个窗口？' }).textContent).toContain(file.path);
+    } else expect(confirmAppExitNative).toHaveBeenCalledExactlyOnceWith(false, []);
+  },
+);
+
+test('closing waits for project memory to finish saving', async () => {
+  startNative('/tmp/销售看板.bihx');
+  fireEvent.click(await screen.findByTitle('切换预览内容'));
+  fireEvent.click(screen.getByRole('button', { name: '记忆与口径' }));
+  fireEvent.change(screen.getByLabelText('指标名称'), { target: { value: '销售收入' } });
+  let finish!: (response: Response) => void;
+  intercept('/api/projects/demo/memory/calibers', () => new Promise((resolve) => (finish = resolve)));
+  fireEvent.click(screen.getByText('保存口径'));
+  await requestClose(false);
+  expect(confirmAppExitNative).not.toHaveBeenCalled();
+  await act(async () => finish(ok({ status: 'ok' })));
+  expect(confirmAppExitNative).toHaveBeenCalledExactlyOnceWith(false, []);
 });
 
 test('unconfigured install opens model settings and preserves the draft on return', async () => {

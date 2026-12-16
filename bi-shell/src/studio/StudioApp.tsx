@@ -197,22 +197,47 @@ export function StudioApp() {
   const [overview, setOverview] = useState<ProjectOverviewResponse | null>(null);
   const draftSession = useRef<Partial<Session>>({});
   const [chatEpoch, setChatEpoch] = useState(0);
+  // Track actual writes, not just the last React render of a "saving" indicator.
+  // A rejected save must be visible to a close already in progress as well as to its caller.
+  const pendingSaves = useRef(new Map<Promise<string>, string>());
+  const [saving, setSaving] = useState<string[]>([]);
+  const trackSave = useCallback(<T,>(label: string, task: Promise<T>) => {
+    const settled = task.then(
+      () => '',
+      () => label,
+    );
+    pendingSaves.current.set(settled, label);
+    setSaving([...pendingSaves.current.values()]);
+    void settled.then(() => {
+      pendingSaves.current.delete(settled);
+      setSaving([...pendingSaves.current.values()]);
+    });
+    return task;
+  }, []);
   // Journal writes must resolve in the same order as user actions. In particular,
   // sending immediately after switching model must use that model.
   const writes = useRef<Promise<void>>(Promise.resolve());
-  const enqueueWrite = useCallback((write: () => Promise<void>) => {
-    const next = writes.current.catch(() => {}).then(write);
-    writes.current = next;
-    // Only callers already waiting for this operation should receive its failure.
-    void next.catch(() => {
-      if (writes.current === next) writes.current = Promise.resolve();
-    });
-    return next;
-  }, []);
+  const enqueueWrite = useCallback(
+    (write: () => Promise<void>) => {
+      const next = trackSave('会话或项目设置', writes.current.catch(() => {}).then(write));
+      writes.current = next;
+      // Only callers already waiting for this operation should receive its failure.
+      void next.catch(() => {
+        if (writes.current === next) writes.current = Promise.resolve();
+      });
+      return next;
+    },
+    [trackSave],
+  );
   const sid = useRef('new'),
     did = useRef('');
   const [externalBoard, manageData] = useState<string>();
-  const [dialog, boardDialog] = useState<'create' | Board>();
+  const [dialog, setDialog] = useState<'create' | Board>();
+  const dialogRef = useRef(dialog);
+  const boardDialog = useCallback((next: typeof dialog) => {
+    dialogRef.current = next;
+    setDialog(next);
+  }, []);
   const [documentAction, setDocumentAction] = useState<'save' | 'refresh'>();
   const [providerList, providers] = useState<Provider[]>([]);
   const [temporary, setTemporary] = useState<Record<string, Mode | undefined>>({});
@@ -535,10 +560,10 @@ export function StudioApp() {
       const unsaved = Object.entries(dirtyFilesRef.current)
         .filter(([, v]) => v)
         .map(([k]) => k);
-      const currentRunningJob = selectedProjectId
+      const currentRunningJob = currentPid.current
         ? allJobsRef.current.find(
             (j) =>
-              j.project_id === selectedProjectId &&
+              j.project_id === currentPid.current &&
               (j.status === 'running' || j.status === 'waiting_approval' || j.status === 'waiting_user'),
           )
         : undefined;
@@ -566,7 +591,7 @@ export function StudioApp() {
       }
       proceed();
     },
-    [selectedProjectId, showToast],
+    [showToast],
   );
 
   const openLocalFolder = useCallback(
@@ -751,8 +776,9 @@ export function StudioApp() {
       const id = board.document_id;
       const visible = () => pid === currentPid.current && id === did.current;
       setDocumentAction(action === 'refresh' ? 'refresh' : 'save');
-      try {
-        if (!(await settleCanvas()) || !visible()) return;
+      const write = async () => {
+        if (!(await settleCanvas())) throw Error('请先处理未同步的看板修改。');
+        if (!visible()) return;
         const root = path(pid, id);
         if (action === 'refresh') {
           recordDocument(pid, await request<Board>(root + '/refresh', 'POST', {}), false);
@@ -769,13 +795,16 @@ export function StudioApp() {
         if (fresh.path !== board.path) throw Error('看板保存路径已变化，请确认后重新保存。');
         const result = await request<Board>(root + '/save', 'POST', { path: fresh.path, revision: fresh.revision });
         recordDocument(pid, result, true);
+      };
+      try {
+        await trackSave(`${action === 'refresh' ? '刷新' : '保存'}看板「${board.title}」`, write());
       } catch (e) {
         if (visible()) showToast(String(e));
       } finally {
         setDocumentAction(undefined);
       }
     },
-    [selectedProjectId, board, documentAction, dialog, readDocuments, recordDocument, showToast],
+    [selectedProjectId, board, documentAction, dialog, readDocuments, recordDocument, showToast, trackSave],
   );
   useEffect(() => {
     if (focus || settingsOpen || !uiState.preview_open || activeTabId !== 'bi' || !board) return;
@@ -847,10 +876,13 @@ export function StudioApp() {
     const pid = currentPid.current,
       nav = switching.current;
     if (!pid || sid.current !== 'new') throw Error('当前会话已切换');
-    const session = await request<Session>(path(pid) + '/sessions', 'POST', {
-      ...draftSession.current,
-      document_id: did.current,
-    });
+    const session = await trackSave(
+      '新建会话',
+      request<Session>(path(pid) + '/sessions', 'POST', {
+        ...draftSession.current,
+        document_id: did.current,
+      }),
+    );
     if (nav !== switching.current || pid !== currentPid.current || sid.current !== 'new') throw Error('当前会话已切换');
     overviewSeq.current++;
     selectionSeq.current++;
@@ -897,9 +929,21 @@ export function StudioApp() {
     void bootstrap();
   }, [loadProjects, loadProposals, loadJobs, bootstrap]);
 
+  const unsavedContent = useCallback(() => {
+    const files = new Set(Object.keys(dirtyFilesRef.current).filter((f) => dirtyFilesRef.current[f]));
+    for (const name of pendingSaves.current.values()) {
+      files.delete(name);
+      files.add(`${name}（正在写入）`);
+    }
+    if (dialogRef.current) files.add(dialogRef.current === 'create' ? '正在新建看板' : '正在另存看板');
+    const state = useCanvas.getState();
+    if (state.busy || state.conflict || document.querySelector('.inspector [aria-invalid="true"]'))
+      files.add('未同步的看板修改');
+    return [...files];
+  }, []);
   useEffect(() => {
-    void reportDirty(Object.keys(dirtyFiles).filter((f) => dirtyFiles[f]));
-  }, [dirtyFiles]);
+    void reportDirty(unsavedContent());
+  }, [dirtyFiles, saving, dialog, busy, conflict, notice, unsavedContent]);
   const watchedPaths = JSON.stringify([overview?.folder_path, ...(overview?.extra_dirs || [])].filter(Boolean));
   useEffect(() => {
     let disposed = false;
@@ -918,7 +962,7 @@ export function StudioApp() {
   // Browser beforeunload guard + Tauri CloseRequested guard
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      const hasDirty = Object.values(dirtyFilesRef.current).some(Boolean);
+      const hasDirty = unsavedContent().length > 0;
       const hasRunning = allJobsRef.current.some(
         (j) => j.status === 'running' || j.status === 'waiting_approval' || j.status === 'waiting_user',
       );
@@ -930,19 +974,87 @@ export function StudioApp() {
     if (getConnectionSync().isTauri) return;
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, []);
+  }, [unsavedContent]);
 
   useEffect(() => {
     let cleanup: (() => void) | null = null;
     let disposed = false;
     let treeTimer = 0,
-      pageTimer = 0;
+      pageTimer = 0,
+      closeTimer = 0;
+    let closeCheck: AbortController | undefined;
+    const checkClose = async ({ quit, files }: { quit: boolean; files: string[] }) => {
+      if (disposed) return;
+      closeCheck?.abort();
+      window.clearTimeout(closeTimer);
+      const controller = new AbortController();
+      closeCheck = controller;
+      const parts: string[] = [];
+      let running: AgentJobSummary[] | undefined;
+      const finish = () => {
+        if (controller.signal.aborted) return;
+        controller.abort();
+        window.clearTimeout(closeTimer);
+        const unsaved = [...unsavedContent(), ...files];
+        if (quit && !running) parts.push('无法确认后台任务状态，退出可能中断正在运行的任务。');
+        if (running?.length)
+          parts.push(
+            `后台任务（${running.length} 个）：${running.map((j) => j.project_title || j.project_id).join('、')}`,
+          );
+        if (unsaved.length) parts.push(`尚未保存的内容（${unsaved.length} 个）：${unsaved.join('、')}`);
+        if (!parts.length) {
+          void confirmAppExitNative(quit, files);
+          return;
+        }
+        setGuardDialog({
+          title: quit ? '确认退出 BI Harness Studio？' : '关闭这个窗口？',
+          body: `检测到以下未完成状态：\n${parts.join('\n')}\n${quit ? '退出将停止后台任务并放弃未保存更改。' : '关闭将放弃本窗口未保存的更改。'}`,
+          confirmLabel: quit ? '放弃并退出' : '放弃并关闭',
+          onConfirm: () => {
+            setGuardDialog(null);
+            void confirmAppExitNative(quit, files);
+          },
+        });
+      };
+      // Don't abort writes on timeout: cancelling the warning should let them finish.
+      closeTimer = window.setTimeout(() => {
+        parts.push('关闭前检查超时，建议取消并稍后重试。');
+        finish();
+      }, 5000);
+      // Blur flushes any debounced inspector edit. A completed write can itself
+      // enqueue another one (e.g. create a board, then bind it to a session).
+      const drain = async () => {
+        while (pendingSaves.current.size && !controller.signal.aborted) {
+          const failed = (await Promise.all(pendingSaves.current.keys())).filter(Boolean);
+          if (failed.length) parts.push(`保存失败：${failed.join('、')}`);
+        }
+      };
+      const [synced] = await Promise.all([settleCanvas().catch(() => false), drain()]);
+      if (controller.signal.aborted) return;
+      if (!synced) parts.push('无法确认看板修改已保存，请检查组件属性。');
+      if (quit) {
+        try {
+          const jobs = await request<{ running: AgentJobSummary[] }>(
+            '/api/agent/jobs',
+            'GET',
+            undefined,
+            controller.signal,
+          );
+          if (Array.isArray(jobs.running)) running = jobs.running;
+        } catch {
+          // A missing sidecar response is not evidence that there are no jobs.
+        }
+      }
+      finish();
+    };
     void subscribeNativeEvents({
       onFsChanged: (ev) => {
+        const selectedProjectId = currentPid.current;
         if (selectedProjectId && ev.project_id === selectedProjectId) {
           if (ev.paths?.some((p) => p.endsWith('/page.json'))) {
             window.clearTimeout(pageTimer);
             pageTimer = window.setTimeout(() => {
+              if (currentPid.current !== selectedProjectId) return;
               void checkDisk(selectedProjectId)
                 .then((changed) => {
                   if (changed && currentPid.current === selectedProjectId)
@@ -959,48 +1071,20 @@ export function StudioApp() {
       onMenuOpenFolder: () => {
         void handleTriggerOpenFolder();
       },
-      onCloseRequested: ({ quit, files }) => {
-        const unsaved = Object.entries(dirtyFilesRef.current)
-          .filter(([, v]) => v)
-          .map(([k]) => k);
-        unsaved.push(...files);
-        const running = !quit
-          ? []
-          : allJobsRef.current.filter(
-              (j) => j.status === 'running' || j.status === 'waiting_approval' || j.status === 'waiting_user',
-            );
-        if (unsaved.length === 0 && running.length === 0) {
-          void confirmAppExitNative(quit);
-          return;
-        }
-        const parts: string[] = [];
-        if (running.length > 0) {
-          parts.push(`后台任务（${running.length} 个）：${running.map((j) => j.project_title).join('、')}`);
-        }
-        if (unsaved.length > 0) {
-          parts.push(`尚未保存的内容（${unsaved.length} 个）：${unsaved.join('、')}`);
-        }
-        setGuardDialog({
-          title: quit ? '确认退出 BI Harness Studio？' : '关闭这个窗口？',
-          body: `检测到以下未完成状态：\n${parts.join('\n')}\n${quit ? '退出将停止后台任务并放弃未保存更改。' : '关闭将放弃本窗口未保存的更改。'}`,
-          confirmLabel: quit ? '放弃并退出' : '放弃并关闭',
-          onConfirm: () => {
-            setGuardDialog(null);
-            void confirmAppExitNative(quit);
-          },
-        });
-      },
+      onCloseRequested: checkClose,
     }).then((unsub) => {
       if (disposed) unsub();
       else cleanup = unsub;
     });
     return () => {
       disposed = true;
+      closeCheck?.abort();
+      window.clearTimeout(closeTimer);
       window.clearTimeout(treeTimer);
       window.clearTimeout(pageTimer);
       cleanup?.();
     };
-  }, [selectedProjectId, loadFileTree, loadProjectOverview, handleTriggerOpenFolder]);
+  }, [loadFileTree, loadProjectOverview, handleTriggerOpenFolder, showToast, unsavedContent]);
 
   // Live SSE hot-reload subscription
   const visibleSessionId = overview?.session.session_id;
@@ -1144,16 +1228,16 @@ export function StudioApp() {
         : ext === 'py'
           ? '# 在当前项目执行 Python（Ctrl/⌘ + Enter 运行，支持 bih_show 和 matplotlib）\nimport duckdb\nprint("DB:", BIH_DB_PATH)\n'
           : '';
-    const r = await apiFetch(`/api/projects/${encodeURIComponent(selectedProjectId)}/files/write`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: clean, content: starter, create: true }),
-    });
-    if (!r.ok) {
-      showToast((await r.json()).message || '创建失败');
+    try {
+      await trackSave(
+        clean,
+        request(`${path(selectedProjectId)}/files/write`, 'POST', { path: clean, content: starter, create: true }),
+      );
+    } catch (error) {
+      showToast(String(error));
       return;
     }
-    if (r.ok && selectedProjectId === currentPid.current) {
+    if (selectedProjectId === currentPid.current) {
       await loadFileTree(selectedProjectId);
       const tabId = `code:${clean}`;
       setDynamicTabs((prev) =>
@@ -1206,6 +1290,8 @@ export function StudioApp() {
   };
 
   const handleDirtyChange = useCallback((path: string, isDirty: boolean) => {
+    if (dirtyFilesRef.current[path] === isDirty) return;
+    dirtyFilesRef.current = { ...dirtyFilesRef.current, [path]: isDirty };
     setDirtyFiles((prev) => (prev[path] === isDirty ? prev : { ...prev, [path]: isDirty }));
   }, []);
 
@@ -1349,15 +1435,15 @@ export function StudioApp() {
       const specs = matRows
         .filter((r) => r.checked)
         .map((r) => ({ source_id: r.source_id, sheet: r.sheet, table_name: r.table_name, mode: r.mode }));
-      const r = await apiFetch(`${path(selectedProjectId, did.current)}/materialize`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ specs, unlock_phase_2: unlockPhase2, decisions: parsedDecisions, note: gateNote }),
-      });
-      if (!r.ok) {
-        setMatError((await r.json()).message || '建表失败');
-        return;
-      }
+      await trackSave(
+        '导入数据',
+        request(`${path(selectedProjectId, did.current)}/materialize`, 'POST', {
+          specs,
+          unlock_phase_2: unlockPhase2,
+          decisions: parsedDecisions,
+          note: gateNote,
+        }),
+      );
       setMaterializeModalOpen(false);
       await loadProjects();
       await loadProjectOverview(selectedProjectId, true, false);
@@ -1395,18 +1481,16 @@ export function StudioApp() {
     setExportBusy(true);
     setExportResult(null);
     try {
-      const r = await apiFetch(`${path(selectedProjectId, did.current)}/export`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await trackSave(
+        '导出看板',
+        request<Record<string, unknown>>(`${path(selectedProjectId, did.current)}/export`, 'POST', {
           active_global_filters: useCanvas.getState().filters,
           mode: exportMode,
           with_lineage: exportWithLineage,
           wasm_runtime: exportWasmRuntime,
         }),
-      });
-      const data = await r.json();
-      if (!r.ok || !data.output_path) throw Error(data.message || data.detail || '导出失败');
+      );
+      if (!data.output_path) throw Error(String(data.message || data.detail || '导出失败'));
       if (currentPid.current === selectedProjectId) setExportResult(data);
     } catch (e) {
       if (currentPid.current === selectedProjectId) setExportResult({ error: true, message: String(e) });
@@ -1936,6 +2020,7 @@ export function StudioApp() {
                       projectId={overview.project_id}
                       memory={overview.memory}
                       onDirtyChange={handleDirtyChange}
+                      onSaving={trackSave}
                       onRefresh={async () => {
                         await loadProjectOverview(overview.project_id);
                       }}
@@ -1982,6 +2067,7 @@ export function StudioApp() {
                           isNewUnsaved={tab.isNewUnsaved}
                           darkTheme={document.documentElement.dataset.uiTheme === 'dark'}
                           onDirtyChange={handleDirtyChange}
+                          onSaving={trackSave}
                           onSaved={(savedPath) => {
                             setDynamicTabs((prev) =>
                               prev.map((x) => (x.id === tab.id ? { ...x, isNewUnsaved: false, path: savedPath } : x)),
@@ -2205,6 +2291,7 @@ export function StudioApp() {
           project={selectedProjectId}
           board={dialog === 'create' ? undefined : dialog}
           close={() => boardDialog(undefined)}
+          onSaving={trackSave}
           onComplete={(result) => {
             if (currentPid.current !== selectedProjectId) return;
             boardDialog(undefined);
@@ -2496,9 +2583,7 @@ export function StudioApp() {
           </>
         }
       >
-        <div style={{ fontSize: '13px', lineHeight: 1.65, whiteSpace: 'pre-wrap', color: '#27272a' }}>
-          {guardDialog?.body}
-        </div>
+        <div style={{ fontSize: '13px', lineHeight: 1.65, whiteSpace: 'pre-wrap' }}>{guardDialog?.body}</div>
       </NativeDialog>
     </div>
   );

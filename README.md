@@ -1,4 +1,4 @@
-# BI Harness Studio 3.2.4
+# BI Harness Studio 3.2.5
 
 一个以对话为主的本地项目助手。打开文件夹就能开始工作；需要分析数据时，再创建可编辑、可分享的 BI 看板。桌面版使用 Tauri，浏览器版共用 React 界面和 Python 后端。
 
@@ -51,11 +51,12 @@ Agent loop 每轮向模型发送一次请求；一次模型响应可以包含多
 - **直接发送**：空闲时立即启动选中的消息；忙时把它调到队首，当前任务完成后优先执行，不打断当前任务，也不恢复其他已暂停的消息。
 - **撤回**只适用于尚未开始的排队消息。系统追加撤回事件，将内容和路径放回原会话草稿，不把该指令送入模型上下文。
 - **停止**会保留已完成的操作，后续排队项暂停，可撤回后重发。停止不会回滚文件、数据库和外部调用。看板改动可按变更组撤销，项目代码建议另用 Git 管理。
+- **关闭与退出**：关闭单个窗口时，桌面版会先等待该窗口的保存操作。关闭最后一个窗口或使用应用菜单退出（macOS `⌘ + Q`）时，还会检查其他窗口未保存的内容和所有会话的后台任务。检查超时或无法确认状态时，可以取消退出，稍后再试。看板草稿不会自动覆盖 `.bihx` 文件。
 - 权限优先级为**临时会话 → 项目 → 全局**。「请求审批」对写入、执行和外部工具请求确认；「自动」放行常规写入，删除和执行等仍需确认；「完全访问」允许以当前系统用户权限跨目录读写并执行命令。技能安装仍需确认。终端和 Python 不是操作系统级隔离环境。
 
 ## 创建和分享 BIHX 看板
 
-一个项目可以包含多份 `.bihx`，每个看板独立管理数据集、视图、组件和建模日期。会话可绑定或切换看板；独立打开 `.bihx` 时使用单独的本地草稿和会话。
+一个项目可以包含多份 `.bihx`，每个看板独立管理数据集、视图、组件和建模日期。会话可绑定或切换看板；独立打开 `.bihx` 时使用单独的本地草稿和会话。安装桌面版后可用 BI Harness Studio 直接打开 `.bihx`，无需解压或另起静态服务器。首次从 Finder 打开时首份文件使用主窗口，其余文件及运行中打开的文件使用新窗口。
 
 1. 从「预览操作 → 管理外部数据」选择文件和表，支持 DuckDB、SQLite、Excel、CSV、JSON、Parquet 等。文件预览不会建表；添加引用后，表才进入当前看板的私有数据缓存。不同看板可以使用同名表。
 2. 例如，将两份文件导入为 `actual` 和 `budget`，然后发送：
@@ -105,6 +106,7 @@ Studio、CLI 与 MCP 需指向同一份项目数据。`BIH_WORKSPACE` 指向运�
 (cd bi-shell && npm test)
 python -m pytest -q
 cargo check --manifest-path src-tauri/Cargo.toml --locked
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
 ```
 
 安装 Chrome 后可加 `BIH_TEST_BROWSER=1` 运行 Python 测试，以验证离线筛选、HTML 卡片和 Agent 看板截图。桌面构建需 Rust 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。macOS 本地打包并安装：
@@ -117,9 +119,14 @@ python packaging/macos.py
 
 脚本每次构建生成 `./releases/BI-Harness-Studio_<版本>_<架构>.dmg`，验证签名和镜像，再安装到 `~/Applications/BI Harness Studio.app`。镜像和安装副本均在空白临时目录中测试后端、MCP stdio 接入、BIHX 打开和卡片读取。脚本不会启动桌面界面，也不会上传产物；本地 ad hoc 签名不用于正式发布。
 
-[CI 检查](.github/workflows/ci.yml) 和 [桌面构建](.github/workflows/release.yml) 仅支持手动触发 `workflow_dispatch`，推送代码不会运行。构建矩阵配置了 macOS arm64 / Intel、Windows x64、Linux x64，默认只上传构建产物。选择 `signed_draft` 并在 `release` 环境配置更新公钥、签名私钥及密码后，工作流才会生成 `latest.json` 和发布草稿，仍需人工审核发布。
+[CI 检查](.github/workflows/ci.yml) 和 [桌面构建](.github/workflows/release.yml) 仅支持手动触发 `workflow_dispatch`，推送代码不会运行。构建矩阵配置了 macOS arm64 / Intel、Windows x64、Linux x64，默认只上传构建产物。选择 `signed_draft` 并在 `release` 环境配置变量 `UPDATER_PUBLIC_KEY` 和机密 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 后，工作流才会生成 `latest.json` 和发布草稿，仍需人工审核发布。生成清单前会核对四个平台的版本、签名元数据、构建批次与文件摘要。
 
-桌面版可在「设置 → 关于」手动检查更新。源码默认未配置正式公钥，不能直接安装更新；首次启用需安装带正确公钥的构建。派生项目还需修改 `src-tauri/tauri.conf.json` 中的更新地址。更新签名不等于 Apple 公证或 Windows 代码签名。
+桌面版在「设置 → 关于」点击「检查应用更新」时才访问正式更新清单：
+
+- 默认本地构建没有正式公钥，只显示版本比较结果和正式发布页入口，不会自动下载安装。未发布清单与网络失败会分别提示，均不代表当前版本已是最新。
+- 首次启用应用内安装需要先安装带正式公钥的构建。确认更新后，应用会检查所有窗口的保存状态和运行任务，下载并验证更新包，安装前再次检查。macOS / Linux 可选择稍后重启，Windows 安装程序可能直接退出应用。更新签名不等于 Apple 公证或 Windows 代码签名。
+
+派生项目请同步修改 `src-tauri/tauri.conf.json` 的更新地址、`src/bi_harness/server/studio.py` 的只读清单地址和 `src-tauri/src/lib.rs` 的发布页地址。
 
 ## 许可
 

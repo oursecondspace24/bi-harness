@@ -9,7 +9,7 @@ import { json as jsonLang } from '@codemirror/lang-json';
 import { oneDark } from '@codemirror/theme-one-dark';
 import { apiFetch, apiUrl } from '../platform/bridge';
 import { downloadRowsAsCsv } from '../runtime/format';
-import { path } from './canvasStore';
+import { path, request } from './canvasStore';
 
 interface RunResult {
   kind: 'sql' | 'python';
@@ -35,6 +35,7 @@ interface CodeEditorTabProps {
   isNewUnsaved?: boolean;
   darkTheme?: boolean;
   onDirtyChange?: (path: string, isDirty: boolean) => void;
+  onSaving?: (path: string, task: Promise<unknown>) => void;
   onSaved: (path: string) => void;
   onPinnedExploreCard: () => void;
   onRelationsMutated: () => void;
@@ -49,6 +50,7 @@ export function CodeEditorTab({
   isNewUnsaved = false,
   darkTheme,
   onDirtyChange,
+  onSaving,
   onSaved,
   onPinnedExploreCard,
   onRelationsMutated,
@@ -139,20 +141,17 @@ export function CodeEditorTab({
     setSaving(true);
     setStatusMsg(null);
     try {
-      const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files/write`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          path: filePath,
-          content: submitted,
-          revision: revision.current,
-          create: revision.current === null,
-        }),
+      const saving = request<{ revision: string }>(`${path(projectId)}/files/write`, 'POST', {
+        path: filePath,
+        content: submitted,
+        revision: revision.current,
+        create: revision.current === null,
       });
-      if (!r.ok) throw new Error(await r.text());
-      revision.current = (await r.json()).revision;
+      onSaving?.(filePath, saving);
+      revision.current = (await saving).revision;
       if (!alive.current) return;
       const changed = submitted !== latestContentRef.current;
+      onDirtyChange?.(filePath, changed);
       setDirty(changed);
       setStatusMsg(changed ? '已保存上一版本，仍有更改' : '已保存');
       onSaved(filePath);

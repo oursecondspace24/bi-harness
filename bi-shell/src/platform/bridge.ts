@@ -138,11 +138,11 @@ export async function unwatchFolders() {
   const { invoke } = await import('@tauri-apps/api/core');
   await invoke('unwatch_folders');
 }
-export async function confirmAppExitNative(quit: boolean): Promise<void> {
+export async function confirmAppExitNative(quit: boolean, files: string[]): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
     const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('confirm_app_exit', { quit });
+    await invoke('confirm_app_exit', { quit, files });
   } catch (err) {
     console.warn('[BIH bridge] confirm_app_exit failed:', err);
   }

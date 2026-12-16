@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import re
 import sys
 from pathlib import Path
 
+import httpx
 from fastapi import APIRouter
 from pydantic import BaseModel
 
+from bi_harness import __version__
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.events import emit_event
 from bi_harness.core.global_config import (
@@ -20,6 +24,40 @@ from bi_harness.core.global_config import (
     save_global_settings,
 )
 from bi_harness.skills import registry
+
+RELEASE_MANIFEST = "https://github.com/oursecondspace24/bi-harness/releases/latest/download/latest.json"
+
+
+class UpdateCheckError(HarnessError):
+    code = "UPDATE_CHECK_FAILED"
+    status_code = 502
+
+
+async def check_public_update():
+    """Report only a version, never an installer or URL from an unsigned response."""
+    body = bytearray()
+    try:
+        async with asyncio.timeout(15), httpx.AsyncClient(follow_redirects=True, timeout=10) as client:
+            async with client.stream("GET", RELEASE_MANIFEST) as response:
+                if response.status_code == 404:
+                    return {"version": None, "available": False}
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes():
+                    if len(body) + len(chunk) > 256 * 1024:
+                        raise UpdateCheckError("更新清单过大。")
+                    body.extend(chunk)
+    except (httpx.HTTPError, TimeoutError, OSError) as exc:
+        raise UpdateCheckError("暂时无法获取正式更新清单。") from exc
+    try:
+        manifest = json.loads(body)
+    except (ValueError, RecursionError) as exc:
+        raise UpdateCheckError("更新清单格式不正确。") from exc
+    version = manifest.get("version") if isinstance(manifest, dict) else None
+    parts = version.split(".") if isinstance(version, str) else []
+    if len(parts) != 3 or not all(re.fullmatch(r"0|[1-9][0-9]{0,8}", part) for part in parts):
+        raise UpdateCheckError("更新清单缺少有效的正式版本号。")
+    available = tuple(map(int, parts)) > tuple(map(int, __version__.split(".")))
+    return {"version": version, "available": available}
 
 
 def documents_folder():
@@ -92,6 +130,7 @@ def standalone(root: Path) -> bool:
 
 def router(ws, initial_folder: str | None = None):
     api = APIRouter(prefix="/api")
+    api.add_api_route("/studio/update-check", check_public_update, methods=["GET"])
 
     @api.post("/studio/bootstrap")
     def bootstrap(explicit: bool = False):

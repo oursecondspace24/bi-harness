@@ -23,6 +23,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from bi_harness import __version__
 from bi_harness.agent.approvals import GLOBAL_APPROVAL_BROKER
 from bi_harness.agent.compactor import compact_chat_history, estimate_context_usage
 from bi_harness.agent.job_manager import GLOBAL_JOB_MANAGER
@@ -314,7 +315,7 @@ def create_app(
 ) -> FastAPI:
     ws = workspace or Workspace()
     effective_token = auth_token if auth_token is not None else os.environ.get("BIH_AUTH_TOKEN", "").strip()
-    app = FastAPI(title="BI Harness Studio", version="3.2.4")
+    app = FastAPI(title="BI Harness Studio", version=__version__)
 
     app.include_router(studio.router(ws, initial_folder))
     app.include_router(composer.router(ws))
