@@ -3,7 +3,7 @@ alias: "BI Harness"
 display_name: "BI Harness"
 status: active
 owners: []
-updated_at: "2026-12-16T15:55:00+08:00"
+updated_at: "2026-12-16T23:36:00+08:00"
 policies: []
 ---
 
@@ -80,6 +80,8 @@ policies: []
 - **本地服务与桌面安全**：本地 HTTP 强制 `Host`/`Origin`/`Sec-Fetch-Site` 与写接口 `application/json` 校验，阻断跨站 `text/plain` CSRF 与 DNS Rebinding；阻止向不同 `base_url` 转发已保存 API Key，支持无密钥本地模型接口（Ollama/vLLM/LM Studio）；预览/导出改用短时单次票据与 `sandbox` CSP，不再把 `?token=` 暴露给 HTML 页面；子进程清洗敏感环境变量；Tauri 启用严格 CSP、拆分主窗口与副屏窗口 capabilities，并对 `open_external_url` 做协议白名单校验。
 - **BIHX / 导出 / 沙箱 / 审批修复**：HTML/WASM 导出严格排除 BIHX v3 仅引用表并返回 `omitted_datasets`；修复含缺失视图的 `.bihx` `/overview` 崩溃与 `run_python` matplotlib 保存崩溃；封堵 `delete_path("@extra/.")`、`-- @conserve:` SQL 注入、`set_insight`/`catalog`/`context`/MCP 路径遍历与实际解压字节 ZIP 炸弹；拆分审批桶（`data_exec`/`python_exec`/`shell_exec`），`terminal_run`/`fs_delete`/`skill_install`/`external_pack` 与目录外操作禁止本会话自动放行，切回 `strict` 时清除服务端已授权类别。
 - **高频前端与桌面体验**：修复流式强制滚底、`@` 普通句子误拦截、断连 1s 无限重试、选模型弹窗不关闭、`/btw` 暗色对比度与 `sanitize.ts` 吞链接文本；修复 `MemoryWorkspace` 跨项目串写、原始看板无可见退出入口与吃审批、独立副屏遇 `notice` 白屏、`WidgetInspector` 防抖丢改动、IME 回车误触发以及 Tauri 关闭/退出未就绪或卡死死锁。
+- **原生 Rust 后端全量重构与打包切换**：在 `rust/` 下以 7 个无环 Crate（`bih-core`、`bih-db`、`bih-page`、`bih-domains`、`bih-agent`、`bih-mcp`、`bih-server`）全量重写原 Python 后端，静态链接 DuckDB 2.0.1 与 SQLite，完整对齐 HTTP/SSE 路由、`DocumentScope`、52 个原生 JSON-RPC 2.0 stdio MCP 工具、BIHX v3 打包及 4 档思考强度（`low`/`medium`/`high`/`xhigh`）；`packaging/build.py` 移除 PyInstaller 切换为 `cargo build --release --bin bih-server`（arm64 单二进制 58.10 MiB、冷启动 402 ms、DMG 43.89 MiB）；`py run` / `run-python` / `skill_run` 保留按需宿主 `python3` 消毒子进程桥接。
+- **验证记录（0.2.10）**：Rust 后端 Release 测试 17/17、Vitest 189/189、Tauri 12/12 + 12/12、Python 过渡 pytest 304 通过（6 跳过）、`packaging/smoke.py` 在挂载 DMG 与已安装 `~/Applications/BI Harness Studio.app` 双轮 PASS、已安装版 `bih-server mcp` stdio 52 工具实测 PASS。
 
 ### 验证与下一步
 - 2026-12-15，3.2.0：隔离 HOME、启用真实 Chrome 的 Python 回归 188 通过，前端 68 项通过；TypeScript、生产构建、Rust 检查通过。macOS arm64 DMG 写入 `./releases`，镜像与安装副本均通过后端冒烟测试，已本地安装、未启动桌面应用。PNG 原生保存对话框和 WKWebView 仍需手动验证。

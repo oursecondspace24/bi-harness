@@ -15,6 +15,7 @@ version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["versi
 for file in ("src-tauri/tauri.conf.json", "bi-shell/package.json"):
     assert json.loads(Path(file).read_text())["version"] == version, file
 assert tomllib.loads((tauri / "Cargo.toml").read_text())["package"]["version"] == version
+assert tomllib.loads((ROOT / "rust/Cargo.toml").read_text())["workspace"]["package"]["version"] == version
 triple = next(
     line.split(": ")[1]
     for line in subprocess.check_output(["rustc", "-vV"], text=True).splitlines()
@@ -56,36 +57,21 @@ for f in files:
     shutil.copyfile(f, dest)
 subprocess.run(
     [
-        sys.executable,
-        "-m",
-        "PyInstaller",
-        "--noconfirm",
-        "--onefile",
-        "--paths",
-        "src",
-        "--name",
-        "bih-server-" + triple,
-        "--distpath",
-        str(tauri / "binaries"),
-        "--specpath",
+        "cargo",
         "build",
-        "--workpath",
-        "build/sidecar",
-        "--collect-submodules",
-        "sqlglot.dialects",
-        "--collect-submodules",
-        "uvicorn",
-        "--collect-all",
-        "mcp",
-        "--copy-metadata",
-        "mcp",
-        "--hidden-import",
-        "python_multipart",
-        "--hidden-import",
-        "multipart",
-        "--hidden-import",
-        "_duckdb",
-        "packaging/sidecar.py",
+        "--manifest-path",
+        str(ROOT / "rust" / "Cargo.toml"),
+        "--release",
+        "--bin",
+        "bih-server",
     ],
     check=True,
 )
+exe_suffix = ".exe" if sys.platform == "win32" else ""
+src_bin = ROOT / "rust" / "target" / "release" / ("bih-server" + exe_suffix)
+binaries_dir = tauri / "binaries"
+binaries_dir.mkdir(parents=True, exist_ok=True)
+dest_bin = binaries_dir / ("bih-server-" + triple + exe_suffix)
+shutil.copyfile(src_bin, dest_bin)
+if sys.platform != "win32":
+    os.chmod(dest_bin, 0o755)

@@ -1,0 +1,23 @@
+[package]
+name = "bih-domains"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bih-core = { path = "../bih-core" }
+bih-db = { path = "../bih-db" }
+bih-page = { path = "../bih-page" }
+calamine.workspace = true
+chrono.workspace = true
+duckdb.workspace = true
+hex.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+zip.workspace = true

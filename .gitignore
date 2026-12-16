@@ -25,6 +25,7 @@ shared/.proposals/
 # Tauri / Rust
 src-tauri/target/
 src-tauri/gen/
+rust/target/
 
 # OS
 .DS_Store

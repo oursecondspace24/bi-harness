@@ -22,5 +22,7 @@ jobs:
       - run: python -m pytest -q
         env:
           BIH_HOME: ${{ runner.temp }}/bih-test
+      - run: cargo check --manifest-path rust/Cargo.toml --locked --workspace
+      - run: cargo test --manifest-path rust/Cargo.toml --locked --workspace
       - run: cargo check --manifest-path src-tauri/Cargo.toml --locked
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib

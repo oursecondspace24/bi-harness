@@ -1,6 +1,6 @@
 # BI Harness Studio 0.2.10
 
-一个以对话为主的本地项目助手。打开文件夹就能开始工作；需要分析数据时，再创建可编辑、可分享的 BI 看板。桌面版使用 Tauri，浏览器版共用 React 界面和 Python 后端。
+一个以对话为主的本地项目助手。打开文件夹就能开始工作；需要分析数据时，再创建可编辑、可分享的 BI 看板。桌面版使用 Tauri，后端已切换为原生 Rust 单二进制 `bih-server`（静态链接 DuckDB，提供 HTTP/SSE、MCP stdio 与核心 CLI；旧 Python 后端暂时保留用于过渡对照与回归测试）。
 
 助手直接调用 **Anthropic Messages** 或 **OpenAI Chat Completions** 兼容 API，不启动 Codex 或 Claude Code CLI，也不转发它们的斜杠命令。已保存到 BI Harness 的默认 API 地址会保留；启动和刷新模型时不会读取外部客户端的配置或复制其凭据。不配置模型仍可浏览文件、编辑看板和导出报告。
 
@@ -8,13 +8,19 @@
 
 ## 从源码启动
 
-准备 Python 3.11+、Node.js 22 和 npm。在仓库根目录运行（macOS / Linux）：
+准备 Rust 工具链、Node.js 22 和 npm（如需运行旧版 Python 测试或 `py run` 沙箱，另备 Python 3.11+）。在仓库根目录运行（macOS / Linux）：
+
+```sh
+(cd bi-shell && npm ci && npm run build)
+cargo run --manifest-path rust/Cargo.toml --release --bin bih-server -- serve --port 8765
+```
+
+如需开发对照旧 Python 后端，也可按原有方式启动：
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[dev]'
-(cd bi-shell && npm ci && npm run build)
 bih serve --port 8765
 ```
 
@@ -137,6 +143,7 @@ Studio、CLI 与 MCP 需指向同一份项目数据。`BIH_WORKSPACE` 指向运�
 ```sh
 (cd bi-shell && npm test)
 python -m pytest -q
+cargo test --manifest-path rust/Cargo.toml --locked --release --workspace
 cargo check --manifest-path src-tauri/Cargo.toml --locked
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
 ```

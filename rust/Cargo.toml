@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bih-core",
+    "crates/bih-db",
+    "crates/bih-page",
+    "crates/bih-domains",
+    "crates/bih-agent",
+    "crates/bih-mcp",
+    "crates/bih-server",
+]
+
+[workspace.package]
+version = "0.2.10"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+axum = { version = "0.8", features = ["multipart", "macros"] }
+base64 = "0.22"
+calamine = "0.40"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+duckdb = { version = "1.20001", features = ["bundled"] }
+futures-util = "0.3"
+hex = "0.4"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+sqlparser = { version = "0.64", features = ["visitor"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["cors", "limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.dev.package.libduckdb-sys]
+opt-level = 0
+debug = 0
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 0
+debug = 0
+
+[profile.release]
+opt-level = 2
+debug = 0
+strip = "symbols"
+codegen-units = 4
+
