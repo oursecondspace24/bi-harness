@@ -271,7 +271,11 @@ function ProjectGroup({
                     <Glyph name="pin" />
                   ) : null}
                   <span>{s.title}</span>
-                  <time dateTime={s.updated_at}>{elapsed(s.updated_at)}</time>
+                  {task && task.status !== 'running' ? (
+                    <small className="hs-pending-action">{task.status === 'waiting_approval' ? '待授权' : '待回答'}</small>
+                  ) : (
+                    <time dateTime={s.updated_at}>{elapsed(s.updated_at)}</time>
+                  )}
                 </button>
                 <Dropdown label={<IconMore />} title={`${s.title} 的操作`} className="hs-icon hs-row-hover">
                   <button onClick={() => void edit(s, { pinned: !s.pinned })}>

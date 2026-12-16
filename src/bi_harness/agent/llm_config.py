@@ -523,8 +523,15 @@ def check_effort(value):
     return value
 
 
-def _overrides():
+def _effort_settings():
     path = _provider_file().with_name("efforts.json")
+    saved = json.loads(path.read_text("utf8")) if path.is_file() else {}
+    # 3.2.8 and earlier store just an array. An empty array intentionally disables effort.
+    return {key: {"levels": value} if isinstance(value, list) else value for key, value in saved.items()}
+
+
+def _advertised_levels():
+    path = _provider_file().with_name("model_efforts.json")
     return json.loads(path.read_text("utf8")) if path.is_file() else {}
 
 
@@ -536,18 +543,7 @@ def _thinking_mode(model):
     return None
 
 
-def allowed_efforts(protocol, model, provider_id, overrides=None, advertised=None):
-    """A /models listing alone does not imply any reasoning API support."""
-    if overrides is None:
-        overrides = _overrides()
-    key = f"{protocol}:{provider_id}::{model}"
-    if key in overrides:
-        return overrides[key]
-    if advertised is None:
-        path = _provider_file().with_name("model_efforts.json")
-        advertised = json.loads(path.read_text("utf8")) if path.is_file() else {}
-    if model in advertised.get(provider_id, {}):
-        return advertised[provider_id][model]
+def _known_efforts(protocol, model):
     mid = model.lower()
     if protocol == "openai":
         if re.match(r"^gpt-5\.[2-9](?:-|$)", mid) and not re.search(r"-(chat|pro)(-|$)", mid):
@@ -563,7 +559,30 @@ def allowed_efforts(protocol, model, provider_id, overrides=None, advertised=Non
     return []
 
 
-def save_efforts(ws, ref: str, levels: list[str] | None):
+def _effort_options(protocol, model, pid, settings, advertised):
+    """Keep explicit negatives separate from aliases with no capability declaration."""
+    pref = settings.get(f"{protocol}:{pid}::{model}", {})
+    levels = advertised.get(pid, {}).get(model)
+    unverified = False
+    if levels is None:
+        levels = _known_efforts(protocol, model)
+        if not levels:
+            # These are opt-in request values, not a claim about the provider's capabilities.
+            unverified = True
+            levels = list(EFFORTS[:4] if protocol == "openai" else EFFORTS[:3])
+    manual = pref.get("levels")
+    choices = levels if manual is None else manual
+    default = pref.get("default")
+    return {
+        "automatic": levels,
+        "unverified": unverified,
+        "levels": choices,
+        "manual": manual is not None,
+        "default": default if default in choices else "default",
+    }
+
+
+def save_efforts(ws, ref: str, levels: list[str] | None, default_effort: str | None = None):
     with _registry_lock:
         parsed = model_ref(ref)
         pid, model = parsed.get("provider_id"), parsed["model"]
@@ -576,20 +595,34 @@ def save_efforts(ws, ref: str, levels: list[str] | None):
             raise HarnessError("无效的强度档位")
         protocol = provider["protocol"]
         key = f"{protocol}:{ref}"
-        overrides = _overrides()
-        if levels is None:
-            overrides.pop(key, None)
-        else:
-            overrides[key] = [level for level in EFFORTS if level in levels]
-        replace_json(_provider_file().with_name("efforts.json"), overrides)
-        return {"ref": ref, "levels": allowed_efforts(protocol, model, pid, overrides)}
+        settings = _effort_settings()
+        previous = settings.get(key, {}).get("default")
+        pref = {"default": previous if default_effort is None else check_effort(default_effort)}
+        if levels is not None:
+            pref["levels"] = [level for level in EFFORTS if level in levels]
+        settings[key] = pref
+        options = _effort_options(protocol, model, pid, settings, _advertised_levels())
+        if default_effort is not None and options["default"] != default_effort:
+            raise HarnessError("默认思考强度必须是当前模型的可用档位")
+        if options["default"] == "default":
+            pref.pop("default")
+        if not pref:
+            del settings[key]
+        replace_json(_provider_file().with_name("efforts.json"), settings)
+        return {"ref": ref, "levels": _confirmed_levels(options), "default_effort": options["default"]}
+
+
+def _confirmed_levels(options):
+    return [] if options["unverified"] and not options["manual"] else options["levels"]
 
 
 def effort_parameters(cfg, level: str):
-    """Build a protocol-specific request without assuming all compatible APIs support it."""
+    """Build a protocol-specific request only for an explicitly chosen or configured level."""
     pid = "default" if cfg.source == "env" else cfg.source
-    supported = allowed_efforts(cfg.protocol, cfg.model, pid)
-    if check_effort(level) == "default" or level not in supported:
+    options = _effort_options(cfg.protocol, cfg.model, pid, _effort_settings(), _advertised_levels())
+    if check_effort(level) == "default":
+        level = options["default"]
+    if level not in options["levels"]:
         return {}
     if cfg.protocol == "openai":
         return {"reasoning_effort": level}
@@ -718,9 +751,8 @@ def catalog(ws, *, with_capabilities=False):
 
         labels_path = _provider_file().with_name("model_names.json")
         names = json.loads(labels_path.read_text("utf8")) if labels_path.is_file() else {}
-        levels_path = _provider_file().with_name("model_efforts.json")
-        advertised = json.loads(levels_path.read_text("utf8")) if levels_path.is_file() else {}
-        overrides = _overrides()
+        advertised = _advertised_levels()
+        settings = _effort_settings()
         context_overrides = load_model_context_windows()
         capacities = advertised_windows()
         protocols = {"manual": m["protocol"], "default": status["protocol"]}
@@ -728,13 +760,13 @@ def catalog(ws, *, with_capabilities=False):
             pid = item["id"]
             item["display_names"] = names.get(pid, {})
             protocol = item["protocol"] = item.get("protocol") or protocols[pid]
-            item["efforts"] = {
-                mid: allowed_efforts(protocol, mid, pid, overrides, advertised) for mid in item["models"]
+            options = {
+                mid: _effort_options(protocol, mid, pid, settings, advertised) for mid in item["models"]
             }
-            item["effort_overrides"] = {
-                mid: overrides[f"{protocol}:{pid}::{mid}"]
-                for mid in item["models"]
-                if f"{protocol}:{pid}::{mid}" in overrides
+            item["efforts"] = {mid: _confirmed_levels(opt) for mid, opt in options.items()}
+            item["effort_overrides"] = {mid: opt["levels"] for mid, opt in options.items() if opt["manual"]}
+            item["effort_options"] = {
+                mid: {k: opt[k] for k in ("automatic", "unverified", "default")} for mid, opt in options.items()
             }
             windows = item["advertised_windows"] = capacities.get(pid, {})
             item["context_windows"] = {

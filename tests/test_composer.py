@@ -499,7 +499,11 @@ async def test_returned_reasoning_is_visible_but_not_part_of_future_prompts(isol
         if stream:
             chunks = [
                 {"reasoning_content": "检查"},
-                {"reasoning": "粒度"},
+                {"reasoning": "粒"},
+                {"reasoning": {"summary": [
+                    {"type": "summary_text", "text": "度", "signature": "opaque-marker"},
+                    {"type": "encrypted", "text": "opaque-marker"},
+                ]}},
                 {"reasoning_details": [{"type": "reasoning.encrypted", "data": "opaque-marker"}]},
                 {"reasoning_summary": "。", "reasoning_content": "duplicate", "content": "结果"},
             ]

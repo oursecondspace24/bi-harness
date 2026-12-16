@@ -595,10 +595,53 @@
   margin-bottom: 4px;
 }
 
+/* Keep confirmation controls reachable even on a short window with a long queue. */
+.cdx-queued-messages {
+  flex: none;
+  max-height: min(17vh, 132px);
+  overflow-y: auto;
+}
+.cdx-queued-messages:empty,
+.cdx-agent-panel[data-choosing='true'] > .cdx-btw-stack,
+.cdx-agent-panel[data-choosing='true'] > .cdx-goal-card {
+  display: none;
+}
+.cdx-agent-panel[data-choosing='true'] {
+  overflow-y: auto;
+}
+.cdx-agent-panel[data-choosing='true'] .cdx-queued-messages {
+  max-height: 9vh;
+}
 .cdx-live-status {
-  font-size: 11.5px;
-  color: #71717a;
-  margin-bottom: 6px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 5px 9px 9px;
+  font-size: var(--hs-sm, 12px);
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-live-status strong {
+  color: var(--ui-fg);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.cdx-live-status strong::before {
+  content: '';
+  display: inline-block;
+  height: 7px;
+  width: 7px;
+  border-radius: 50%;
+  margin-right: 7px;
+  background: var(--ui-primary);
+}
+.cdx-live-status time {
+  margin-left: auto;
+}
+.cdx-live-status[data-approval='true'] strong::before {
+  background: #db8a12;
 }
 
 .cdx-compact-divider {

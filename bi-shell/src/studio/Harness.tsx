@@ -39,6 +39,7 @@ export type Provider = {
   protocol?: 'openai' | 'anthropic';
   efforts?: Record<string, string[]>;
   effort_overrides?: Record<string, string[]>;
+  effort_options?: Record<string, { automatic: string[]; unverified: boolean; default: string }>;
   context_windows?: Record<string, number>;
   advertised_windows?: Record<string, number>;
   context_window_overrides?: Record<string, number>;
@@ -65,7 +66,9 @@ export const models = (providers: Provider[]) =>
       id: p.id + '::' + m,
       modelId: m,
       label: `${p.name} / ${p.display_names?.[m] || m}`,
-      efforts: p.efforts?.[m] || [],
+      efforts: p.effort_overrides?.[m] ?? p.effort_options?.[m]?.automatic ?? p.efforts?.[m] ?? [],
+      effortUnverified: !!p.effort_options?.[m]?.unverified && !p.effort_overrides?.[m],
+      defaultEffort: p.effort_options?.[m]?.default ?? 'default',
       contextWindow: p.context_windows?.[m] ?? 128_000,
       contextWindowConfigured: p.context_window_overrides?.[m] !== undefined,
       contextWindowAdvertised: p.advertised_windows?.[m] !== undefined,
@@ -410,7 +413,16 @@ function ProviderEditor({
   );
 }
 
-type EffortDraft = { ref: string; label: string; levels: string[]; auto: boolean };
+type EffortDraft = {
+  ref: string;
+  label: string;
+  levels: string[];
+  automatic: string[];
+  unverified: boolean;
+  auto: boolean;
+  preferred: string;
+  initial: string;
+};
 type ContextWindowDraft = {
   ref: string;
   label: string;
@@ -434,6 +446,8 @@ export function ModelCenter({
   const [changingProvider, setChangingProvider] = useState(false);
   const [editing, edit] = useState<EffortDraft>();
   const [effortError, fail] = useState('');
+  const available = editing ? (editing.auto ? editing.automatic : editing.levels) : [];
+  const preferred = editing && available.includes(editing.preferred) ? editing.preferred : 'default';
   const [saving, save] = useState(false);
   const [windowEditing, editWindow] = useState<ContextWindowDraft>();
   const [windowError, failWindow] = useState('');
@@ -466,7 +480,10 @@ export function ModelCenter({
   useEffect(() => {
     void load().catch((e) => say(String(e)));
   }, [revision]);
-  useEffect(() => () => ctrl.current?.abort(), []);
+  useEffect(() => () => {
+    loadId.current++;
+    ctrl.current?.abort();
+  }, []);
   async function reloadProviders(message: string) {
     setChangingProvider(true);
     try {
@@ -643,11 +660,16 @@ export function ModelCenter({
                   const [pid, ...parts] = m.id.split('::');
                   const found = providers.find((p) => p.id === pid);
                   const configured = found?.effort_overrides?.[parts.join('::')];
+                  const info = found?.effort_options?.[m.modelId];
                   fail('');
-                  edit({ ref: m.id, label: m.label, levels: configured ?? m.efforts, auto: configured === undefined });
+                  edit({
+                    ref: m.id, label: m.label, levels: configured ?? m.efforts, auto: configured === undefined,
+                    automatic: info?.automatic ?? m.efforts, unverified: !!info?.unverified,
+                    preferred: m.defaultEffort, initial: m.defaultEffort,
+                  });
                 }}
               >
-                思考强度
+                思考强度{m.defaultEffort !== 'default' && ` · ${levels.find(([id]) => id === m.defaultEffort)?.[1]}`}
               </button>
               <button
                 className="cdx-btn"
@@ -690,7 +712,7 @@ export function ModelCenter({
       {editing && (
         <NativeDialog
           open
-          title="可用思考强度"
+          title="模型思考强度"
           onClose={() => edit(undefined)}
           busy={saving}
           footer={
@@ -703,6 +725,7 @@ export function ModelCenter({
                   await request('/api/llm/efforts', 'POST', {
                     ref: editing.ref,
                     levels: editing.auto ? null : editing.levels,
+                    ...(editing.initial !== preferred ? { default_effort: preferred } : {}),
                   });
                   await load();
                   edit(undefined);
@@ -719,16 +742,35 @@ export function ModelCenter({
           }
         >
           <b>{editing.label}</b>
+          <label className="pref-row">
+            默认思考强度
+            <Select
+              aria-label="默认思考强度"
+              disabled={saving || !available.length}
+              value={preferred}
+              onChange={(e) => edit({ ...editing, preferred: e.target.value })}
+            >
+              <option value="default">模型默认</option>
+              {levels.filter(([id]) => available.includes(id)).map(([id, title]) => (
+                <option key={id} value={id}>{title}</option>
+              ))}
+            </Select>
+          </label>
+          <small>跟随默认值的会话从下一条消息起生效。单独设置过强度的会话保留原选择。</small>
           <label>
             <Checkbox checked={editing.auto} onChange={(e) => edit({ ...editing, auto: e.target.checked })} />{' '}
             自动识别该模型支持的档位
           </label>
+          {editing.auto && editing.unverified && (
+            <small>服务商未声明支持的档位，可以手动试选。保持模型默认时不发送强度参数。</small>
+          )}
+          {editing.auto && !available.length && <small>服务商未提供可用档位。</small>}
           <div className="ui-efforts">
             {levels.map(([id, title]) => (
               <label key={id}>
                 <Checkbox
                   disabled={editing.auto}
-                  checked={editing.levels.includes(id)}
+                  checked={available.includes(id)}
                   onChange={(e) =>
                     edit({
                       ...editing,
@@ -740,7 +782,7 @@ export function ModelCenter({
               </label>
             ))}
           </div>
-          <small>取消自动识别后，请仅勾选服务商支持的档位。全部留空表示不发送强度参数。会话仍可使用模型默认值。</small>
+          <small>取消自动识别后，请仅勾选服务商支持的档位。全部留空将停用思考强度参数。</small>
           {effortError && <p role="alert">{effortError}</p>}
         </NativeDialog>
       )}

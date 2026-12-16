@@ -13,6 +13,7 @@ import {
   IconFilePlus,
 } from '../components/Icons';
 import { AnchoredPanel, Dropdown } from '../components/ui';
+import { JobProgress, taskLabel, type Phase } from './JobProgress';
 import { ContextRing } from './ContextRing';
 import { InlineChoice, type GrillPromptView } from './InlineChoice';
 import {
@@ -24,7 +25,7 @@ import {
   type PlanData,
   type ToolRecord,
 } from './TurnActivity';
-import { ComposerPicker, modelLabel, type ModelChoice } from './ComposerPicker';
+import { ComposerPicker, effectiveEffort, modelLabel, type ModelChoice } from './ComposerPicker';
 import './composer.css';
 import { authorizePreview, runPreview, endPreview, usePreviewChat, type Attachment } from './PreviewBridge';
 
@@ -158,25 +159,29 @@ const SLASH_COMMANDS = [
   { cmd: '/models', label: '/models', desc: '打开模型与服务商设置', origin: '内置' },
   { cmd: '/tasks', label: '/tasks', desc: '查看后台任务', origin: '内置' },
 ];
-const INLINE_SLASH_COMMANDS = new Set(['/plan', '/grill-me', '/goal']);
+const LEADING_ONLY = new Set(['/btw', '/compact', '/skills', '/models', '/tasks']);
 
-function followsUriScheme(prefix: string) {
-  return /(?:^|\b)(?:https?|ftp|file|mailto):$/i.test(prefix);
+// Keep offsets identical to the textarea. Match the backend's prompt token boundaries.
+function slashProse(text: string) {
+  const literal = /(`+|~{3,})[\s\S]*?(?:\1|$)|(?:https?|ftp|file):\/\/[^\s，。；！？]+/gi;
+  return text.replace(literal, (part) => '\0'.repeat(part.length));
+}
+
+function slashInPath(prefix: string) {
+  if (/(?:^|\b)(?:https?|ftp|file|mailto|[a-z]):$/i.test(prefix)) return true;
+  return /[\p{Script=Han}。]$/u.test(prefix) && /[/\\@][^\s，。；！？]*$/u.test(prefix);
 }
 
 function slashRangeAt(input: string, cursor: number) {
   const caret = Math.max(0, Math.min(cursor, input.length));
   const before = input.slice(0, caret);
-  const match = /(^|[\s([{,，:：;；!?！？。]|\p{Script=Han})\/([a-z\d_-]*)$/iu.exec(before);
+  const match = /(^|[\s([{,，:：;；!?！？。]|\p{Script=Han})\/([\p{L}\p{N}_.-]*)$/u.exec(before);
   if (!match) return null;
   const start = caret - match[2].length - 1;
-  const prefix = input.slice(0, start);
-  if (followsUriScheme(prefix)) return null;
-  // Offer a completion directly after Chinese prose, but not mid-path or in a URL.
+  if (slashInPath(input.slice(0, start))) return null;
   const needsSpace = /[\p{Script=Han}。]/u.test(match[1]);
-  if (needsSpace && /[/\\@][^\s，。；！？]*$/u.test(prefix)) return null;
-  let end = caret;
-  while (end < input.length && /[a-z\d_-]/i.test(input[end])) end++;
+  // Keep adjacent Chinese prose when inserting in the middle of a sentence.
+  const end = caret + /^[a-z\d_.-]*/i.exec(input.slice(caret))![0].length;
   if (/[/\\]/.test(input.charAt(end))) return null;
   return { start, end, needsSpace, query: input.slice(start + 1, end).toLowerCase() };
 }
@@ -194,6 +199,7 @@ interface StreamingChatPanelProps {
   onOpenBoard?: () => void;
   onRevealPreview?: () => void;
   onCardAttached?: () => void;
+  onShowApproval?: () => void;
   onNewBoard?: () => void;
   onFirstSend?: () => Promise<string>;
   onBeforeSend?: () => Promise<void>;
@@ -256,6 +262,7 @@ export function StreamingChatPanel({
   onOpenBoard,
   onRevealPreview,
   onCardAttached,
+  onShowApproval,
   onOpenFiles,
   onFirstSend,
   onBeforeSend,
@@ -331,8 +338,12 @@ export function StreamingChatPanel({
   const [busyWithdrawals, setBusyWithdrawals] = useState(() => new Set(withdrawing));
   const [removed, setRemoved] = useState<string[]>([]);
   const needsModel = llmStatus?.configured === false && availableModels.length === 0;
-  const live = useRef({ session, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished });
-  live.current = { session, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished };
+  const planner = session?.planner || availableModels[0]?.id || '';
+  const selectedModel = availableModels.find((m) => m.id === planner);
+  // Snapshot the effective level for this request/queue entry; the session itself can keep following defaults.
+  const requestSession = session && { ...session, effort: effectiveEffort(selectedModel, session.effort) };
+  const live = useRef({ session: requestSession, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished });
+  live.current = { session: requestSession, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished };
   const { target, editor, cursor, moveCursor, key, popup, fileRefs, setFileRefs } = useMentions(
     projectId,
     input,
@@ -355,11 +366,28 @@ export function StreamingChatPanel({
     };
   }, []);
   const [streaming, setStreaming] = useState(false);
-  const [statusLine, setStatusLine] = useState<string | null>(null);
+  const [phase, setPhase] = useState<Phase | null>(null);
+  const setStatusLine = useCallback((label: string, ev?: Record<string, unknown>) => {
+    const at = typeof ev?.at === 'string' ? Date.parse(ev.at) : NaN;
+    const since = Number.isFinite(at) ? at : Date.now();
+    setPhase((prev) => {
+      const turn = Number(ev?.step) || prev?.turn || 0;
+      if (prev?.label === label && prev.turn === turn && !ev?.tool) return prev;
+      return { label, turn, since };
+    });
+  }, []);
   const [liveAssistantText, setLiveAssistantText] = useState('');
   const [liveTools, setLiveTools] = useState<ToolRecord[]>([]);
   const [reasoning, setReasoning] = useState('');
   const [choice, setChoice] = useState<ComposerChoice | null>(null);
+  const approvalId = choice?.kind === 'approval' ? choice.prompt_id : null;
+  const revealApproval = useRef(onShowApproval);
+  revealApproval.current = onShowApproval;
+  // Reveal only the final unresolved request after a replay. The user can then
+  // reopen the preview to inspect it without being sent back on every render.
+  useEffect(() => {
+    if (approvalId) revealApproval.current?.();
+  }, [approvalId]);
   // An HTTP acknowledgement can arrive after SSE has already opened the next prompt.
   const clearChoice = useCallback((id: string) => {
     setChoice((current) => (current?.prompt_id === id ? null : current));
@@ -502,8 +530,7 @@ export function StreamingChatPanel({
     if (!canvas.target && (!widgetToRestore.revision || widgetToRestore.revision === canvas.revisions[recoverable]))
       setCanvas({ target: recoverable, selected: recoverable });
   }, [recoverable, widgetToRestore, projectId, documentId, widgets]);
-  const planner = session?.planner || availableModels[0]?.id || '';
-  const contextChanges = changedContext(withdrawn, session, planner, documentId, permissionMode, target?.id);
+  const contextChanges = changedContext(withdrawn, requestSession, planner, documentId, permissionMode, target?.id);
   const changedNotice = contextChanges ? `已撤回，${contextChanges}与排队时不同。请核对后再发送。` : '';
   const clearWithdrawal = () => {
     sessionStorage.removeItem(draftKey + ':withdrawn');
@@ -514,6 +541,7 @@ export function StreamingChatPanel({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const attachedJobIdRef = useRef<string | null>(null);
+  const resumeStream = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     // An overview can reflect the model chosen for the next turn, not the
@@ -544,7 +572,7 @@ export function StreamingChatPanel({
     abortRef.current = null;
     attachedJobIdRef.current = null;
     setStreaming(false);
-    setStatusLine(null);
+    setPhase(null);
     setLiveAssistantText('');
     setLiveTools([]);
     setReasoning('');
@@ -571,9 +599,167 @@ export function StreamingChatPanel({
         setReasoning('');
         setChoice(null);
         setGoalItems(activeJob?.job_id === jobId ? activeJob.goal_checklist || [] : []);
-        setStatusLine('正在同步后台任务…');
+        setPhase({ label: '正在同步后台任务', turn: 0, since: Date.now() });
       }
 
+      const jobReplaced = () => {
+        if (ctrl.signal.aborted) return;
+        ctrl.abort();
+        endPreview(jobId);
+        ended.current = jobId;
+        attachedJobIdRef.current = null;
+        setStreaming(false);
+        setChoice(null);
+        setPhase(null);
+        setLiveAssistantText('');
+        setLiveTools([]);
+        setReasoning('');
+        setGoalItems([]);
+        live.current.onTurnFinished();
+      };
+      let lastEventAt = Date.now();
+      const accept = (ev: Record<string, unknown>) => {
+        if (ctrl.signal.aborted || ev.job_id !== jobId || Number(ev.seq) <= seq.current) return;
+        if (Number(ev.seq) !== seq.current + 1) throw Error('需要补发事件');
+        seq.current = Number(ev.seq);
+        lastEventAt = Date.now();
+        const et = String(ev.type || '');
+        if (et === 'preview_request') {
+          void runPreview(ev);
+          return;
+        }
+        if (et === 'document_created') {
+          if (ev.adopted !== false) live.current.onBoard?.(String(ev.document_id));
+          return;
+        }
+        if (
+          [
+            'tool_start',
+            'tool_result',
+            'approval_required',
+            'approval_resolved',
+            'grill_question',
+            'plan_approval',
+            'plan_card',
+            'user_prompt_resolved',
+          ].includes(et)
+        ) {
+          setLiveTools((prev) => updateTools(prev, ev));
+        }
+        if (et === 'reasoning_delta') {
+          const text = typeof ev.delta === 'string' ? ev.delta : '';
+          setReasoning((prev) => prev + text);
+          if (text) setStatusLine('正在接收思考摘要', ev);
+        } else if (et === 'status') {
+          setStatusLine(ev.phase === 'model' ? '等待模型响应' : String(ev.message || '正在处理'), ev);
+        } else if (et === 'effort_fallback') {
+          setCompactNotice(String(ev.message));
+        } else if (et === 'context_usage' && ev.usage) {
+          setLiveUsage(ev.usage as ContextUsage);
+        } else if (et === 'context_compacted') {
+          setCompactNotice(`已自动压缩上下文：归档 ${ev.archived_count} 条早期消息，节省 ${ev.saved_pct}% token`);
+        } else if (et === 'assistant_delta') {
+          setStatusLine('正在生成回复', ev);
+          setLiveAssistantText((prev) => prev + String(ev.delta || ''));
+        } else if (et === 'tool_start') {
+          setStatusLine(taskLabel(String(ev.tool || '')), ev);
+        } else if (et === 'approval_required') {
+          const apr = ev.approval as ApprovalRequestView;
+          setChoice({
+            kind: 'approval',
+            prompt_id: apr.approval_id,
+            question: apr.summary,
+            options: [],
+            request: apr,
+          });
+          setStatusLine('等待授权，请在 5 分钟内确认', ev);
+        } else if (et === 'approval_resolved') {
+          clearChoice(String(ev.approval_id));
+          setStatusLine(
+            ev.decision === 'timeout' ? '授权已超时' : ev.decision === 'reject' ? '已拒绝操作' : '已授权，正在执行',
+            ev,
+          );
+        } else if (et === 'grill_question') {
+          setChoice({
+            kind: 'grill',
+            prompt_id: String(ev.prompt_id || ''),
+            question: String(ev.question || ''),
+            options: Array.isArray(ev.options) ? ev.options.map(String) : [],
+            allow_multi: Boolean(ev.allow_multi),
+            context_note: String(ev.context_note || ''),
+          });
+          setStatusLine('等待你的回答', ev);
+        } else if (et === 'plan_approval' || et === 'plan_card') {
+          const plan = planFromEvent(ev);
+          setChoice({ kind: 'plan', prompt_id: String(ev.prompt_id), question: plan.title, options: [], plan });
+          setStatusLine('等待确认实施计划', ev);
+        } else if (et === 'user_prompt_resolved') {
+          clearChoice(String(ev.prompt_id));
+          setStatusLine('收到回复，继续执行…');
+        } else if (et === 'steering_applied') {
+          setStatusLine('已应用补充要求，继续执行…');
+        } else if (et === 'steering_deferred') {
+          setStatusLine('补充要求已保存到会话，将在下一次发送时带上。');
+        } else if (et === 'goal_checklist') {
+          if (Array.isArray(ev.items)) setGoalItems(ev.items);
+        } else if (et === 'tool_result') {
+          setStatusLine('正在处理执行结果', ev);
+        } else if (et === 'canvas_refresh') {
+          const targets = (ev.targets as string[]) || [];
+          const toolName = String(ev.tool || '');
+          setLiveCanvasBadge(`已实时同步：${targets.join(' / ')} (${toolName})`);
+          onLiveCanvasRefresh(targets, toolName);
+        } else if (et === 'done' || et === 'cancelled') {
+          ctrl.abort();
+          endPreview(jobId);
+          setPhase(null);
+          ended.current = jobId;
+          setStreaming(false);
+          setChoice(null);
+          setLiveAssistantText(String(ev.assistant_message || ''));
+          setLiveTools(Array.isArray(ev.tool_calls) ? ev.tool_calls : []);
+          attachedJobIdRef.current = null;
+          live.current.onTurnFinished();
+          return;
+        }
+      };
+
+      // A buffered stream can remain open indefinitely while the server waits for
+      // approval. Read the same event log by cursor without re-issuing a tool.
+      const scope = new URLSearchParams({ session_id: streamSid, job_id: jobId });
+      const eventsPath = `${path(pid)}/agent/events?${scope}`;
+      let catchingUp = false;
+      const catchUp = async () => {
+        if (catchingUp || ctrl.signal.aborted) return;
+        catchingUp = true;
+        try {
+          while (!ctrl.signal.aborted) {
+            const after = seq.current;
+            const resp = await apiFetch(`${eventsPath}&after_seq=${after}`, { signal: ctrl.signal });
+            if (resp.status === 409) return jobReplaced();
+            if (!resp.ok) return;
+            const batch = await resp.json();
+            for (const ev of batch.events) accept(ev);
+            if (!batch.more || seq.current === after) break;
+          }
+        } catch {
+          // The main stream and the next idle check can still make progress.
+        } finally {
+          catchingUp = false;
+        }
+      };
+      const timer = window.setInterval(() => {
+        if (Date.now() - lastEventAt >= 1800) void catchUp();
+      }, 2000);
+      const resume = () => void catchUp();
+      resumeStream.current = resume;
+      window.addEventListener('focus', resume);
+      const stopWatching = () => {
+        if (resumeStream.current === resume) resumeStream.current = null;
+        window.clearInterval(timer);
+        window.removeEventListener('focus', resume);
+      };
+      ctrl.signal.addEventListener('abort', stopWatching, { once: true });
       try {
         const resp = await apiFetch(
           `/api/projects/${encodeURIComponent(pid)}/agent/stream?session_id=${encodeURIComponent(streamSid)}&after_seq=${seq.current}&job_id=${encodeURIComponent(jobId)}`,
@@ -583,19 +769,7 @@ export function StreamingChatPanel({
           },
         );
         if (ctrl.signal.aborted) return;
-        if (resp.status === 409) {
-          endPreview(jobId);
-          ended.current = jobId;
-          setStreaming(false);
-          setChoice(null);
-          setStatusLine(null);
-          setLiveAssistantText('');
-          setLiveTools([]);
-          setReasoning('');
-          setGoalItems([]);
-          live.current.onTurnFinished();
-          return;
-        }
+        if (resp.status === 409) return jobReplaced();
         if (!resp.ok || !resp.body) {
           throw new Error(`HTTP ${resp.status}`);
         }
@@ -622,110 +796,19 @@ export function StreamingChatPanel({
             } catch {
               continue;
             }
-            if (ctrl.signal.aborted || ev.job_id !== jobId || Number(ev.seq) <= seq.current) continue;
-            if (Number(ev.seq) !== seq.current + 1) throw Error('需要补发事件');
-            seq.current = Number(ev.seq);
-            const et = String(ev.type || '');
-            if (et === 'preview_request') {
-              void runPreview(ev);
-              continue;
-            }
-            if (et === 'document_created') {
-              if (ev.adopted !== false) live.current.onBoard?.(String(ev.document_id));
-              continue;
-            }
-            if (
-              [
-                'tool_start',
-                'tool_result',
-                'approval_required',
-                'approval_resolved',
-                'grill_question',
-                'plan_approval',
-                'plan_card',
-                'user_prompt_resolved',
-              ].includes(et)
-            ) {
-              setLiveTools((prev) => updateTools(prev, ev));
-            }
-            if (et === 'reasoning_delta') {
-              const text = typeof ev.delta === 'string' ? ev.delta : '';
-              setReasoning((prev) => prev + text);
-            } else if (et === 'status') {
-              setStatusLine(String(ev.message || ''));
-            } else if (et === 'effort_fallback') {
-              setCompactNotice(String(ev.message));
-            } else if (et === 'context_usage' && ev.usage) {
-              setLiveUsage(ev.usage as ContextUsage);
-            } else if (et === 'context_compacted') {
-              setCompactNotice(`已自动压缩上下文：归档 ${ev.archived_count} 条早期消息，节省 ${ev.saved_pct}% token`);
-            } else if (et === 'assistant_delta') {
-              setLiveAssistantText((prev) => prev + String(ev.delta || ''));
-            } else if (et === 'tool_start') {
-              if (ev.tool === 'terminal_run') setStatusLine('准备执行命令…');
-            } else if (et === 'approval_required') {
-              const apr = ev.approval as ApprovalRequestView;
-              setChoice({
-                kind: 'approval',
-                prompt_id: apr.approval_id,
-                question: apr.summary,
-                options: [],
-                request: apr,
-              });
-              setStatusLine('等待你的审批…');
-            } else if (et === 'approval_resolved') {
-              clearChoice(String(ev.approval_id));
-              setStatusLine(ev.decision === 'reject' ? '已拒绝操作。' : '审批完成，继续执行…');
-            } else if (et === 'grill_question') {
-              setChoice({
-                kind: 'grill',
-                prompt_id: String(ev.prompt_id || ''),
-                question: String(ev.question || ''),
-                options: Array.isArray(ev.options) ? ev.options.map(String) : [],
-                allow_multi: Boolean(ev.allow_multi),
-                context_note: String(ev.context_note || ''),
-              });
-              setStatusLine('等待你的回答…');
-            } else if (et === 'plan_approval' || et === 'plan_card') {
-              const plan = planFromEvent(ev);
-              setChoice({ kind: 'plan', prompt_id: String(ev.prompt_id), question: plan.title, options: [], plan });
-              setStatusLine('等待确认实施计划…');
-            } else if (et === 'user_prompt_resolved') {
-              clearChoice(String(ev.prompt_id));
-              setStatusLine('收到回复，继续执行…');
-            } else if (et === 'steering_applied') {
-              setStatusLine('已应用补充要求，继续执行…');
-            } else if (et === 'steering_deferred') {
-              setStatusLine('补充要求已保存到会话，将在下一次发送时带上。');
-            } else if (et === 'goal_checklist') {
-              if (Array.isArray(ev.items)) setGoalItems(ev.items);
-            } else if (et === 'tool_result') {
-              setStatusLine(null);
-            } else if (et === 'canvas_refresh') {
-              const targets = (ev.targets as string[]) || [];
-              const toolName = String(ev.tool || '');
-              setLiveCanvasBadge(`已实时同步：${targets.join(' / ')} (${toolName})`);
-              onLiveCanvasRefresh(targets, toolName);
-            } else if (et === 'done' || et === 'cancelled') {
-              endPreview(jobId);
-              setStatusLine(null);
-              ended.current = jobId;
-              setStreaming(false);
-              setChoice(null);
-              setLiveAssistantText(String(ev.assistant_message || ''));
-              setLiveTools(Array.isArray(ev.tool_calls) ? ev.tool_calls : []);
-              attachedJobIdRef.current = null;
-              live.current.onTurnFinished();
-              return;
-            }
+            accept(ev);
+            if (ctrl.signal.aborted) return;
           }
         }
-      } catch (e) {
+      } catch {
         if (ctrl.signal.aborted) return;
       } finally {
+        if (!ctrl.signal.aborted) await catchUp();
+        stopWatching();
         if (abortRef.current === ctrl) {
           attachedJobIdRef.current = null;
           if (!ctrl.signal.aborted && ended.current !== jobId) {
+            ctrl.abort();
             setStatusLine('连接中断，正在续传…');
             retry.current = window.setTimeout(() => {
               if (alive.current) reconnect((i) => i + 1);
@@ -734,7 +817,7 @@ export function StreamingChatPanel({
         }
       }
     },
-    [activeJob, clearChoice, onLiveCanvasRefresh, sid],
+    [activeJob, clearChoice, onLiveCanvasRefresh, setStatusLine, sid],
   );
 
   // Auto re-attach if switching back to a workbench with a running background job!
@@ -745,6 +828,10 @@ export function StreamingChatPanel({
       (activeJob.session_id || 'default') === sid &&
       (activeJob.status === 'running' || activeJob.status === 'waiting_approval' || activeJob.status === 'waiting_user')
     ) {
+      // The first stream request already replays pending prompts. Probe immediately only
+      // when a later status notification reports an approval on an existing connection.
+      if (activeJob.status === 'waiting_approval' && attachedJobIdRef.current === activeJob.job_id)
+        resumeStream.current?.();
       void attachToJobStream(projectId, activeJob.job_id);
     }
     if (
@@ -764,12 +851,13 @@ export function StreamingChatPanel({
         desc: s.title || s.description || '技能',
         origin: s.scope === 'builtin' ? '内置' : '本地',
       }))
-      .filter((s) => !SLASH_COMMANDS.some((c) => c.cmd === s.cmd));
+      .filter((s) => !SLASH_COMMANDS.some((c) => c.cmd === s.cmd.toLowerCase()));
     return [...SLASH_COMMANDS, ...extras];
   }, [skills]);
-  const slashRange = slashRangeAt(input, cursor);
+  const prose = useMemo(() => slashProse(input), [input]);
+  const slashRange = slashRangeAt(prose, cursor);
   const inlineSlashChoices = useMemo(
-    () => slashChoices.filter((choice) => INLINE_SLASH_COMMANDS.has(choice.cmd)),
+    () => slashChoices.filter((choice) => !LEADING_ONLY.has(choice.cmd)),
     [slashChoices],
   );
   const slashAtPromptStart = !!slashRange && !input.slice(0, slashRange.start).trim();
@@ -790,28 +878,27 @@ export function StreamingChatPanel({
     () => new Set(slashChoices.map((choice) => choice.cmd.toLowerCase())),
     [slashChoices],
   );
-  const isSlashCommandAllowedAt = useCallback(
-    (cmd: string, start: number) => {
-      const normalized = cmd.toLowerCase();
-      if (!knownSlashCommands.has(normalized) || followsUriScheme(input.slice(0, start))) return false;
-      if (INLINE_SLASH_COMMANDS.has(normalized)) return true;
-      return !input.slice(0, start).trim();
-    },
-    [input, knownSlashCommands],
-  );
   const commandTokens = useMemo(() => {
     const tokens: Array<{ cmd: string; start: number }> = [];
-    const pattern = /(^|[\s([{,，:：;；!?！？])(\/[a-z\d_-]+)(?=$|[\s)\]},.!?:;，：；！？])/gi;
-    for (const match of input.matchAll(pattern)) {
+    const pattern = /(^|[\s([{,，:：;；!?！？。]|\p{Script=Han})(\/[\p{L}\p{N}_.-]+)(?<!\.)(?=$|[\s)\]},!?:;，：；！？。]|\.(?![\p{L}\p{N}_.-]))/gu;
+    for (const match of prose.matchAll(pattern)) {
       const cmd = match[2].toLowerCase();
+      if (!knownSlashCommands.has(cmd)) continue;
       const start = match.index! + match[1].length;
-      if (isSlashCommandAllowedAt(cmd, start)) tokens.push({ cmd: match[2], start });
+      const prefix = prose.slice(0, start);
+      if (slashInPath(prefix) || (LEADING_ONLY.has(cmd) && prefix.trim())) continue;
+      tokens.push({ cmd: match[2], start });
     }
     return tokens;
-  }, [input, isSlashCommandAllowedAt]);
+  }, [prose, knownSlashCommands]);
+  const activeSlash = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (slashMenuOpen) activeSlash.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [slashMenuOpen, slashIdx]);
   function chooseSlashCommand(cmd: string) {
     if (!slashRange) return;
-    const insertion = (slashRange.needsSpace ? ' ' : '') + cmd + ' ';
+    const punctuation = /[)\]},.!?:;，：；！？。]/.test(input.charAt(slashRange.end));
+    const insertion = (slashRange.needsSpace ? ' ' : '') + cmd + (punctuation ? '' : ' ');
     const next = input.slice(0, slashRange.start) + insertion + input.slice(slashRange.end);
     const caret = slashRange.start + insertion.length;
     setInput(next);
@@ -830,11 +917,9 @@ export function StreamingChatPanel({
     if (caret !== textarea.selectionEnd) return false;
     const hasTrailingSpace = input[caret - 1] === ' ';
     const tokenEnd = hasTrailingSpace ? caret - 1 : caret;
-    const before = input.slice(0, tokenEnd);
-    const match = /(^|[\s([{,，:：;；!?！？])(\/[a-z\d_-]+)$/i.exec(before);
-    if (!match) return false;
-    const start = tokenEnd - match[2].length;
-    if (!isSlashCommandAllowedAt(match[2], start)) return false;
+    const token = commandTokens.find(({ cmd, start }) => start + cmd.length === tokenEnd);
+    if (!token) return false;
+    const { start } = token;
     const next = input.slice(0, start) + input.slice(caret);
     setInput(next);
     moveCursor(start);
@@ -1046,8 +1131,8 @@ export function StreamingChatPanel({
         setCompactNotice('引导当前任务暂不支持图片附件，请移除图片后再引导。');
         return;
       }
-      const modeToken = commandTokens.find(({ cmd }) => INLINE_SLASH_COMMANDS.has(cmd.toLowerCase()));
-      const needsIsolatedTurn = !!target || fileRefs.length > 0 || !!modeToken;
+      const turnToken = commandTokens.find(({ cmd }) => !LEADING_ONLY.has(cmd.toLowerCase()));
+      const needsIsolatedTurn = !!target || fileRefs.length > 0 || !!turnToken;
       const deliveryMode = requestedMode === 'steer' && needsIsolatedTurn ? 'queue' : requestedMode;
       if (deliveryMode === 'queue' && attachedImageIds.length) {
         setCompactNotice('排队暂不支持图片附件，请移除图片后再发送。');
@@ -1080,8 +1165,8 @@ export function StreamingChatPanel({
           setCompactNotice(
             requestedMode === 'queue'
               ? '已加入队列。'
-              : modeToken
-                ? `包含 ${modeToken.cmd} 指令，已加入队列；该指令会作为独立任务执行。`
+              : turnToken
+                ? `包含 ${turnToken.cmd} 指令，已加入队列；该指令会作为独立任务执行。`
                 : '包含卡片或文件引用，已加入队列；引用内容会在当前任务结束后发送。',
           );
           onTurnFinished();
@@ -1231,7 +1316,7 @@ export function StreamingChatPanel({
   }, [savedTurn, streaming]);
 
   return (
-    <div className="cdx-agent-panel" aria-label="会话与任务">
+    <div className="cdx-agent-panel" data-choosing={!!choice} aria-label="会话与任务">
       {liveCanvasBadge && <div className="cdx-sync-banner">{liveCanvasBadge}</div>}
       {compactNotice && (
         <div className="cdx-sync-banner" style={{ justifyContent: 'space-between' }}>
@@ -1358,8 +1443,6 @@ export function StreamingChatPanel({
         {/* Active Live Streaming Turn */}
         {showLiveTurn && (
           <div className="cdx-msg cdx-msg-assistant cdx-msg-live">
-            {statusLine && <div className="cdx-live-status">{statusLine}</div>}
-
             {reasoning && <Reasoning text={reasoning} live={streaming} />}
             {liveTools.length > 0 && <ToolFeed tools={liveTools} live={streaming} />}
             <div className="cdx-msg-body">{liveAssistantText}</div>
@@ -1367,31 +1450,37 @@ export function StreamingChatPanel({
         )}
       </div>
 
+      {streaming && !savedTurn && phase && (
+        <JobProgress phase={phase} tools={liveTools} approval={choice?.kind === 'approval'} />
+      )}
+
       {/* Pending messages are withdrawable until dispatched. */}
-      {queued
-        .filter((q) => !removed.includes(q.id))
-        .map((q) => (
-          <div key={q.id} className="hs-row hs-queue">
-            <span>
-              {q.paused ? '已暂停' : '排队'} · {q.message}
-            </span>
-            <button
-              type="button"
-              disabled={busyQueueActions.has(q.id) || busyWithdrawals.has(draftKey + ':' + q.id)}
-              onClick={() => void sendQueuedNow(q)}
-              title="当前任务结束后优先发送；会话空闲时立即启动"
-            >
-              {busyQueueActions.has(q.id) ? '发送中…' : '直接发送'}
-            </button>
-            <button
-              type="button"
-              disabled={busyWithdrawals.has(draftKey + ':' + q.id) || busyQueueActions.has(q.id)}
-              onClick={() => void withdraw(q)}
-            >
-              {busyWithdrawals.has(draftKey + ':' + q.id) ? '撤回中…' : '撤回'}
-            </button>
-          </div>
-        ))}
+      <div className="cdx-queued-messages">
+        {queued
+          .filter((q) => !removed.includes(q.id))
+          .map((q) => (
+            <div key={q.id} className="hs-row hs-queue">
+              <span>
+                {q.paused ? '已暂停' : '排队'} · {q.message}
+              </span>
+              <button
+                type="button"
+                disabled={busyQueueActions.has(q.id) || busyWithdrawals.has(draftKey + ':' + q.id)}
+                onClick={() => void sendQueuedNow(q)}
+                title="当前任务结束后优先发送；会话空闲时立即启动"
+              >
+                {busyQueueActions.has(q.id) ? '发送中…' : '直接发送'}
+              </button>
+              <button
+                type="button"
+                disabled={busyWithdrawals.has(draftKey + ':' + q.id) || busyQueueActions.has(q.id)}
+                onClick={() => void withdraw(q)}
+              >
+                {busyWithdrawals.has(draftKey + ':' + q.id) ? '撤回中…' : '撤回'}
+              </button>
+            </div>
+          ))}
+      </div>
       {changedNotice && (
         <div role="status" className="cdx-sync-banner">
           <span>
@@ -1422,6 +1511,7 @@ export function StreamingChatPanel({
             {slashSuggestions.map((item, idx) => (
               <button
                 key={item.cmd}
+                ref={idx === slashIdx ? activeSlash : undefined}
                 type="button"
                 className={`cdx-slash-item ${idx === slashIdx ? 'active' : ''}`}
                 onMouseDown={(event) => event.preventDefault()}
@@ -1693,7 +1783,7 @@ export function StreamingChatPanel({
                 <div className="cdx-composer-right">
                   <ContextRing
                     usage={liveUsage}
-                    model={streaming ? undefined : availableModels.find((m) => m.id === planner)}
+                    model={streaming ? undefined : selectedModel}
                     busy={streaming || compacting}
                     onCompactClick={() => void handleCompact('')}
                   />

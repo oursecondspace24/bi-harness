@@ -448,6 +448,11 @@
   container: chat / inline-size;
   background: var(--surface);
 }
+.hs-session .hs-pending-action {
+  flex: none;
+  font-size: var(--hs-sm);
+  color: var(--ui-primary);
+}
 .hs-chat > .agent-host {
   overflow: hidden;
 }

@@ -1,7 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { Session } from './Harness';
 
-export type ModelChoice = { id: string; label: string; efforts?: string[] };
+export type ModelChoice = {
+  id: string;
+  label: string;
+  efforts?: string[];
+  effortUnverified?: boolean;
+  defaultEffort?: string;
+};
 const labels: Record<string, string> = {
   default: '默认',
   low: '低',
@@ -11,6 +17,11 @@ const labels: Record<string, string> = {
   max: '最高',
 };
 const supported = (model?: ModelChoice) => ['default', ...(model?.efforts || [])];
+
+export function effectiveEffort(model: ModelChoice | undefined, requested = 'default') {
+  if (!model || model.efforts === undefined) return requested;
+  return model.efforts.includes(requested) ? requested : model.defaultEffort || 'default';
+}
 
 export function modelLabel(choice?: ModelChoice, ref = '') {
   if (!choice) return ref ? `${ref.split('::').at(-1)} · 不可用` : '配置模型';
@@ -32,6 +43,10 @@ export function ComposerPicker({
   settings: () => void;
 }) {
   const [open, toggle] = useState(false);
+  const [quick, showQuick] = useState(false);
+  const quickButton = useRef<HTMLButtonElement>(null);
+  const quickList = useRef<HTMLDivElement>(null);
+  const description = useId();
   const [effortOpen, setEffortOpen] = useState(false);
   const [q, search] = useState('');
   const wrap = useRef<HTMLDivElement>(null);
@@ -40,13 +55,16 @@ export function ComposerPicker({
   const main = session?.planner || models[0]?.id || '';
   const model = models.find((m) => m.id === main);
   const level = session?.effort && supported(model).includes(session.effort) ? session.effort : 'default';
+  const preferred = model?.defaultEffort || 'default';
+  const effective = effectiveEffort(model, level);
   const items = models.filter((m) => (m.label + ' ' + m.id).toLowerCase().includes(q.trim().toLowerCase()));
   const close = useCallback(() => {
     toggle(false);
+    showQuick(false);
     setEffortOpen(false);
   }, []);
   useEffect(() => {
-    if (!open) return;
+    if (!open && !quick) return;
     function dismiss(e: Event) {
       if (!wrap.current?.contains(e.target as Node)) close();
     }
@@ -56,20 +74,74 @@ export function ComposerPicker({
       document.removeEventListener('pointerdown', dismiss, true);
       document.removeEventListener('focusin', dismiss, true);
     };
-  }, [open, close]);
+  }, [open, quick, close]);
   useEffect(() => {
     if (open) options.current?.querySelector('[aria-pressed=true]')?.scrollIntoView?.({ block: 'nearest' });
   }, [open]);
+  useEffect(() => {
+    if (quick) quickList.current?.querySelector<HTMLElement>('[aria-checked=true], button:only-of-type')?.focus();
+  }, [quick]);
+  const effortOptions = (
+    <div
+      className="bih-effort-options"
+      role="menu"
+      aria-label="选择思考强度"
+      onKeyDown={(e) => {
+        if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
+        const buttons = Array.from(e.currentTarget.querySelectorAll('button'));
+        const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        e.preventDefault();
+        buttons[(i + buttons.length + (e.key === 'ArrowUp' ? -1 : 1)) % buttons.length]?.focus();
+      }}
+    >
+      {model?.effortUnverified && <small>服务商未声明档位。可手动试选，接口拒绝时会提示。</small>}
+      {model?.efforts?.length ? (
+        supported(model).map((effort) => (
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={level === effort}
+            key={effort}
+            onClick={() => {
+              patch({ effort });
+              if (quick) {
+                close();
+                quickButton.current?.focus();
+              }
+            }}
+          >
+            <span>
+              {effort === 'default' && preferred !== 'default' ? `跟随设置 · ${labels[preferred]}` : labels[effort]}
+            </span>
+            {level === effort && <span aria-hidden="true">✓</span>}
+          </button>
+        ))
+      ) : (
+        <>
+          <small>该模型没有可用档位。将使用模型默认值。</small>
+          <button
+            type="button"
+            onClick={() => {
+              close();
+              settings();
+            }}
+          >
+            配置该模型的可用档位
+          </button>
+        </>
+      )}
+    </div>
+  );
   return (
     <div
       className="bih-model-wrap"
       ref={wrap}
       onKeyDown={(e) => {
-        if (open && e.key === 'Escape') {
+        if ((open || quick) && e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
           close();
-          trigger.current?.focus();
+          (quick ? quickButton : trigger).current?.focus();
         }
       }}
     >
@@ -78,6 +150,7 @@ export function ComposerPicker({
         className="bih-model-trigger"
         ref={trigger}
         aria-label="切换模型与思考强度"
+        aria-describedby={model ? description : undefined}
         aria-haspopup="dialog"
         aria-expanded={open}
         title={modelLabel(model, main)}
@@ -90,16 +163,55 @@ export function ComposerPicker({
             close();
             return;
           }
+          showQuick(false);
           search('');
           toggle(true);
         }}
       >
         <span>{modelLabel(model, main)}</span>
-        {model && <small>{labels[level]}</small>}
+        {model && (
+          <small className="sr-only" id={description}>
+            当前思考强度为{labels[effective]}
+          </small>
+        )}
         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       </button>
+      {model && (
+        <button
+          type="button"
+          ref={quickButton}
+          className="bih-effort-quick"
+          title="切换思考强度"
+          aria-label={`切换思考强度，当前${labels[effective]}`}
+          aria-expanded={quick}
+          aria-haspopup="menu"
+          onClick={() => {
+            toggle(false);
+            setEffortOpen(false);
+            showQuick(!quick);
+          }}
+        >
+          <span>思考 ·</span>
+          {labels[effective]}
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="m4 6 4 4 4-4"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </button>
+      )}
+      {quick && model && (
+        <div ref={quickList} className="bih-model-menu bih-effort-popup">
+          <strong>思考强度</strong>
+          {effortOptions}
+        </div>
+      )}
       {open && (
         <div className="bih-model-menu" role="dialog" aria-label="模型与思考强度">
           <div className="bih-effort-menu">
@@ -112,7 +224,7 @@ export function ComposerPicker({
             >
               <span>
                 <b>思考强度</b>
-                <small>{supported(model).length > 1 ? labels[level] : '模型默认'}</small>
+                <small>{supported(model).length > 1 ? labels[effective] : '模型默认'}</small>
               </span>
               <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path
@@ -124,38 +236,7 @@ export function ComposerPicker({
                 />
               </svg>
             </button>
-            {effortOpen && (
-              <div className="bih-effort-options" role="menu" aria-label="选择思考强度">
-                {supported(model).length > 1 ? (
-                  supported(model).map((effort) => (
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={level === effort}
-                      key={effort}
-                      onClick={() => patch({ effort })}
-                    >
-                      <span>{labels[effort]}</span>
-                      {level === effort && <span aria-hidden="true">✓</span>}
-                    </button>
-                  ))
-                ) : (
-                  <>
-                    <small>该模型当前未识别到可调档位。</small>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEffortOpen(false);
-                        toggle(false);
-                        settings();
-                      }}
-                    >
-                      配置该模型的可用档位
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
+            {effortOpen && effortOptions}
           </div>
           <div className="bih-model-menu-heading">
             <b>当前模型 · {models.length}</b>

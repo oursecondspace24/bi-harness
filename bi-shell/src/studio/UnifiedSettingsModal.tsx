@@ -14,7 +14,7 @@ import { Radio, Select, Slider, Switch } from '../components/ui';
 import { confirmAction, isTauriRuntime, openFolderDialogNative } from '../platform/bridge';
 import type { PublicLLMStatus, UIStateConfig } from '../types';
 import { version } from '../../package.json';
-import { modes, UpdatePanel, type Mode } from './Harness';
+import { modes, UpdatePanel, type Mode, type Provider } from './Harness';
 import { request } from './canvasStore';
 import { SettingsSkills } from './SettingsSkills';
 import { SettingsModels } from './SettingsModels';
@@ -39,6 +39,7 @@ interface Props {
   llmStatus: PublicLLMStatus | null;
   onClose: () => void;
   onLlmSaved: (next: PublicLLMStatus) => void;
+  onProvidersLoaded?: (providers: Provider[]) => void;
   layout: UIStateConfig;
   updateLayout: (patch: Partial<UIStateConfig>) => void;
   onGlobalSaved?: () => void;
@@ -206,6 +207,7 @@ function SettingsPage({
   llmStatus,
   onClose,
   onLlmSaved,
+  onProvidersLoaded,
   onGlobalSaved,
   layout,
   updateLayout,
@@ -358,7 +360,9 @@ function SettingsPage({
             </div>
           )}
           {section === 'layout' && <AppearancePage layout={layout} updateLayout={updateLayout} />}
-          {section === 'llm' && <SettingsModels llmStatus={llmStatus} onLlmSaved={onLlmSaved} />}
+          {section === 'llm' && (
+            <SettingsModels llmStatus={llmStatus} onLlmSaved={onLlmSaved} onProvidersLoaded={onProvidersLoaded} />
+          )}
           {section === 'skills' && <SettingsSkills key={projectId} projectId={projectId} onSaved={onGlobalSaved} />}
           {settings && section === 'general' && (
             <>

@@ -116,14 +116,14 @@ def exercise_queue(browser, editor):
 
 
 @contextmanager
-def studio_browser(ws, root, *, permission):
+def studio_browser(ws, root, *, permission, model="mock"):
     from websockets.sync.client import connect
 
     llm_config.save_provider(
         {
             "name": "Offline test",
             "protocol": "openai",
-            "model": "mock",
+            "model": model,
             "api_key": "synthetic",
             "base_url": "http://127.0.0.1:1/v1",
         }
@@ -188,6 +188,91 @@ def tool_step(index, calls):
             for i, (name, args) in enumerate(calls)
         ],
     }
+
+
+def test_inline_skill_with_stalled_sql_approval(isolated_workspace, tmp_path, monkeypatch):
+    """Hold SSE before approval, including after navigation. Only the independent replay can unblock it."""
+    from bi_harness.agent.job_manager import AgentJobManager
+    from bi_harness.skills.manager import SkillManager
+
+    root = tmp_path / "approval"
+    root.mkdir()
+    project = isolated_workspace.open_folder(root, initialize=True)
+    gap = SkillManager(isolated_workspace, project).load_skill("gap")["skill_md"]
+    sql = "SELECT 42 AS gap"
+    calls, sent = [], []
+    preview_ready = threading.Event()
+    release = threading.Event()
+    subscribe, execute = AgentJobManager.subscribe, runner._execute_tool_async
+
+    async def buffered(self, *args, **kwargs):
+        async for event in subscribe(self, *args, **kwargs):
+            if event["type"] == "approval_required":
+                while not release.is_set():
+                    await asyncio.sleep(0.05)
+            yield event
+
+    async def track(ws, p, name, args):
+        calls.append(name)
+        if name == "sql_run":
+            release.set()
+        return await execute(ws, p, name, args)
+
+    async def respond(_client, _url, _headers, payload):
+        sent.append(payload)
+        if len(sent) == 1:
+            while not preview_ready.is_set():
+                await asyncio.sleep(0.05)
+            yield tool_step(1, [("skill_load", {"skill_name": "gap"}), ("sql_run", {"sql": sql})])
+        else:
+            yield {"kind": "text_delta", "delta": "已核对渠道。"}
+            yield {"kind": "step_complete", "tool_calls": []}
+
+    monkeypatch.setattr(AgentJobManager, "subscribe", buffered)
+    monkeypatch.setattr(runner, "_stream_openai_step", respond)
+    monkeypatch.setattr(runner, "_execute_tool_async", track)
+    with studio_browser(isolated_workspace, root, permission="strict", model="gpt-6.3-astra-baidu-oneapi") as browser:
+        editor = "document.querySelector('textarea.cdx-composer-input')"
+        card = "document.querySelector('.cdx-composer-box .bih-inline-choice')"
+        statement = """document.querySelector('[data-tool="sql_run"] .bih-command code')"""
+        try:
+            browser.click("""document.querySelector('button[title="切换思考强度"]')""")
+            browser.click("""[...document.querySelectorAll('[role="menuitemradio"]')].find(b=>b.innerText.trim()==='高')""")
+            browser.click(editor)
+            browser.call("Input.insertText", text="核对销售渠道与 CRM 的差异 /ga")
+            browser.click("[...document.querySelectorAll('.cdx-slash-item')].find(b=>b.innerText.includes('/gap'))")
+            browser.wait(f"{editor}.value.trim().endsWith('/gap')")
+            browser.key("Enter")
+            browser.click("""document.querySelector('.hs-chat-head button[title="展开预览"]')""")
+            browser.call("Emulation.setDeviceMetricsOverride", width=620, height=610, deviceScaleFactor=1, mobile=False)
+            browser.wait("document.querySelector('.hs-chat').hidden")
+            preview_ready.set()
+            browser.wait(f"{card}?.querySelector('pre')?.textContent === '{sql}'")
+            browser.wait(f"{card}.getBoundingClientRect().height > 0 && document.querySelector('.hs-preview').hidden")
+            browser.wait(f"{card}.querySelector('.bih-choice-actions').getBoundingClientRect().bottom <= innerHeight")
+            browser.call("Emulation.clearDeviceMetricsOverride")
+            assert sent[0]["reasoning_effort"] == "high" and gap in sent[0]["messages"][0]["content"]
+            assert calls == ["skill_load"]
+            assert browser.js(f"{statement}.textContent") == sql
+            assert browser.js("""document.querySelector('[data-tool="skill_load"] .bih-command').innerText""") == "gap"
+            assert "等待授权" in browser.js("document.querySelector('.cdx-live-status').innerText")
+            assert not browser.js("!!document.querySelector('.bih-reasoning')")
+            browser.button("新聊天")
+            browser.wait(f"{editor} && !{card}")
+            browser.click("document.querySelector('.hs-session .hs-row-main')")
+            browser.wait(f"{card}?.querySelector('pre')?.textContent === '{sql}'")
+            assert not browser.js(f"!!{card}.querySelector('input:checked')")
+            assert calls == ["skill_load"]
+            browser.choose("允许一次")
+            browser.button("确认选择")
+            browser.wait("document.querySelector('.cdx-msg-assistant:not(.cdx-msg-live)')?.innerText.includes('已核对渠道。')")
+            assert calls == ["skill_load", "sql_run"]
+            assert browser.js(f"{statement}.textContent") == sql
+            assert browser.js("""document.querySelectorAll('[data-tool="sql_run"]').length""") == 1
+            assert "返回 1 行" in browser.js("""document.querySelector('[data-tool="sql_run"]').innerText""")
+        finally:
+            preview_ready.set()
+            release.set()
 
 
 def test_inline_questions_approvals_and_turn_history(isolated_workspace, tmp_path, monkeypatch):

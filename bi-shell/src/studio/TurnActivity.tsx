@@ -60,6 +60,8 @@ export type ToolRecord = {
   image_ids?: string[];
   command?: string;
   exit_code?: number | null;
+  row_count?: number;
+  elapsed_ms?: number;
   output?: string;
   truncated?: boolean;
   message?: string;
@@ -93,7 +95,7 @@ export function updateTools(tools: ToolRecord[], ev: Record<string, unknown>): T
     case 'approval_resolved':
       if (last?.approval_id !== ev.approval_id) return tools;
       return amend({
-        status: ev.decision === 'reject' ? 'error' : 'running',
+        status: ev.decision === 'allow_once' || ev.decision === 'allow_category_session' ? 'running' : 'error',
         decision: String(ev.decision),
         feedback: String(ev.feedback || ''),
       });
@@ -124,6 +126,8 @@ export function updateTools(tools: ToolRecord[], ev: Record<string, unknown>): T
         status: ev.ok ? 'ok' : 'error',
         error: !ev.ok,
         exit_code: typeof ev.exit_code === 'number' ? ev.exit_code : null,
+        row_count: typeof ev.row_count === 'number' ? ev.row_count : undefined,
+        elapsed_ms: typeof ev.elapsed_ms === 'number' ? ev.elapsed_ms : undefined,
         output: String(ev.output || ''),
         truncated: Boolean(ev.truncated),
         message: String(ev.message || ''),
@@ -147,6 +151,9 @@ export function Reasoning({ text, live = false }: { text: string; live?: boolean
 }
 
 function state(t: ToolRecord) {
+  // Old transcripts saved the broker's automatic timeout as a rejection.
+  if (t.decision === 'timeout' ||
+    (t.decision === 'reject' && t.feedback === '审批超时（超过 5 分钟未响应），已自动取消执行。')) return '审批超时';
   if (t.decision === 'reject') return '已拒绝';
   if (t.cancelled || t.answer?.cancelled) return '已取消';
   if (t.interrupted) return '已中断';
@@ -172,30 +179,43 @@ function Answer({ answer }: { answer: ChoiceAnswer }) {
 }
 
 const decisions: Record<string, string> = { allow_once: '允许一次', allow_category_session: '本会话同类放行' };
+const executions = new Map([
+  ['terminal_run', '终端'],
+  ['sql_run', 'SQL 查询'],
+  ['view_upsert', '更新视图'],
+  ['py_run', 'Python 脚本'],
+  ['py_run_file', 'Python'],
+  ['skill_load', '加载技能'],
+  ['skill_run', '运行技能'],
+]);
+
 function Step({ step: t }: { step: ToolRecord }) {
   const status = state(t);
-  const terminal = t.tool === 'terminal_run';
+  const execution = executions.get(t.tool);
   const question = t.tool === 'ask_user_choice';
-  const label = terminal ? '终端' : question ? '需求确认' : t.tool === 'emit_plan' ? '实施计划' : t.tool;
-  const tone = status === '失败' ? 'error' : ['成功', '已回答', '已批准'].includes(status) ? 'ok' : 'pending';
-  const preview = !question && !terminal && !t.plan && t.preview && !['ok', 'success'].includes(t.preview);
+  const label = execution || (question ? '需求确认' : t.tool === 'emit_plan' ? '实施计划' : t.tool);
+  const timedOut = status === '审批超时';
+  const tone = status === '失败' || timedOut ? 'error' : ['成功', '已回答', '已批准'].includes(status) ? 'ok' : 'pending';
+  const preview = !timedOut && !question && !execution && !t.plan && t.preview && !['ok', 'success'].includes(t.preview);
   return (
     <div className="bih-activity-row" data-tool={t.tool}>
       <div className="bih-activity-head">
         <strong title={t.tool}>{label}</strong>
         <span data-tone={tone}>{status}</span>
-        {terminal && t.exit_code != null && <span>退出码 {t.exit_code}</span>}
+        {execution && t.exit_code != null && <span>退出码 {t.exit_code}</span>}
+        {t.row_count != null && <span>{t.truncated ? '仅返回前 ' : '返回 '}{t.row_count} 行</span>}
+        {t.elapsed_ms != null && <span>{t.elapsed_ms} ms</span>}
         {t.decision && decisions[t.decision] && <span>{decisions[t.decision]}</span>}
       </div>
-      {terminal &&
+      {execution &&
         (t.command ? (
           <pre className="bih-command">
             <code>{t.command}</code>
           </pre>
         ) : (
-          <small>未记录命令内容</small>
+          <small>{t.tool === 'skill_load' ? '未记录技能名称' : '未记录命令内容'}</small>
         ))}
-      {t.feedback && <div>审批意见：{t.feedback}</div>}
+      {timedOut ? <div>未执行，如需继续请重新发起。</div> : t.feedback && <div>审批意见：{t.feedback}</div>}
       {t.plan && (
         <>
           <details>
@@ -205,8 +225,8 @@ function Step({ step: t }: { step: ToolRecord }) {
           {t.answer?.note && <div>计划反馈：{t.answer.note}</div>}
         </>
       )}
-      {terminal && t.message && t.decision !== 'reject' && <div>{t.message}</div>}
-      {terminal && t.output && (
+      {execution && !timedOut && t.message && t.decision !== 'reject' && <div>{t.message}</div>}
+      {execution && t.output && (
         <details className="bih-output" open={tone === 'error'}>
           <summary>{t.truncated ? '命令输出（仅保留末尾）' : '命令输出'}</summary>
           <pre>{t.output}</pre>
@@ -238,7 +258,7 @@ function Step({ step: t }: { step: ToolRecord }) {
       {t.tables?.map((table, idx) => (
         <details key={idx}>
           <summary>
-            {table.title} · {table.row_count} 行
+            {table.title === 'sql_run' ? '查看结果表' : `${table.title} · ${table.row_count} 行`}
           </summary>
           <div style={{ overflow: 'auto' }}>
             <table>

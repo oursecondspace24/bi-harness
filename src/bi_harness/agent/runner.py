@@ -29,7 +29,8 @@ from bi_harness.agent.llm_config import (
 from bi_harness.agent.mcp_client import call_external_mcp_tool, get_cached_mcp_tools
 from bi_harness.agent.prompt_builder import build_system_prompt
 from bi_harness.agent.sessions import Journal, current_permission, current_session
-from bi_harness.agent.tool_history import display_text, terminal_result
+from bi_harness.agent.slash import selected_skills
+from bi_harness.agent.tool_history import execution_result, execution_start
 from bi_harness.assets.manager import AssetManager
 from bi_harness.audit.discover import discover_relationships
 from bi_harness.audit.reconcile import reconcile_metrics
@@ -1186,12 +1187,14 @@ def _build_approval_preview(
         diff = f"--- 旧片段 ---\n{str(args.get('old_text') or '')[:600]}\n+++ 新片段 +++\n{str(args.get('new_text') or '')[:600]}"
         return summary, diff
     if tool_name == "sql_run":
-        return "在当前目录 DuckDB 执行 SQL", str(args.get("sql") or "")[:1800]
+        return "在当前目录 DuckDB 执行 SQL", str(args.get("sql") or "")
     if tool_name == "py_run_file":
-        tgt = str(args.get("path") or "Python 代码片段")
-        return f"在当前目录执行 Python（{tgt}）", str(args.get("code") or f"执行文件：{tgt}")[:1800]
+        code = str(args.get("code") or "")
+        if code.strip():
+            return "在当前目录执行 Python 代码", code
+        return "在当前目录执行 Python 文件", str(args.get("path") or "")
     if tool_name == "view_upsert":
-        return f"创建/更新 DuckDB 视图 `{args.get('view_name', '')}`", str(args.get("sql_text") or "")[:1800]
+        return f"创建/更新 DuckDB 视图 `{args.get('view_name', '')}`", str(args.get("sql_text") or "")
     if tool_name.startswith("mcp__"):
         parts = tool_name.split("__", 2)
         srv = parts[1] if len(parts) > 1 else "mcp"
@@ -1225,6 +1228,16 @@ def _visible_reasoning(message: dict[str, Any]) -> str:
         value = message.get(key)
         if isinstance(value, str) and value:
             return value
+        if isinstance(value, dict):
+            value = value.get("summary")
+        if isinstance(value, list):
+            content = "".join(
+                part["text"] for part in value
+                if isinstance(part, dict) and part.get("type") in ("summary_text", "reasoning.summary")
+                and isinstance(part.get("text"), str)
+            )
+            if content:
+                return content
     details = message.get("reasoning_details")
     if not isinstance(details, list):
         return ""
@@ -1560,11 +1573,9 @@ async def run_agent_turn_stream(
     file_versions.set({})
     widget_versions.set(changes.revisions(PageManager(workspace, project)._load_page_or_none()))
     scope = turn_scope.get() if mode == "patch_widget" else None
-    if user_message.startswith("/"):
-        skill = user_message.split()[0][1:]
-        sm = SkillManager(workspace, project)
-        if any(s["name"] == skill for s in sm.list_skills()):
-            turn_instructions += "\n" + sm.load_skill(skill)["skill_md"]
+    sm = SkillManager(workspace, project)
+    for skill in selected_skills(user_message, sm):
+        turn_instructions += "\n" + sm.load_skill(skill)["skill_md"]
     if scope:
         turn_instructions += "\n只可修改引用卡片及其子项，不能移动到范围外。定向修改上下文：" + json.dumps(
             scope, ensure_ascii=False
@@ -1810,6 +1821,7 @@ async def run_agent_turn_stream(
             turn_label = f"{step_idx + 1}/{max_turns}" if max_turns is not None else str(step_idx + 1)
             yield {
                 "type": "status",
+                "phase": "model",
                 "step": step_idx + 1,
                 "model": cfg.model,
                 "message": f"{mode_badge}中（模型交互第 {turn_label} 轮 · {cfg.model}）...",
@@ -1953,14 +1965,16 @@ async def run_agent_turn_stream(
                 fn = tc["name"]
                 fn_args = tc["args"] if isinstance(tc["args"], dict) else {}
                 cat = classify_tool_category(fn)
-                display_args = {"command": display_text(fn_args.get("command"))} if fn == "terminal_run" else fn_args
+                dec = None
+                command = execution_start(fn, fn_args)
+                display_args = command or fn_args
 
                 yield {
                     "type": "tool_start",
                     "tool": fn,
                     "category": cat,
                     "args_preview": json.dumps(display_args, ensure_ascii=False)[:240],
-                    **(display_args if fn == "terminal_run" else {}),
+                    **command,
                 }
 
                 # Special Harness Interactive Tools
@@ -2070,7 +2084,8 @@ async def run_agent_turn_stream(
                             if dec["decision"] != "allow_once":
                                 preview_turn.close()
                                 raise HarnessError(
-                                    dec.get("feedback") or "用户拒绝本轮预览操作。", code="USER_REJECTED"
+                                    dec.get("feedback") or "未获得本轮预览授权。",
+                                    code="APPROVAL_TIMEOUT" if dec["decision"] == "timeout" else "USER_REJECTED",
                                 )
                         approved = True
                         manager = AssetManager(workspace, project)
@@ -2120,6 +2135,8 @@ async def run_agent_turn_stream(
                             approved = True
                             result = await asyncio.to_thread(registry.install, workspace, preview["token"])
                             emit_event(workspace, "skills_changed", {})
+                        elif dec["decision"] == "timeout":
+                            result = {"error": True, "code": "APPROVAL_TIMEOUT"}
                         else:
                             result = {"error": True, "code": "USER_REJECTED", "message": "用户未允许安装技能。"}
                     except HarnessError as exc:
@@ -2161,11 +2178,13 @@ async def run_agent_turn_stream(
                         yield {"type": "approval_required", "approval": req.to_public()}
                         dec = await GLOBAL_APPROVAL_BROKER.wait_for_decision(req)
                         yield {"type": "approval_resolved", "approval_id": req.approval_id, **dec}
-                        if dec["decision"] == "reject":
-                            approved = False
-                            reject_feedback = dec.get("feedback") or "用户拒绝执行此操作。"
+                        approved = dec["decision"] in ("allow_once", "allow_category_session")
+                        reject_feedback = dec.get("feedback") or "用户拒绝执行此操作。"
 
-                    if not approved:
+                    if dec and dec["decision"] == "timeout":
+                        result = {"error": True, "code": "APPROVAL_TIMEOUT"}
+                        is_err = True
+                    elif not approved:
                         result = {
                             "error": True,
                             "code": "USER_REJECTED",
@@ -2208,9 +2227,15 @@ async def run_agent_turn_stream(
                             }
                         is_err = bool(result.get("error")) or result.get("status") == "error"
 
+                timed_out = dec is not None and dec["decision"] == "timeout"
+                if timed_out:
+                    result["message"] = "审批超时，此操作未执行。本轮已停止，如需继续请重新发起。"
                 consecutive_errors = consecutive_errors + 1 if (is_err and approved) else 0
-                display_result = terminal_result(result) if fn == "terminal_run" else result
+                receipt = execution_result(fn, result)
+                display_result = (receipt or {"status": "error" if is_err else "ok"}) if command else result
                 trace = {"tool": fn, "args": display_args, "error": is_err, "result_preview": str(display_result)[:300]}
+                if command:
+                    trace.update(command, **receipt)
                 if tool_image:
                     trace["image_ids"] = [result["images"][0]["asset_id"]]
                 tool_trace.append(trace)
@@ -2224,7 +2249,7 @@ async def run_agent_turn_stream(
                     "preview": str(display_result.get("message") or display_result.get("status") or display_result)[
                         :260
                     ],
-                    **(display_result if fn == "terminal_run" else {}),
+                    **receipt,
                     **({"image_ids": trace["image_ids"]} if tool_image else {}),
                     "images": result.get("images") or [],
                     "tables": result.get("tables")
@@ -2241,6 +2266,17 @@ async def run_agent_turn_stream(
                         else []
                     ),
                 }
+
+                if timed_out:
+                    # Stop before another tool in this batch or a new model request can retry.
+                    yield {
+                        "type": "done",
+                        "status": "error",
+                        "assistant_message": result["message"],
+                        "tool_calls": tool_trace,
+                        "at": utc_now_iso(),
+                    }
+                    return
 
                 # REAL-TIME LIVE GUI RENDERING: notify center canvas immediately after every mutating tool!
                 if not is_err:

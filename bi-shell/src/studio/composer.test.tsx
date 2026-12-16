@@ -213,7 +213,8 @@ test('leading-only shortcuts are suggested only when the slash token starts the 
   fireEvent.select(editor);
   const inline = screen.getByRole('listbox', { name: 'Harness 快捷指令' });
   expect(within(inline).getByText('/plan')).toBeTruthy();
-  for (const command of ['/models', '/skills', '/tasks', '/btw', '/compact', '/sales-check'])
+  expect(within(inline).getByText('/sales-check')).toBeTruthy();
+  for (const command of ['/models', '/skills', '/tasks', '/btw', '/compact'])
     expect(within(inline).queryByText(command)).toBeNull();
 
   fireEvent.change(editor, { target: { value: '/' } });
@@ -248,13 +249,64 @@ test.each(['请先比较两个数据集 /pla', '请先比较两个数据集/pla'
   },
 );
 
-test.each(['/tmp/数据/pla', 'https://示例/pla'])('slash inside a path or URL (%s) does not open commands', (text) => {
-  render(<StreamingChatPanel {...options} />);
+test.each([
+  ['对比实际与预算/ga', 'gap'],
+  ['对比实际与预算 /sales.', 'sales.v2'],
+  ['对比实际与预算 /销量', '销量分析'],
+])('inline skills can be selected and removed atomically: %s', (text, name) => {
+  render(<StreamingChatPanel {...options} skills={[{ name, scope: name === 'gap' ? 'builtin' : 'user' }]} />);
+  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
+  fireEvent.change(editor, { target: { value: text } });
+  const menu = screen.getByRole('listbox', { name: 'Harness 快捷指令' });
+  fireEvent.click(within(menu).getByText('/' + name));
+  expect(editor.value).toBe(`对比实际与预算 /${name} `);
+  expect(screen.getByRole('button', { name: `指令 /${name}` })).toBeTruthy();
+  editor.setSelectionRange(editor.value.length, editor.value.length);
+  fireEvent.keyDown(editor, { key: 'Backspace' });
+  expect(editor.value).toBe('对比实际与预算 ');
+});
+
+test('a skill at the caret keeps the surrounding prose and one mode', () => {
+  render(<StreamingChatPanel {...options} skills={[{ name: 'gap', scope: 'builtin' }]} />);
+  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
+  const prefix = '/plan 请比较 /ga';
+  fireEvent.change(editor, { target: { value: prefix + '，按月' } });
+  editor.setSelectionRange(prefix.length, prefix.length);
+  fireEvent.select(editor);
+  fireEvent.keyDown(editor, { key: 'Tab' });
+  expect(editor.value).toBe('/plan 请比较 /gap，按月');
+  fireEvent.click(screen.getByRole('button', { name: '指令 /gap' }));
+  expect(editor.value).toBe('/plan 请比较 ，按月');
+  expect(screen.getByRole('button', { name: '指令 /plan' })).toBeTruthy();
+});
+
+test('completing a skill before Chinese prose does not replace the rest of the sentence', () => {
+  render(<StreamingChatPanel {...options} skills={[{ name: 'gap' }]} />);
+  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
+  const prefix = '先分析/ga';
+  fireEvent.change(editor, { target: { value: prefix + '再总结' } });
+  editor.setSelectionRange(prefix.length, prefix.length);
+  fireEvent.select(editor);
+  fireEvent.keyDown(editor, { key: 'Enter' });
+  expect(editor.value).toBe('先分析 /gap 再总结');
+});
+
+test.each([
+  '/tmp/数据/pla',
+  'https://示例/pla',
+  'https://example.com?/gap',
+  'C:/gap',
+  '/tmp/数据/gap',
+  '看 `示例 /gap',
+  '```\n/plan\n/gap',
+])('slash inside a path, URL or code (%s) does not open commands', (text) => {
+  render(<StreamingChatPanel {...options} skills={[{ name: 'gap' }]} />);
   const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
   fireEvent.change(editor, { target: { value: text } });
   editor.setSelectionRange(text.length, text.length);
   fireEvent.select(editor);
   expect(screen.queryByRole('listbox', { name: 'Harness 快捷指令' })).toBeNull();
+  expect(screen.queryByLabelText('已识别的快捷指令')).toBeNull();
 });
 
 test.each([true, false])(
@@ -430,11 +482,11 @@ test('server queue mode wins over local settings; Cmd/Alt+Enter steer only the r
   expect(screen.getByRole('button', { name: '引导' })).toBeTruthy();
 });
 
-test.each(['/plan', '/grill-me', '/goal'])(
-  'mode command %s is queued as a separate turn while another job is streaming',
+test.each(['/plan', '/grill-me', '/goal', '/gap'])(
+  'mode or skill command %s is queued as a separate turn while another job is streaming',
   async (command) => {
     mockRunningSession();
-    render(<StreamingChatPanel {...options} activeJob={runningJob} />);
+    render(<StreamingChatPanel {...options} activeJob={runningJob} skills={[{ name: 'gap' }]} />);
     await screen.findByRole('button', { name: '停止生成' });
     const editor = screen.getByPlaceholderText('和BI Harness一起工作');
     const message = `请继续 ${command}${command === '/goal' ? '，' : ' '}完成这个目标`;

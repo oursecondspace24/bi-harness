@@ -1842,6 +1842,11 @@ export function StudioApp() {
                   documentId={overview.document_id}
                   onBoard={revealAgentDocument}
                   onRevealPreview={preview && activeTabId === 'bi' ? undefined : () => showPreview('bi')}
+                  onShowApproval={() => {
+                    if (focus) return;
+                    if (stacked) updateUiState({ preview_open: false, right_open: false });
+                    else if (overlayTools) updateUiState({ right_open: false });
+                  }}
                   onCardAttached={() => {
                     if (stacked) updateUiState({ preview_open: false, right_open: false });
                   }}
@@ -2376,6 +2381,7 @@ export function StudioApp() {
           if (selectedProjectId) void loadProjectOverview(selectedProjectId);
         }}
         onLlmSaved={(next) => setLlmStatus(next)}
+        onProvidersLoaded={providers}
         onGlobalSaved={() => {
           if (selectedProjectId) void loadProjectOverview(selectedProjectId, true, false);
         }}

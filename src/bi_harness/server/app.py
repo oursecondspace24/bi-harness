@@ -18,6 +18,7 @@ from fastapi.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    Response,
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
@@ -1328,6 +1329,21 @@ def create_app(
             mode=body.mode,
         )
         return {"status": "ok", "job": job.to_summary()}
+
+    @app.get("/api/projects/{project_id}/agent/events")
+    async def api_agent_events(project_id: str, job_id: str, session_id: str, after_seq: int = 0):
+        """Bounded catch-up for webviews buffering the last SSE frame while a tool waits for input."""
+        job = GLOBAL_JOB_MANAGER.get_job(project_id, session_id)
+        if not job or job.job_id != job_id:
+            raise HTTPException(status_code=409, detail="任务已切换")
+        start = max(0, after_seq)
+        events = job.events[start : start + 128]
+        batch = {"events": events, "more": start + len(events) < len(job.events)}
+        return Response(
+            json.dumps(batch, ensure_ascii=False, default=str),
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/projects/{project_id}/agent/stream")
     async def api_agent_stream(

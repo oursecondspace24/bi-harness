@@ -12,6 +12,7 @@ from bi_harness.fs.manager import DirectorySandbox
 class EffortRequest(BaseModel):
     ref: str
     levels: list[str] | None
+    default_effort: str | None = None
 
 
 class ContextWindowRequest(BaseModel):
@@ -24,7 +25,7 @@ def router(ws):
 
     @api.post("/llm/efforts")
     def configure(body: EffortRequest):
-        return save_efforts(ws, body.ref, body.levels)
+        return save_efforts(ws, body.ref, body.levels, body.default_effort)
 
     @api.get("/llm/context-windows")
     def context_windows():

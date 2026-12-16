@@ -110,7 +110,7 @@ class PendingApproval:
     session_id: str = "default"
     diff_preview: str = ""
     created_at: str = field(default_factory=utc_now_iso)
-    decision: str | None = None  # allow_once | allow_category_session | reject
+    decision: str | None = None  # allow_once | allow_category_session | reject | timeout (internal only)
     feedback: str = ""
     event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -184,8 +184,11 @@ class ApprovalBroker:
         try:
             await asyncio.wait_for(item.event.wait(), timeout=timeout_sec)
         except asyncio.TimeoutError:
-            item.decision = "reject"
-            item.feedback = "审批超时（超过 5 分钟未响应），已自动取消执行。"
+            # A real decision can arrive at the timeout boundary. Do not undo a
+            # grant or reclassify an explicit rejection after resolve() succeeds.
+            if not item.event.is_set():
+                item.decision = "timeout"
+                item.feedback = "审批超时，此操作未执行。"
         finally:
             self._pending.pop(item.approval_id, None)
         return {"decision": item.decision or "reject", "feedback": item.feedback}

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -18,6 +17,7 @@ from bi_harness.agent.sessions import (
     current_session,
     permission,
 )
+from bi_harness.agent.slash import MODES, prompt_tokens
 from bi_harness.agent.tool_history import display_text, recovery_fields, tool_history
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.events import emit_event
@@ -57,18 +57,12 @@ def parse_slash_command(raw_message: str) -> tuple[str, str]:
             rest = text[len(prefix) :].strip()
             return mode, rest
 
-    matches = list(
-        re.finditer(
-            r"(^|[\s([{,，:：;；!?！？])(?<!https:)(?<!ftp:)(?<!file:)(?<!mailto:)(\/(?:grill-me|plan|goal))(?=$|[\s)\]},.!?:;，：；！？])",
-            text,
-            flags=re.IGNORECASE,
-        )
-    )
+    matches = [token for token in prompt_tokens(text) if token[3].lower() in MODES]
     if len(matches) > 1:
         raise HarnessError("一条消息只能使用一个模式指令（/plan、/grill-me 或 /goal）。")
     if matches:
         match = matches[0]
-        mode = {"plan": "plan", "grill-me": "grill", "goal": "goal"}[match.group(2)[1:].lower()]
+        mode = MODES[match[3].lower()]
         # Remove the selected token from the actual user instruction while
         # preserving its preceding separator and the rest of the prompt.
         start, end = match.span(2)

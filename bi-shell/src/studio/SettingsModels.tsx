@@ -22,9 +22,11 @@ function savedSelection(status: PublicLLMStatus | null) {
 export function SettingsModels({
   llmStatus,
   onLlmSaved,
+  onProvidersLoaded,
 }: {
   llmStatus: PublicLLMStatus | null;
   onLlmSaved: (next: PublicLLMStatus) => void;
+  onProvidersLoaded?: (providers: Provider[]) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
@@ -278,7 +280,10 @@ export function SettingsModels({
           revision={revision}
           activeProvider={source === 'env' ? 'default' : source ?? undefined}
           onProvidersChanged={reloadStatus}
-          onProvidersLoaded={setProviders}
+          onProvidersLoaded={(items) => {
+            setProviders(items);
+            onProvidersLoaded?.(items);
+          }}
         />
       </section>
     </>
