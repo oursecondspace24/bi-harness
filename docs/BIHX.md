@@ -27,7 +27,7 @@
 - 普通项目的草稿位于 `.bih/documents/<document_id>/`；独立看板在用户数据目录下有单独的草稿、会话和缓存。同一项目的不同看板可以有同名表和视图。项目根目录的 `workspace.duckdb` 不自动成为看板数据源。
 - 文件预览不等于建表。正式引用时 `replace` 替换，`append` 按列名追加，刷新按原顺序重放，不重复追加。没有完整来源的老快照需先用完整数据替换再追加。
 - 视图使用单条 DuckDB `SELECT` / `WITH` 定义，支持 `-- @grain:`、`-- @parent:`、`-- @conserve:`、`-- @description:` 等契约头。`strict` 校验失败时保留原模型。日期宏使用看板自己的 `data_date`。重建按依赖顺序进行，变更流通知变化的数据集；只改卡片样式不触发数据重查。
-- `dashboard.json.widgets` 是扁平数组：节点 `id` 在文档内唯一，`parent_id` 省略时为根节点，指向 `card` 或 `layout` 容器时是子节点。同级顺序取数组顺序，子节点不必紧邻父节点。拒绝重号、缺失父节点、循环及超过 32 层的树。按 `document_id + widget_id` 可定位节点；选中父卡片包含其子树，选择子节点不向上冒泡。卡片/布局容器保留至少 8px 内边距作为引用命中区域；旧 BIHX 中更小的值会在读取时归一化。卡片版本和文档版本不能混用。
+- `dashboard.json.widgets` 是扁平数组。节点 `id` 在文档内唯一，`parent_id` 省略时为根节点，指向 `card` 或 `layout` 容器时是子节点。同级顺序取数组顺序，子节点不必紧邻父节点。拒绝重号、缺失父节点、循环及超过 32 层的树。跨项目操作时用 `project_id + document_id + widget_id` 定位节点。选中父卡片包含其子树，选择子节点不向上冒泡。卡片/布局容器保留至少 8px 内边距作为引用命中区域，旧 BIHX 中更小的值会在读取时归一化。卡片版本和文档版本不能混用。
 - 页首是唯一的固定根卡片（`hero_card: true`），与分区卡片（`section_card: true`）不同。打开旧看板时生成稳定 ID，不写回原件；ID 冲突时自动加后缀，请以 `document_read` 的实际 ID 为准。可通过 `widget_patch` 修改 `title`、`subtitle`、`org_badge`、`caliber_note`、`data_range` 和 `style`，文字自动与页面元数据同步。页首不能移动、复制、删除或添加子项。Studio 预览和原始看板均可长按主标题约半秒后引用该卡片。
 - 图片在包内按内容摘要去重。HTML 通过隔离的 iframe 显示，是否信任在本机决定，不能通过 BIHX 文件传递授权。离线页面上的临时交互只修改内存，不会把更改写回原文件。
 
@@ -42,7 +42,17 @@
 | 编辑卡片 | `updateNode(id, patch, revision)`、`createNode(spec, revision)`、`editTree(action, id, options)` |
 | 写数据与 SQL 视图 | `writeDataset(name, rows, revision)`、`upsertView(name, selectSQL, revision)` |
 
-更新单卡使用 `getNode(id)` 的版本；树操作还会用到节点的 `subtree_revision`；新建卡片和写数据分别读取 `getBoard()` 和 `getModel()` 的版本。写入后重新读取版本，遇到冲突不要盲目重试。建议在用户明确操作后才写入。Studio 中修改的是草稿，仍须显式保存；离线 WASM 中修改的是当前页面的内存状态。**隔离不是运行不可信脚本的理由：经你信任的脚本可读取并修改当前看板的数据。**
+更新单卡使用 `getNode(id)` 的版本，树操作还会用到节点的 `subtree_revision`。新建卡片和写数据分别读取 `getBoard()` 和 `getModel()` 的版本。写入后重新读取版本，遇到冲突不要盲目重试。建议在用户明确操作后才写入。**主窗口中经你信任的脚本可读取并修改当前看板草稿**，仍须显式保存。离线 WASM 中的修改仅保留在当前页面的内存中。
+
+## 独立窗口与实时同步
+
+在看板预览右上角点「在独立窗口打开看板」↗，把窗口拖到副屏。主窗口自动收起预览，点「展开预览」可继续编辑。再次打开同一看板会聚焦已有窗口，不同看板可并排展示。
+
+- **固定显示同一份草稿。** 窗口按 `project_id + document_id` 绑定，支持尚未保存的草稿。切换主窗口的项目、会话或看板不会切换副屏。展示窗口不创建会话，不改变 BIHX 格式，也不会保存 `.bihx` 文件。
+- **同步编辑，独立筛选。** 主窗口、CLI 或 MCP 对这份草稿的卡片、布局和数据改动会同步到副屏。外部源文件变更后仍需刷新草稿。新窗口从看板默认筛选值开始，各窗口的临时筛选互不影响。
+- **在主窗口编辑和授权。** 展示窗口里的受信任 HTML 卡片可以查询数据、调整本窗口筛选，不能通过 `window.bih` 修改卡片树、写入数据集或更新视图。若显示「HTML 卡片尚未获准运行」，请先在主窗口检查代码并授权，再重新打开展示窗口。
+
+关闭展示窗口不影响主窗口。桌面版关闭最后一个主窗口时仍会检查未保存内容和后台任务，确认退出后所有展示窗口一起关闭。
 
 ## ZIP 内容
 
@@ -68,6 +78,9 @@
 
 | 操作 | 请求或结果 |
 | --- | --- |
+| `GET /canvas/display` | 读取指定草稿的页面、版本、主题、组件、指标树和 `change_cursor`，不读取会话。文档不存在时返回 404 |
+| `POST /query_all` | 传 `{"active_global_filters":{}}`，将空对象替换为本窗口实际应用的筛选值，按卡片 ID 返回查询结果 |
+| `GET /changes/stream?after={change_cursor}` | 从快照游标订阅当前文档的 SSE 变更流。按 ID 更新卡片和布局，数据变更时重查受影响的卡片。收到 `reset` 或 `page` 事件时重新加载快照 |
 | `GET /model` | `revision`、`relations`、`views`、`lineage`、`missing`、`frozen` 等 |
 | `GET /external` | 数据源、连接及本机缓存状态、打包方式、预估大小、提醒阈值与文档版本 |
 | `POST /external/inspect` | `{"path":"sales.duckdb"}`，返回可选表和建议的看板表名 |
@@ -91,4 +104,6 @@ bih board external "$DOC" -p demo --pack snapshot
 bih board save "$DOC" "$REV" -p demo --path totals.bihx
 ```
 
-MCP 默认关闭。手动开启后，通过 `document_create` / `document_open` 取得文档 ID。`document_external` 的 `action` 支持 `status`、`inspect`、`add`、`relink`、`relink_directory`、`refresh`、`pack`；`relink` 传只含一个 ID 的 `source_ids` 和 `path`，`relink_directory` 传目录 `path`。`document_model` 读取模型，`data_ingest`、`source_materialize`、`view_upsert`、`view_list` 均可指定 `project_id` 和 `document_id`。通过 `document_refresh` 刷新、`document_save` 显式保存。
+MCP 服务端默认关闭。启用后，通过 `document_create` / `document_open` 取得文档 ID。它们默认向该项目已打开的 Studio 主窗口请求预览，可用 `session_id` 指定会话，或传 `reveal=false` 静默操作。`preview_requested=true` 仅表示请求已发出。MCP 不会启动桌面应用，也不会新建或切换副屏窗口。
+
+`document_external` 的 `action` 支持 `status`、`inspect`、`add`、`relink`、`relink_directory`、`refresh`、`pack`。`relink` 传只含一个 ID 的 `source_ids` 和 `path`，`relink_directory` 传目录 `path`。`document_model` 读取模型，`data_ingest`、`source_materialize`、`view_upsert`、`view_list` 均可指定 `project_id` 和 `document_id`。通过 `document_refresh` 刷新、`document_save` 显式保存。
