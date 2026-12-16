@@ -45,6 +45,21 @@ function mockRunningSession() {
     throw new Error(`Unexpected request: ${url}`);
   });
 }
+function mockJobStream() {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(value) {
+      controller = value;
+    },
+  });
+  http.mockResolvedValueOnce(new Response(stream));
+  let seq = 0;
+  return (type: string, payload: object = {}) => {
+    const event = { type, job_id: runningJob.job_id, seq: ++seq, ...payload };
+    controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+    if (type === 'done' || type === 'cancelled') controller.close();
+  };
+}
 const options = {
   session,
   projectId: 'pid',
@@ -128,6 +143,19 @@ test.each(['new', 'sid'])('switching models in %s updates capacity and usage wit
   );
   expect(contextRing().textContent).toBe('40% · 64k/160k');
   expect(http).not.toHaveBeenCalled();
+});
+
+test('provider-advertised capacity is distinct from a user override or a name estimate', () => {
+  const availableModels = [
+    { ...windowModels[0], contextWindowAdvertised: true },
+    { ...windowModels[1], contextWindowConfigured: false, contextWindowAdvertised: true },
+  ];
+  const props = { ...options, availableModels, contextUsage: { ...mainUsage, max_tokens_source: 'provider' as const } };
+  const view = render(<StreamingChatPanel {...props} />);
+  expect(contextRing().title).toContain('窗口容量由服务商提供');
+  view.rerender(<StreamingChatPanel {...props} session={{ ...session, planner: 'p::alt' }} />);
+  expect(contextRing().title).toContain('窗口容量由服务商提供');
+  expect(contextRing().textContent).toBe('25% · 40k/160k');
 });
 
 test('changing the next model does not replace the live context estimate for a running job', async () => {
@@ -235,47 +263,83 @@ test.each(['/tmp/数据/pla', 'https://示例/pla'])('slash inside a path or URL
   expect(screen.queryByRole('listbox', { name: 'Harness 快捷指令' })).toBeNull();
 });
 
-test('/grill-me opens a modal and its cancel button releases the waiting agent', async () => {
-  let controller!: ReadableStreamDefaultController<Uint8Array>;
-  const jobId = 'job-grill';
-  const event = (payload: Record<string, unknown>) => `data: ${JSON.stringify(payload)}\n\n`;
-  const stream = new ReadableStream<Uint8Array>({
-    start(value) {
-      controller = value;
-      value.enqueue(
-        new TextEncoder().encode(
-          event({
-            type: 'grill_question',
-            prompt_id: 'prompt-1',
-            question: '采用哪一种时间口径？',
-            options: ['自然日', '工作日'],
-            job_id: jobId,
-            seq: 1,
-          }),
-        ),
-      );
-    },
-  });
-  http.mockImplementation(async (url) => {
-    if (String(url).includes('/agent/stream?')) return new Response(stream);
-    return ok({ ok: true });
-  });
-  const activeJob = {
-    job_id: jobId,
-    project_id: 'pid',
-    session_id: 'sid',
-    project_title: 'Demo',
-    status: 'waiting_user',
-    command_mode: 'grill',
-    user_message: '/grill-me',
-    started_at: 'now',
-    step_index: 1,
-    max_turns: 12,
-    event_count: 1,
-  } as AgentJobSummary;
+test.each([true, false])('/plan shows verification items before approval or revision (approved=%s)', async (approved) => {
+  const emit = mockJobStream();
+  http.mockResolvedValueOnce(ok({ ok: true }));
+  const activeJob = { ...runningJob, command_mode: 'plan', status: 'waiting_user' as const };
   render(<StreamingChatPanel {...options} activeJob={activeJob} />);
+  emit('plan_approval', {
+    prompt_id: 'plan-1',
+    title: '核对收入差异',
+    steps: ['按月汇总实际收入', '与预算对比'],
+    affected_files: ['收入差异.bihx'],
+    verification_items: ['检查重复月份', '核对总额与明细一致'],
+  });
+  const plan = within(await screen.findByRole('region', { name: '实施计划' }));
+  expect(plan.getByText('涉及文件：收入差异.bihx')).toBeTruthy();
+  expect(plan.getByRole('list', { name: '实施步骤' }).children).toHaveLength(2);
+  const checks = within(plan.getByRole('list', { name: '验证项' }));
+  expect(checks.getAllByRole('listitem').map((item) => item.textContent)).toEqual(['检查重复月份', '核对总额与明细一致']);
+  fireEvent.change(plan.getByLabelText('计划反馈'), { target: { value: '  只看本年  ' } });
+  fireEvent.click(plan.getByRole('button', { name: approved ? '批准并执行' : '调整计划' }));
+  await waitFor(() => expect(screen.queryByRole('region', { name: '实施计划' })).toBeNull());
+  expect(http).toHaveBeenLastCalledWith(
+    '/api/projects/pid/agent/answer?session_id=sid',
+    expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ prompt_id: 'plan-1', answer: { approved, note: '只看本年' } }),
+    }),
+  );
+  emit('done');
+  await waitFor(() => expect(options.onTurnFinished).toHaveBeenCalledOnce());
+});
+
+test('/goal shows live progress and notes, then keeps a single checklist with its saved turn', async () => {
+  const emit = mockJobStream();
+  const first = { id: 'one', title: '检查粒度', status: 'in_progress' as const, note: '对齐月份' };
+  const activeJob = { ...runningJob, command_mode: 'goal', goal_checklist: [first] };
+  const view = render(<StreamingChatPanel {...options} activeJob={activeJob} />);
+  const live = await screen.findByRole('group', { name: '当前任务清单' });
+  expect(live.hasAttribute('open')).toBe(true);
+  expect(within(live).getByText('对齐月份')).toBeTruthy();
+  const items = [
+    { ...first, status: 'done' as const, note: '月份无重复' },
+    { id: 'two', title: '核对总额', status: 'pending' as const },
+  ];
+  emit('goal_checklist', { items });
+  await within(live).findByText('1/2 已完成');
+  expect(within(live).getByText('月份无重复')).toBeTruthy();
+  expect(within(live).queryByText('对齐月份')).toBeNull();
+  expect(within(live).getByLabelText('待开始')).toBeTruthy();
+
+  const history = [{ job_id: activeJob.job_id, role: 'assistant', content: '等待预算数据', goal_checklist: items }];
+  view.rerender(<StreamingChatPanel {...options} activeJob={activeJob} chatHistory={history} />);
+  expect(screen.queryByRole('group', { name: '当前任务清单' })).toBeNull();
+  expect(screen.getAllByText('/goal 自主任务清单')).toHaveLength(1);
+  emit('done');
+  await waitFor(() => expect(options.onTurnFinished).toHaveBeenCalledOnce());
+  view.rerender(<StreamingChatPanel key="reopened" {...options} chatHistory={history} />);
+  const saved = screen.getByRole('group', { name: '历史任务清单' });
+  expect(saved.hasAttribute('open')).toBe(false);
+  fireEvent.click(within(saved).getByText('/goal 自主任务清单'));
+  expect(saved.hasAttribute('open')).toBe(true);
+  expect(within(saved).getByText('月份无重复')).toBeTruthy();
+  expect(within(saved).getByText('核对总额')).toBeTruthy();
+});
+
+test('/grill-me ignores empty shortcuts and its cancel button releases the waiting agent', async () => {
+  const emit = mockJobStream();
+  http.mockResolvedValueOnce(ok({ ok: true }));
+  const activeJob = { ...runningJob, command_mode: 'grill', status: 'waiting_user' as const };
+  render(<StreamingChatPanel {...options} activeJob={activeJob} />);
+  emit('grill_question', { prompt_id: 'prompt-1', question: '采用哪一种时间口径？', options: ['自然日', '工作日'] });
   const dialog = await screen.findByRole('dialog', { name: '/grill-me · 需求确认' });
   expect(within(dialog).getByText('采用哪一种时间口径？')).toBeTruthy();
+  const answer = within(dialog).getByRole('textbox');
+  fireEvent.change(answer, { target: { value: '  ' } });
+  fireEvent.keyDown(answer, { key: 'Enter', metaKey: true });
+  fireEvent.keyDown(answer, { key: 'Enter', ctrlKey: true });
+  expect(http).toHaveBeenCalledTimes(1);
   fireEvent.click(within(dialog).getByText('工作日'));
   fireEvent.click(within(dialog).getByText('取消本轮'));
   await waitFor(() => expect(http).toHaveBeenCalledWith(
@@ -286,8 +350,8 @@ test('/grill-me opens a modal and its cancel button releases the waiting agent',
     }),
   ));
   expect(screen.queryByRole('dialog', { name: '/grill-me · 需求确认' })).toBeNull();
-  controller.enqueue(new TextEncoder().encode(event({ type: 'cancelled', job_id: jobId, seq: 2 })));
-  controller.close();
+  emit('cancelled');
+  await waitFor(() => expect(options.onTurnFinished).toHaveBeenCalledOnce());
 });
 
 test('a draft /btw sends the chosen model and effort without persisting a session', async () => {
@@ -355,7 +419,7 @@ test.each(['/plan', '/grill-me', '/goal'])(
     render(<StreamingChatPanel {...options} activeJob={runningJob} />);
     await screen.findByRole('button', { name: '停止生成' });
     const editor = screen.getByPlaceholderText('和BI Harness一起工作');
-    const message = `请继续 ${command} 完成这个目标`;
+    const message = `请继续 ${command}${command === '/goal' ? '，' : ' '}完成这个目标`;
     fireEvent.change(editor, { target: { value: message } });
     fireEvent.click(screen.getByRole('button', { name: '引导' }));
 

@@ -23,6 +23,7 @@ from bi_harness.core.global_config import (
     load_ui_state,
     save_global_settings,
 )
+from bi_harness.core.workspace import standalone_files
 from bi_harness.skills import registry
 
 RELEASE_MANIFEST = "https://github.com/oursecondspace24/bi-harness/releases/latest/download/latest.json"
@@ -131,6 +132,35 @@ def standalone(root: Path) -> bool:
 def router(ws, initial_folder: str | None = None):
     api = APIRouter(prefix="/api")
     api.add_api_route("/studio/update-check", check_public_update, methods=["GET"])
+
+    @api.get("/studio/standalone")
+    def standalone_boards():
+        # Local drafts are independent of recent folders. Never open an archive,
+        # parse the page or touch DuckDB just to populate the navigation panel.
+        items = []
+        for root, info, file in standalone_files():
+            folder = root / ".bih" / "documents" / info["document_id"]
+            try:
+                modified = max((folder / name).stat().st_mtime_ns for name in ("page.json", "local.json"))
+            except OSError:
+                continue
+            try:
+                exists = file.is_file()
+            except (OSError, ValueError):
+                exists = False
+            items.append(
+                (
+                    modified,
+                    {
+                        "project_id": info["project_id"],
+                        "document_id": info["document_id"],
+                        "title": file.name,
+                        "path": str(file),
+                        "exists": exists,
+                    },
+                )
+            )
+        return {"documents": [item for _, item in sorted(items, key=lambda row: row[0], reverse=True)]}
 
     @api.post("/studio/bootstrap")
     def bootstrap(explicit: bool = False):

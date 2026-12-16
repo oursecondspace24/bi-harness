@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 from typing import Any
@@ -34,7 +35,7 @@ def get_cached_mcp_tools(*, changed=False) -> dict[str, list[dict[str, Any]]]:
         return dict(_DISCOVERED_TOOLS)
 
 
-async def discover_mcp_server_tools(server_name: str, *, timeout_sec: float = 20.0) -> dict[str, Any]:
+async def discover_mcp_server_tools(server_name: str, *, timeout_sec: float = 60.0) -> dict[str, Any]:
     """Spawn a configured stdio MCP server briefly, query list_tools(), and cache tool schemas."""
     if not load_global_settings()["mcp_client"]:
         get_cached_mcp_tools()
@@ -53,6 +54,7 @@ async def discover_mcp_server_tools(server_name: str, *, timeout_sec: float = 20
     try:
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
+        from mcp.types import PaginatedRequestParams
 
         env = os.environ.copy()
         env.update(cfg.get("env") or {})
@@ -62,21 +64,27 @@ async def discover_mcp_server_tools(server_name: str, *, timeout_sec: float = 20
             async with stdio_client(params) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
-                    res = await session.list_tools()
                     tools: list[dict[str, Any]] = []
-                    for t in res.tools:
-                        tools.append(
+                    page = await session.list_tools()
+                    seen_cursors: set[str] = set()
+                    while True:
+                        tools.extend(
                             {
                                 "server": server_name,
                                 "name": t.name,
                                 "full_name": f"mcp__{server_name}__{t.name}",
                                 "description": t.description or "",
-                                "inputSchema": t.inputSchema
-                                if isinstance(t.inputSchema, dict)
-                                else {"type": "object", "properties": {}},
+                                "inputSchema": t.input_schema,
                             }
+                            for t in page.tools
                         )
-                    return tools
+                        cursor = page.next_cursor
+                        if cursor is None:
+                            return tools
+                        if cursor in seen_cursors:
+                            raise ValueError("MCP 服务返回了重复的工具分页游标")
+                        seen_cursors.add(cursor)
+                        page = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
 
         tools = await asyncio.wait_for(_query(), timeout=timeout_sec)
         with _CACHE_LOCK:
@@ -89,6 +97,13 @@ async def discover_mcp_server_tools(server_name: str, *, timeout_sec: float = 20
             _CONFIGS[server_name] = fingerprint(cfg)
             _DISCOVERED_TOOLS[server_name] = tools
         return {"ok": True, "server": server_name, "count": len(tools), "tools": tools}
+    except TimeoutError:
+        return {
+            "ok": False,
+            "server": server_name,
+            "tools": [],
+            "error": f"MCP 服务「{server_name}」启动或发现工具超时（{timeout_sec:g} 秒），请检查命令和参数后重试。",
+        }
     except Exception as exc:
         return {"ok": False, "server": server_name, "tools": [], "error": str(exc)}
 
@@ -106,7 +121,7 @@ async def call_external_mcp_tool(
         return {"ok": False, "error": True, "message": "MCP Client 已关闭"}
     servers = load_mcp_servers(mask_secrets=False)
     cfg = servers.get(server_name)
-    if not cfg or not cfg.get("enabled", True):
+    if not cfg or not cfg.get("enabled"):
         return {"error": True, "message": f"MCP server '{server_name}' is missing or disabled."}
 
     try:
@@ -123,14 +138,16 @@ async def call_external_mcp_tool(
                     await session.initialize()
                     res = await session.call_tool(tool_name, arguments=arguments or {})
                     parts: list[str] = []
-                    for item in getattr(res, "content", []) or []:
-                        if getattr(item, "type", None) == "text":
-                            parts.append(str(getattr(item, "text", "")))
+                    for item in res.content:
+                        if item.type == "text":
+                            parts.append(item.text)
                         else:
                             parts.append(str(item))
+                    if not parts and res.structured_content is not None:
+                        parts.append(json.dumps(res.structured_content, ensure_ascii=False))
                     return {
-                        "status": "ok" if not getattr(res, "isError", False) else "error",
-                        "error": bool(getattr(res, "isError", False)),
+                        "status": "error" if res.is_error else "ok",
+                        "error": res.is_error,
                         "output": "\n".join(parts)[:12000],
                     }
 

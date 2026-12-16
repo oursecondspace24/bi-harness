@@ -18,10 +18,9 @@ from pathlib import Path
 import duckdb
 
 from bi_harness.core.errors import HarnessError, NotFoundError
-from bi_harness.core.global_config import get_bih_home
 from bi_harness.core.macros import resolve_project_data_date
 from bi_harness.core.storage import RevisionConflict, fingerprint, replace_json
-from bi_harness.core.workspace import utc_now_iso
+from bi_harness.core.workspace import standalone_home, utc_now_iso
 from bi_harness.data.duckdb_conn import (
     copy_table,
     get_relation_schema,
@@ -486,7 +485,7 @@ def open_file(ws, path, p=None):
     if not file.is_file() or file.suffix.lower() != ".bihx":
         raise NotFoundError("未找到 .bihx 文件")
     if p is None:
-        home = get_bih_home() / "standalone" / fingerprint(str(file))[:24]
+        home = standalone_home(file)
         home.mkdir(parents=True, exist_ok=True)
         p = ws.open_folder(home, initialize=True, record_recent=False)
     digest = _hash(file)

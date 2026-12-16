@@ -20,6 +20,157 @@ def mock_http(monkeypatch, respond):
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw))
 
 
+@pytest.mark.parametrize("named", [False, True])
+def test_preview_models_before_save_and_reopen(isolated_workspace, monkeypatch, named):
+    ws = isolated_workspace
+    api = TestClient(create_app(ws))
+    form = {
+        "base_url": "http://local.test/v1",
+        "protocol": "openai",
+        "api_key": "synthetic",
+        "model": "proxy",
+    }
+    calls = []
+
+    def respond(request):
+        calls.append(str(request.url))
+        data = [
+            {
+                "id": "proxy",
+                "display_name": "Primary",
+                "capabilities": {"context_length": 48_000, "reasoning_efforts": ["low", "high"], "vision": False},
+            },
+            {"id": "other", "max_tokens": 8192, "context_window": True},
+        ]
+        return httpx.Response(200, json={"data": data})
+
+    mock_http(monkeypatch, respond)
+    preview = api.post("/api/llm/models", json=form).json()["models"]
+    assert not api.get("/api/llm/providers").json()["providers"]
+    assert not api.get("/api/llm/config").json()["configured"]
+    data = {**form, "discovered_models": preview}
+    if named:
+        pid = api.post("/api/llm/providers", json={**data, "name": "Studio example"}).json()["id"]
+    else:
+        pid = "manual"
+        assert api.post("/api/llm/config", json=data).json()["configured"]
+    reopened = TestClient(create_app(ws))
+    [profile] = reopened.get("/api/llm/providers").json()["providers"]
+    assert calls == ["http://local.test/v1/models"]
+    assert profile["id"] == pid and profile["models"] == ["proxy", "other"]
+    assert profile["display_names"]["proxy"] == "Primary"
+    assert profile["efforts"]["proxy"] == ["low", "high"]
+    assert profile["context_windows"] == {"proxy": 48_000, "other": 128_000}
+    assert profile["advertised_windows"] == {"proxy": 48_000}
+    cfg = llm_config.resolve_effective_llm_config(ws)
+    assert llm_config.effort_parameters(cfg, "high") == {"reasoning_effort": "high"}
+    assert llm_config.supports_images(cfg) is False
+    ref = f"{pid}::proxy"
+
+    def check_capacity(value, source):
+        usage = estimate_context_usage("q", [], model_id="proxy", model_ref=ref)
+        assert (usage["max_tokens"], usage["max_tokens_source"]) == (value, source)
+
+    check_capacity(48_000, "provider")
+    for tokens, expected in ((96_000, 96_000), (None, 48_000)):
+        saved = reopened.post("/api/llm/context-windows", json={"ref": ref, "tokens": tokens})
+        assert saved.json()["effective_tokens"] == expected
+        check_capacity(expected, "override" if tokens else "provider")
+
+    # A new account should not inherit old capabilities or ghost model IDs.
+    route = "/api/llm/providers" if named else "/api/llm/config"
+    assert reopened.post(route, json={"id": pid, "api_key": "new-account"}).is_success
+    [updated] = reopened.get("/api/llm/providers").json()["providers"]
+    assert updated["models"] == ["proxy"] and not updated["efforts"]["proxy"]
+    assert llm_config.supports_images(llm_config.resolve_effective_llm_config(ws)) is None
+    check_capacity(128_000, "estimate")
+
+
+def test_changing_default_provider_preserves_manual_api_and_session_choices(isolated_workspace):
+    ws = isolated_workspace
+    api = TestClient(create_app(ws))
+    manual = {"base_url": "http://manual.test", "protocol": "openai", "api_key": "manual-test", "model": "one"}
+    api.post("/api/llm/config", json=manual)
+    named = {
+        "name": "Demo",
+        "base_url": "http://named.test",
+        "protocol": "anthropic",
+        "api_key": "named-test",
+        "model": "two",
+    }
+    pid = api.post("/api/llm/providers", json=named).json()["id"]
+    assert api.post("/api/llm/config", json={"preferred_provider": "missing"}).status_code == 400
+    changed = api.post("/api/llm/config", json={"preferred_provider": pid})
+    assert changed.json()["active_source"] == pid and changed.json()["model"] == "two"
+    assert "named-test" not in changed.text and "manual-test" not in changed.text
+    assert llm_config.catalog(ws)[0]["id"] == pid
+    assert llm_config.resolve_effective_llm_config(ws, {"provider_id": "manual"}).model == "one"
+    assert api.post("/api/llm/providers", json={"id": pid, "name": "Updated", "model": "three"}).is_success
+    assert llm_config.resolve_effective_llm_config(ws).model == "three"
+    assert llm_config.resolve_effective_llm_config(ws).api_key == "named-test"
+    assert api.post("/api/llm/config", json={"preferred_provider": "manual"}).json()["model"] == "one"
+    assert llm_config.catalog(ws)[0]["id"] == "manual"
+    assert llm_config.resolve_effective_llm_config(ws, {"provider_id": pid, "model": "two"}).model == "two"
+    api.post("/api/llm/config", json={"preferred_provider": pid})
+    api.post("/api/llm/providers", json={"id": pid, "remove": True})
+    assert llm_config.resolve_effective_llm_config(ws).api_key == "manual-test"
+
+
+def test_malformed_and_late_refresh_cannot_replace_saved_catalog(isolated_workspace, monkeypatch):
+    ws = isolated_workspace
+    api = TestClient(create_app(ws))
+    manual = {"base_url": "http://first.test", "protocol": "openai", "api_key": "synthetic", "model": "one"}
+    llm_config.save_llm_settings(ws, {**manual, "discovered_models": ["two"]})
+    results = [
+        {"error": "unavailable", "data": []},
+        {"data": "invalid"},
+        {"data": [None, {}]},
+        {"data": [{"id": "stale"}]},
+    ]
+
+    def respond(_):
+        result = results.pop(0)
+        if not results:
+            next_account = {**manual, "base_url": "http://second.test", "discovered_models": ["three"]}
+            llm_config.save_llm_settings(ws, next_account)
+        return httpx.Response(200, json=result)
+
+    mock_http(monkeypatch, respond)
+    while results:
+        assert not api.post("/api/llm/models", json={"provider_id": "manual"}).json()["ok"]
+        assert llm_config.catalog(ws)[0]["models"] == ["one", "two" if results else "three"]
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+def test_llm_probes_do_not_report_http_200_errors_as_success(isolated_workspace, monkeypatch, protocol):
+    api = TestClient(create_app(isolated_workspace))
+    profile = {"base_url": "http://model.test", "protocol": protocol, "api_key": "test-only", "model": "proxy"}
+    api.post("/api/llm/config", json=profile).raise_for_status()
+    error = {"error": {"message": "synthetic provider failure"}}
+    if protocol == "anthropic":
+        success = {"content": [{"type": "text", "text": "OK"}]}
+        chunk = {"delta": {"text": "partial"}}
+        failure = "event: error\ndata: " + json.dumps(error)
+    else:
+        success = {"choices": [{"message": {"content": "OK"}}]}
+        chunk = {"choices": [{"delta": {"content": "partial"}}]}
+        failure = "data: " + json.dumps(error)
+    replies = iter([error, {}, success])
+
+    def respond(req):
+        if json.loads(req.content).get("stream"):
+            return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\n{failure}\n\ndata: [DONE]")
+        return httpx.Response(200, json=next(replies))
+
+    mock_http(monkeypatch, respond)
+    for expected in ("服务商返回错误", "未收到模型回复"):
+        ping = api.post("/api/llm/test", json={"provider_id": "manual"}).json()
+        assert not ping["ok"] and expected in ping["error"]
+    assert api.post("/api/llm/test", json={"provider_id": "manual"}).json()["reply_preview"] == "OK"
+    result = api.post("/api/llm/benchmark", json={"ref": "manual::proxy"}).json()
+    assert not result["ok"] and "错误" in result["error"] and "ttft_ms" not in result
+
+
 def test_provider_refresh_and_stream_benchmark(isolated_workspace, monkeypatch):
     ws = isolated_workspace
     client = TestClient(create_app(ws))

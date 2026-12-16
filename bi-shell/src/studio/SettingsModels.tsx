@@ -52,9 +52,11 @@ export function SettingsModels({
   const saved = savedSelection(llmStatus);
   const { protocol, model, customModelInput = '', remoteModels } = { ...saved, ...drafts[mode] };
   const selectedModel = customModelInput.trim() || model;
-  const ready =
-    showProfile ||
-    !!(apiKey.trim() || llmStatus?.manual.has_api_key);
+  const ready = showProfile || !!(apiKey.trim() || llmStatus?.manual.has_api_key);
+  const changedConnection =
+    protocol !== saved.protocol ||
+    !!apiKey.trim() ||
+    baseUrl.trim().replace(/\/+$/, '') !== (llmStatus?.manual.base_url ?? '').trim().replace(/\/+$/, '');
 
   function change(next?: Preset) {
     setEditing(next);
@@ -69,11 +71,16 @@ export function SettingsModels({
     const add = (m: LLMModelOption) => {
       if (m.id && !entries.has(m.id)) entries.set(m.id, m);
     };
-    for (const m of remoteModels || []) add(m);
+    const manual = !changedConnection && providers.find((p) => p.id === 'manual');
+    if (manual) {
+      for (const id of manual.models) add({ id, label: manual.display_names?.[id] || id });
+    } else {
+      for (const m of remoteModels || []) add(m);
+    }
     for (const id of llmStatus?.manual.custom_models || []) add({ id, label: id });
     add({ id: model, label: model });
     return Array.from(entries.values());
-  }, [remoteModels, llmStatus, mode, model]);
+  }, [remoteModels, llmStatus, changedConnection, providers, model]);
 
   function formPayload() {
     return {
@@ -87,12 +94,7 @@ export function SettingsModels({
   function probePayload() {
     if (showProfile) return { provider_id: profile.id, model: llmStatus?.model };
     // A saved provider ignores connection overrides. Only send form fields for a changed connection.
-    if (
-      protocol !== saved.protocol ||
-      apiKey.trim() ||
-      baseUrl.trim() !== llmStatus?.manual.base_url
-    )
-      return formPayload();
+    if (changedConnection) return formPayload();
     return { provider_id: 'manual', model: selectedModel };
   }
   async function perform(action: string, run: () => Promise<string>) {
@@ -109,23 +111,32 @@ export function SettingsModels({
   async function save() {
     const next = await request<PublicLLMStatus>('/api/llm/config', 'POST', {
       ...formPayload(),
+      // The first refresh is a preview: only persist its exact result on explicit save.
+      ...(changedConnection && remoteModels ? { discovered_models: remoteModels } : {}),
       ...(customModelInput.trim()
         ? { custom_models: Array.from(new Set([...(llmStatus?.manual.custom_models || []), selectedModel])) }
         : {}),
     });
     setBaseOverride(undefined);
     setApiKey('');
-    setDrafts((prev) => ({ ...prev, [mode]: { remoteModels } }));
+    setDrafts({});
     setEditing(undefined);
     onLlmSaved(next);
     setRevision((n) => n + 1);
+    window.dispatchEvent(new Event('bih:context-window-updated'));
     return '模型与 API 配置已保存';
   }
   async function refresh() {
     const payload = probePayload();
     const { models } = await request<{ models: LLMModelOption[] }>('/api/llm/models', 'POST', payload);
-    if ('provider_id' in payload) setRevision((n) => n + 1);
-    update({ remoteModels: models, model: model || models[0]?.id || '' });
+    if ('provider_id' in payload) {
+      setRevision((n) => n + 1);
+      window.dispatchEvent(new Event('bih:context-window-updated'));
+    }
+    // A replacement endpoint may not serve the previous default. An explicit
+    // custom ID still takes priority over this selection on save and test.
+    const replaceDefault = changedConnection && models.length > 0 && !models.some((m) => m.id === model);
+    update({ remoteModels: models, model: replaceDefault || !model ? models[0]?.id || '' : model });
     return `已获取 ${models.length} 个可用模型`;
   }
   async function test() {
@@ -181,7 +192,7 @@ export function SettingsModels({
                   disabled={busy}
                   onChange={(e) => {
                     setBaseOverride(e.target.value);
-                    update({ remoteModels: [] });
+                    update({ remoteModels: undefined });
                   }}
                   placeholder="https://api.example.org/v1"
                 />
@@ -195,7 +206,7 @@ export function SettingsModels({
                   autoComplete="off"
                   onChange={(e) => {
                     setApiKey(e.target.value);
-                    update({ remoteModels: [] });
+                    update({ remoteModels: undefined });
                   }}
                   placeholder={llmStatus?.manual.has_api_key ? '本地已有凭证，留空不修改' : '仅保存到本机'}
                 />
@@ -206,7 +217,7 @@ export function SettingsModels({
               <Select
                 disabled={busy}
                 value={protocol}
-                onChange={(e) => update({ protocol: e.target.value as typeof protocol, remoteModels: [] })}
+                onChange={(e) => update({ protocol: e.target.value as typeof protocol, remoteModels: undefined })}
               >
                 <option value="anthropic">Anthropic Messages</option>
                 <option value="openai">OpenAI Chat Completions</option>
@@ -263,7 +274,12 @@ export function SettingsModels({
         </div>
         {msg && <small role="status">{msg}</small>}
         <div className="llm-section-divider" />
-        <ModelCenter revision={revision} onProvidersChanged={reloadStatus} onProvidersLoaded={setProviders} />
+        <ModelCenter
+          revision={revision}
+          activeProvider={source === 'env' ? 'default' : source ?? undefined}
+          onProvidersChanged={reloadStatus}
+          onProvidersLoaded={setProviders}
+        />
       </section>
     </>
   );

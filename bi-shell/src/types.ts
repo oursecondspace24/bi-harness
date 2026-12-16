@@ -234,6 +234,9 @@ export interface LLMModelOption {
   id: string;
   label: string;
   description?: string;
+  efforts?: string[];
+  vision?: boolean;
+  context_window?: number;
 }
 
 export interface PublicLLMStatus {
@@ -597,7 +600,7 @@ export interface ContextUsage {
   system_tokens?: number;
   history_tokens?: number;
   max_tokens: number;
-  max_tokens_source?: 'override' | 'estimate';
+  max_tokens_source?: 'override' | 'provider' | 'estimate';
   model_ref?: string | null;
   usage_pct: number;
   auto_compact_threshold: number;

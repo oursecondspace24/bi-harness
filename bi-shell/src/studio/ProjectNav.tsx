@@ -14,10 +14,18 @@ import { Dropdown, Dialog } from '../components/ui';
 import { path, request } from './canvasStore';
 import type { Board, Session } from './Harness';
 
+export interface StandaloneFile {
+  project_id: string;
+  document_id: string;
+  title: string;
+  path: string;
+  exists: boolean;
+}
 export interface NavProject {
   id: string;
   title: string;
   folder?: string;
+  standalone?: StandaloneFile[];
 }
 interface NavActions {
   projects: NavProject[];
@@ -25,7 +33,7 @@ interface NavActions {
   onNewProject: () => void;
   onOpenFolder: () => void;
   onManage: () => void;
-  select: (pid: string, session?: string) => void;
+  select: (pid: string, session?: string, document?: string) => void;
 }
 interface NavProps extends NavActions {
   sessions: Session[];
@@ -96,6 +104,18 @@ function elapsed(iso?: string) {
   return new Date(iso).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
 }
 
+function LocalBoardLabel({ file }: { file: StandaloneFile }) {
+  const directory = file.path.slice(0, -file.title.length);
+  return (
+    <span className="hs-local-board">
+      {file.title}
+      <small>
+        {file.exists ? '本地草稿' : '原件失联'} · <bdi>{directory}</bdi>
+      </small>
+    </span>
+  );
+}
+
 function ProjectGroup({
   project,
   nav,
@@ -133,7 +153,10 @@ function ProjectGroup({
     return () => ctrl.abort();
   }, [project.id, active, expand, nav.jobs]);
   const sessions = active ? nav.sessions : recent;
-  const match = project.title.toLowerCase().includes(query);
+  const local = project.standalone?.[0];
+  const match =
+    project.title.toLowerCase().includes(query) ||
+    project.standalone?.some((file) => file.path.toLowerCase().includes(query));
   const list =
     sessions?.filter(
       (s) => s.session_id !== 'new' && !!s.archived === archived && (match || s.title.toLowerCase().includes(query)),
@@ -153,23 +176,44 @@ function ProjectGroup({
   return (
     <section className="hs-project" aria-label={project.title}>
       <div className="hs-line hs-project-row" data-current={active}>
+        {local && (
+          <button
+            className="hs-icon hs-local-toggle"
+            aria-label={`${project.title} 的聊天`}
+            aria-expanded={expand}
+            onClick={() => setOpen(!opened)}
+          >
+            <Glyph name="down" />
+          </button>
+        )}
         <button
           className="hs-row-main"
           title={project.folder || project.title}
-          aria-expanded={expand}
+          aria-expanded={local ? undefined : expand}
           onClick={() => {
+            if (local) {
+              setOpen(true);
+              select(project.id, undefined, local.document_id);
+              return;
+            }
             setOpen(!opened);
             if (!active && !opened && !query && !archived) select(project.id);
           }}
         >
-          <span className="hs-folder" data-open={expand}>
-            <IconFolder size={17} />
-            <Glyph name="down" />
-          </span>
-          <span>{project.title}</span>
+          {local ? (
+            <LocalBoardLabel file={local} />
+          ) : (
+            <>
+              <span className="hs-folder" data-open={expand}>
+                <IconFolder size={17} />
+                <Glyph name="down" />
+              </span>
+              <span>{project.title}</span>
+            </>
+          )}
           {!expand && running.length > 0 && <span role="status" className="hs-running" aria-label="运行中" />}
         </button>
-        {active && (
+        {active && !local && (
           <button className="hs-icon hs-row-hover" title="管理项目目录" onClick={nav.onManage}>
             <IconSettings size={15} />
           </button>
@@ -177,13 +221,26 @@ function ProjectGroup({
         <button
           className="hs-icon hs-row-hover"
           title={`在 ${project.title} 中新建聊天`}
-          onClick={() => select(project.id, 'new')}
+          onClick={() => select(project.id, 'new', local?.document_id)}
         >
           <Glyph name="compose" />
         </button>
       </div>
       {expand && (
         <div className="hs-session-rows">
+          {!archived &&
+            project.standalone?.slice(1).map((file) => (
+              <div key={file.document_id} className="hs-line">
+                <button
+                  className="hs-row-main"
+                  title={file.path}
+                  onClick={() => select(project.id, undefined, file.document_id)}
+                >
+                  <IconLayoutGrid />
+                  <LocalBoardLabel file={file} />
+                </button>
+              </div>
+            ))}
           {failed && !active ? (
             <small>无法载入会话</small>
           ) : !sessions ? (
@@ -448,11 +505,11 @@ export function ContextBar(
                 key={p.id}
                 title={p.folder}
                 onClick={() => {
-                  if (p.id !== current) props.select(p.id);
+                  if (p.id !== current) props.select(p.id, undefined, p.standalone?.[0]?.document_id);
                 }}
               >
-                <IconFolder />
-                {p.title}
+                {p.standalone ? <IconLayoutGrid /> : <IconFolder />}
+                {p.standalone ? <LocalBoardLabel file={p.standalone[0]} /> : p.title}
                 {p.id === current ? ' ✓' : ''}
               </button>
             ))}

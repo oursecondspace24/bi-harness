@@ -7,24 +7,29 @@ from typing import Any
 
 import httpx
 
-from bi_harness.agent.llm_config import ResolvedLLMConfig, output_limit
+from bi_harness.agent.llm_config import ResolvedLLMConfig, advertised_windows, output_limit
 from bi_harness.core.errors import HarnessError
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 
 
 def get_model_context_window(model_id: str, *, model_ref: str | None = None) -> int:
     """Return conservative context window size in tokens for the selected model."""
+    return _context_capacity(model_id, model_ref)[0]
+
+
+def _context_capacity(model_id: str, model_ref: str | None) -> tuple[int, str]:
     if model_ref:
         from bi_harness.core.global_config import load_model_context_windows
 
         if (configured := load_model_context_windows().get(model_ref)) is not None:
-            return configured
+            return configured, "override"
+        pid, _, mid = model_ref.partition("::")
+        if capacity := advertised_windows().get(pid, {}).get(mid):
+            return capacity, "provider"
     m = (model_id or "").lower()
     if any(k in m for k in ("claude", "opus", "sonnet", "haiku", "gemini", "gpt-5", "o3", "o4")):
-        return 200_000
-    if any(k in m for k in ("gpt-4", "deepseek", "qwen", "llama", "codex")):
-        return 128_000
-    return 128_000
+        return 200_000, "estimate"
+    return 128_000, "estimate"
 
 
 def estimate_tokens(text: str) -> int:
@@ -72,19 +77,14 @@ def estimate_context_usage(
     # Include tool schema overhead (~3200 tokens for BI Harness toolset)
     tool_overhead = 3200
     used = sys_tokens + hist_tokens + tool_overhead
-    configured_window = None
-    if model_ref:
-        from bi_harness.core.global_config import load_model_context_windows
-
-        configured_window = load_model_context_windows().get(model_ref)
-    max_tokens = configured_window or get_model_context_window(model_id)
+    max_tokens, source = _context_capacity(model_id, model_ref)
     usage_pct = round(min(100.0, (used / max(1, max_tokens)) * 100.0), 1)
     return {
         "used_tokens": used,
         "system_tokens": sys_tokens,
         "history_tokens": hist_tokens,
         "max_tokens": max_tokens,
-        "max_tokens_source": "override" if configured_window is not None else "estimate",
+        "max_tokens_source": source,
         "model_ref": model_ref,
         "usage_pct": usage_pct,
         "auto_compact_threshold": auto_compact_threshold,

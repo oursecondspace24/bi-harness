@@ -11,6 +11,7 @@ import {
 } from '../platform/bridge';
 import { clearCanvas, useCanvas } from './canvasStore';
 import type { Session } from './Harness';
+import type { StandaloneFile } from './ProjectNav';
 import { StudioApp } from './StudioApp';
 
 // Exercise the real project navigation, settings, composer, picker, canvas store and shell.
@@ -66,7 +67,7 @@ const provider = {
   efforts: { alpha: ['low'], beta: ['low', 'high'] },
 };
 
-function start(configured = true) {
+function start(configured = true, local?: StandaloneFile[]) {
   const sessions: Session[] = [
     { ...blank, session_id: 'sales', title: '销售分析', document_id: board.document_id },
     { ...blank, session_id: 'notes', title: '口径笔记' },
@@ -80,12 +81,17 @@ function start(configured = true) {
     manual: { custom_models: [], has_api_key: false, base_url: '', protocol: 'openai', model: '' },
   };
   const project = { project_id: 'demo', title: '示例项目' };
+  const documents = () =>
+    local?.filter((item) => item.project_id === 'demo').map((item) => ({ ...board, ...item })) || [board];
   http.mockImplementation(async (url, init) => {
+    if (url === '/api/studio/standalone') return ok({ documents: local || [] });
+    if (url.startsWith('/api/studio/bootstrap') && local)
+      return ok({ project_id: '', ui_state: { left_open: false }, recent: [], warning: '默认目录不可用' });
     if (url.startsWith('/api/studio/bootstrap'))
       return ok({ project_id: project.project_id, ui_state: {}, recent: [] });
     if (url === '/api/documents/open') return ok({ project_id: project.project_id, document_id: board.document_id });
-    if (url === '/api/projects/demo/documents') return ok({ documents: [board] });
-    if (url === '/api/projects') return ok({ projects: [project] });
+    if (url === '/api/projects/demo/documents') return ok({ documents: documents() });
+    if (url === '/api/projects') return ok({ projects: local ? [] : [project] });
     if (url === '/api/llm/providers') return ok({ providers: configured ? [provider] : [] });
     if (url === '/api/llm/config') return ok(llm_status);
     if (url === '/api/agent/jobs') return ok({ jobs: [], running: [] });
@@ -103,18 +109,19 @@ function start(configured = true) {
       Object.assign(session, JSON.parse(String(init.body)));
       return ok(session);
     }
-    if (url.startsWith('/api/projects/demo/overview?') || url.startsWith('/api/projects/demo/documents/b1/overview?')) {
+    if (/^\/api\/projects\/demo\/(documents\/b[12]\/)?overview\?/.test(url)) {
       const sid = new URL(url, 'http://studio.test').searchParams.get('session_id');
       const session = sessions.find((s) => s.session_id === sid) || blank;
       // A document-scoped overview wins even when the draft chat has no journal yet.
-      const document_id = url.includes('/documents/b1/') ? board.document_id : session.document_id || '';
+      const document_id = url.match(/\/documents\/(b[12])\//)?.[1] || session.document_id || '';
       return ok({
         project_id: 'demo',
+        standalone: !!local,
         state: project,
         session,
         sessions,
         document_id,
-        documents: [board],
+        documents: documents(),
         llm_status,
         revisions: {},
         history: {},
@@ -193,6 +200,62 @@ test('a native BIHX launch opens the exact path in preview, without creating a s
   expect(opened).toHaveLength(1);
   expect(JSON.parse(String(opened[0][1]?.body))).toEqual({ path });
   expect(useCanvas.getState().documentId).toBe(board.document_id);
+  expect(sessionWrites()).toEqual([]);
+});
+
+test('without a project, recover an offline draft and its history, distinguishing equal names by folder', async () => {
+  const first = { project_id: 'demo', document_id: 'b1', path: '/甲/销售.bihx', title: '销售.bihx', exists: false };
+  const other = { ...first, project_id: 'other', path: '/乙/销售.bihx', exists: true };
+  const copy = { ...first, document_id: 'b2', path: '/甲/另存.bihx', title: '另存.bihx', exists: true };
+  start(true, [first, other, copy]);
+  fireEvent.click(await screen.findByRole('button', { name: '查看本地看板草稿' }));
+  const nav = within(screen.getByRole('navigation', { name: '项目和会话' }));
+  expect(nav.getByTitle(other.path).textContent).toContain('本地草稿 · /乙/');
+  expect(nav.getByTitle(first.path).textContent).toContain('原件失联 · /甲/');
+  fireEvent.click(nav.getByTitle(first.path));
+  await screen.findByText('Test board preview');
+  expect(useCanvas.getState().documentId).toBe('b1');
+  expect(urls()).toContain('/api/projects/demo/documents/b1/overview?session_id=new');
+  fireEvent.click(nav.getByTitle('销售分析'));
+  await screen.findByText('记录 sales');
+  fireEvent.click(nav.getByTitle(copy.path));
+  await waitFor(() => expect(useCanvas.getState().documentId).toBe('b2'));
+  expect(urls()).not.toContain('/api/documents/open');
+  expect(urls()).not.toContain('/api/workspaces/open');
+  expect(sessionWrites()).toEqual([]);
+  // Selecting the same copy via the explicit Open action must not change the earlier session, either.
+  fireEvent.click(nav.getByTitle('销售分析'));
+  await screen.findByText('记录 sales');
+  intercept('/api/documents/open', async () => ok(copy));
+  fireEvent.click(screen.getByTitle('更多操作'));
+  fireEvent.click(screen.getByText('独立打开 .bihx…'));
+  const open = within(await screen.findByRole('dialog', { name: '独立打开看板' }));
+  fireEvent.change(open.getByRole('textbox'), { target: { value: copy.path } });
+  fireEvent.click(open.getByRole('button', { name: '打开' }));
+  await waitFor(() => expect(useCanvas.getState().documentId).toBe('b2'));
+  expect(sessionWrites()).toEqual([]);
+});
+
+test('the independent draft label follows Save As and notices a moved original on focus', async () => {
+  const file = { project_id: 'demo', document_id: 'b1', path: '/甲/原件.bihx', title: '原件.bihx', exists: true };
+  const local = [file];
+  start(true, local);
+  fireEvent.click(await screen.findByRole('button', { name: '查看本地看板草稿' }));
+  fireEvent.click(screen.getByTitle(file.path));
+  const save = await screen.findByTitle('保存看板 (Ctrl/⌘+S)');
+  const renamed = { ...file, path: '/甲/原件 副本.bihx', title: '原件 副本.bihx' };
+  intercept('/api/projects/demo/documents/b1/save', async () => {
+    local[0] = renamed;
+    return ok({ ...board, ...renamed });
+  });
+  fireEvent.keyDown(save, { key: 's', metaKey: true, shiftKey: true });
+  fireEvent.click(await screen.findByRole('button', { name: '保存文件' }));
+  const nav = within(screen.getByRole('navigation', { name: '项目和会话' }));
+  expect((await nav.findByTitle(renamed.path)).textContent).toContain('本地草稿');
+  expect(nav.queryByTitle(file.path)).toBeNull();
+  local[0] = { ...renamed, exists: false };
+  fireEvent.focus(window);
+  await waitFor(() => expect(nav.getByTitle(renamed.path).textContent).toContain('原件失联'));
   expect(sessionWrites()).toEqual([]);
 });
 

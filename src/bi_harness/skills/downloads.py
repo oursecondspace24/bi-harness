@@ -12,6 +12,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import quote
 
+import yaml
 from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel
 
@@ -128,7 +129,19 @@ def revoke(skill_id=None, *, external_only=False):
                 _links.pop(key)
 
 
-def _archive(ws, project, skill_id):
+def _agent_instructions(ws: Workspace, item: dict) -> bytes:
+    """Built-ins use the same analysis method but different tools outside Studio."""
+    title = item["title"]
+    header = yaml.safe_dump(
+        {"name": item["name"], "description": f"{title}。通过 BI Harness MCP 分析数据或制作看板。"},
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    guide = (ws.root / "prompts" / "mcp_skill.md").read_text(encoding="utf-8")
+    return f"---\n{header}---\n# {title}\n\n{item['description']}\n\n{guide}".encode("utf-8")
+
+
+def _archive(ws, project, skill_id, *, for_agent=False):
     item = next((it for it, _ in registry.inventory(ws, project) if it["id"] == skill_id), None)
     if not item or not item["enabled"] or item["shadowed"]:
         raise NotFoundError("该技能已关闭或不可用")
@@ -136,6 +149,8 @@ def _archive(ws, project, skill_id):
     if root.is_symlink() or not (root / "SKILL.md").is_file() or (root / "SKILL.md").is_symlink():
         raise HarnessError("仅支持包含 SKILL.md 的本地技能目录")
     archive = io.BytesIO()
+    # Bind the link to the original files even when the exported instructions differ.
+    hashes = {}
     with zipfile.ZipFile(archive, "w") as z:
         for relative in registry._files(root):
             if any(part.startswith(".") for part in relative.parts) or _exclude_from_share(relative):
@@ -144,13 +159,20 @@ def _archive(ws, project, skill_id):
             if not source.resolve().is_relative_to(root.resolve()) or "\\" in relative.as_posix():
                 raise HarnessError("技能目录包含异常路径")
             member = zipfile.ZipInfo(f"{item['name']}/{relative.as_posix()}")
-            z.writestr(member, source.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+            data = source.read_bytes()
+            hashes[member.filename] = fingerprint(data)
+            if item["scope"] == "builtin" and relative == Path("SKILL.md"):
+                instructions = _agent_instructions(ws, item)
+                hashes["agent"] = fingerprint(instructions)
+                if for_agent:
+                    data = instructions
+            z.writestr(member, data, compress_type=zipfile.ZIP_DEFLATED)
     if archive.tell() > registry._LIMIT:
         raise HarnessError("技能包过大")
-    return item, archive.getvalue()
+    return item, archive.getvalue(), fingerprint(hashes)
 
 
-def local_archive(ws: Workspace, url: str) -> bytes:
+def local_archive(ws: Workspace, url: str, *, for_agent=False) -> bytes:
     """Resolve an issued capability without fetching arbitrary HTTP URLs."""
     with registry._LOCK, registry._errors():
         revoke()
@@ -158,11 +180,11 @@ def local_archive(ws: Workspace, url: str) -> bytes:
         link = _links.get(key)
         if link and link.ws is ws and link.url == url:
             try:
-                _, content = _archive(ws, link.project, link.skill_id)
+                _, content, digest = _archive(ws, link.project, link.skill_id, for_agent=for_agent)
             except (OSError, HarnessError):
                 _links.pop(key, None)
                 raise
-            if link.digest == fingerprint(content):
+            if link.digest == digest:
                 return content
             _links.pop(key, None)
         raise NotFoundError("技能链接无效或已过期，请重新生成")
@@ -185,14 +207,14 @@ def router(ws: Workspace):
         port = _port(request)
         project = ws.get_project(body.project_id) if body.project_id else None
         with registry._LOCK, registry._errors():
-            item, content = _archive(ws, project, body.id)
+            item, _, digest = _archive(ws, project, body.id, for_agent=True)
             revoke(body.id)
             while len(_links) >= 64:
                 del _links[next(iter(_links))]
             key = secrets.token_urlsafe(32)
             url = f"http://127.0.0.1:{port}/skills/{quote(item['name'])}/{key}.zip"
             _links[key] = Link(
-                ws, project, body.id, item["scope"] != "builtin", fingerprint(content), url, time.monotonic() + TTL
+                ws, project, body.id, item["scope"] != "builtin", digest, url, time.monotonic() + TTL
             )
             return {"url": url, "text": f"下载并安装此Skill {url}", "expires_in": TTL}
 
@@ -205,7 +227,7 @@ def router(ws: Workspace):
     @api.get("/skills/{name}/{key}.zip", include_in_schema=False)
     def download(name: str, key: str, request: Request):
         port = _port(request)
-        content = local_archive(ws, f"http://127.0.0.1:{port}/skills/{quote(name)}/{key}.zip")
+        content = local_archive(ws, f"http://127.0.0.1:{port}/skills/{quote(name)}/{key}.zip", for_agent=True)
         return Response(
             content,
             media_type="application/zip",

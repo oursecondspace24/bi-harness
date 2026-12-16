@@ -13,6 +13,7 @@ import zipfile
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+import yaml
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -36,7 +37,7 @@ async def check_mcp(config, env, project_id, filename, document_id, table):
             init = await client.initialize()
             assert "document_open" in (init.instructions or "")
             tools = await client.list_tools()
-            required = {"project_list", "document_open", "document_read", "widget_get", "widget_patch"}
+            required = {"project_list", "document_open", "document_create", "document_read", "widget_get", "widget_patch"}
             assert required <= {tool.name for tool in tools.tools}
 
             async def call(name, **args):
@@ -48,6 +49,8 @@ async def check_mcp(config, env, project_id, filename, document_id, table):
 
             projects = await call("project_list")
             assert any(p["project_id"] == project_id for p in projects["projects"])
+            new = await call("document_create", project_id=project_id, title="New board", session_id="new")
+            assert new["preview_requested"] and new["dirty"] and not new["path"]
             opened = await call("document_open", project_id=project_id, path=filename)
             assert opened["project_id"] == project_id and opened["document_id"] == document_id
             assert opened["preview_requested"] and opened["title"] == "report"
@@ -73,6 +76,32 @@ async def check_mcp(config, env, project_id, filename, document_id, table):
             )
             assert edited["revision"] != heading["revision"]
             return edited["widget"]
+
+
+def check_mcp_client(api, config):
+    """After check_mcp validates the executable and isolated paths, discover the same sidecar over stdio."""
+    assert api("settings/global")["settings"]["mcp_client"] is False
+    assert api("mcp/servers")["servers"] == {}
+    entry = {key: config[key] for key in ("command", "args", "env")}
+    try:
+        api("settings/global", {"mcp_client": True})
+        api("mcp/servers", {"servers": {"smoke": {**entry, "enabled": True}}})
+        found = api("mcp/servers/smoke/discover", {})
+        assert found["ok"], found.get("message") or found.get("error")
+        tools = {item["name"]: item for item in found["tools"]}
+        assert {"project_list", "document_open", "document_create", "widget_patch"} <= tools.keys()
+        assert tools["document_open"]["full_name"] == "mcp__smoke__document_open"
+        schema = tools["document_open"]["inputSchema"]
+        assert schema["type"] == "object" and {"project_id", "path"} <= set(schema["required"])
+        assert schema["properties"]["path"]["type"] == "string"
+        assert api("mcp/servers")["cached_tools"] == {"smoke": found["tools"]}
+        disabled = api("mcp/servers", {"servers": {"smoke": {**entry, "enabled": False}}})
+        assert not disabled["servers"]["smoke"]["enabled"] and not disabled["cached_tools"]
+    finally:
+        api("settings/global", {"mcp_client": False})
+        api("mcp/servers", {"servers": {}})
+        assert api("mcp/servers") == {"servers": {}, "cached_tools": {}}
+        assert api("settings/global")["settings"]["mcp_client"] is False
 
 
 server = Path(sys.argv[1]).resolve()
@@ -159,6 +188,10 @@ with tempfile.TemporaryDirectory() as tmp:
         with urlopen(link["url"], timeout=12) as response, zipfile.ZipFile(io.BytesIO(response.read())) as archive:
             assert "gap/SKILL.md" in archive.namelist()
             assert all(name.startswith("gap/") for name in archive.namelist())
+            start, header, body = archive.read("gap/SKILL.md").decode("utf8").split("---\n", 2)
+            meta = yaml.safe_load(header)
+            assert not start and meta["name"] == "gap" and meta["description"]
+            assert "`document_open`" in body and "`document_create`" in body and "dashboard_draft" not in body
         assert api("projects/smoke/files/run-python", {"code": "print(7 * 6)"})["stdout"].strip() == "42"
         api("projects/smoke/files/run-sql", {"sql": "create table sales as select 42 as n"})
         draft = api(
@@ -191,6 +224,7 @@ with tempfile.TemporaryDirectory() as tmp:
             config = api("mcp/connection-config")
             assert config["enabled"] is True
             edited = asyncio.run(check_mcp(config, env, profile["project_id"], file.name, opened["document_id"], table))
+            check_mcp_client(api, config)
             # Read the actual project draft from the separate Studio sidecar, not the standalone copy.
             board_path = f"{project}/documents/{opened['document_id']}"
             overview = api(f"{board_path}/overview?session_id=new")
@@ -219,7 +253,8 @@ with tempfile.TemporaryDirectory() as tmp:
             assert api("mcp/connection-config")["enabled"] is False
         print(
             "PASS: clean startup, project, mentions, skill ZIP, Python, isolated BIHX v3 sources, save/open, "
-            "widget query and bundled MCP stdio (project_list, document_open, widget_get, card tree, hero patch -> HTTP + SSE)"
+            "widget query, MCP client discovery/disable and bundled MCP stdio "
+            "(project_list, document_create, document_open, widget_get, card tree, hero patch -> HTTP + SSE)"
         )
     finally:
         proc.terminate()

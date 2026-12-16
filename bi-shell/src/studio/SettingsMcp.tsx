@@ -85,7 +85,7 @@ export function SettingsMcp({ enabled, projectId }: { enabled: boolean; projectI
     <section className="pref-card">
       <h3>连接 BI Harness MCP</h3>
       <small>
-        将配置复制到其他 Agent 的 MCP 配置中。连接前请先开启上方的 MCP 服务端；此配置只含本机路径，不含模型密钥。
+        开启上方的 MCP 服务端并保存更改，再将配置复制到其他 Agent 的 MCP 配置中。配置只含本机路径，不含模型密钥。
       </small>
       <label className="pref-row">
         配置格式

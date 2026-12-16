@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -283,18 +284,18 @@ def _project_metadata(path: Path) -> dict[str, Any]:
     return {}
 
 
-def _standalone_info(root: Path) -> dict[str, Any] | None:
+def _standalone_files(root: Path) -> Iterator[tuple[dict[str, Any], Path]]:
     """A successfully opened BIHX already has a durable, application-owned registry entry."""
     from bi_harness.core.global_config import make_folder_id
 
     runtime = root / ".bih"
     docs = runtime / "documents"
     if not re.fullmatch("[a-f0-9]{24}", root.name) or any(p.is_symlink() for p in (root.parent, root, runtime, docs)):
-        return None
+        return
     state = _project_metadata(runtime / "state.json")
     pid = make_folder_id(root)
     if state.get("project_id") != pid or state.get("layout") != "folder":
-        return None
+        return
     # open_file creates the runtime *before* validating the package. Only a
     # published local.json makes a standalone board discoverable. Never touch
     # the external archive or inspect its parent, datasets, page or sessions.
@@ -303,15 +304,43 @@ def _standalone_info(root: Path) -> dict[str, Any] | None:
             continue
         path = _project_metadata(folder / "local.json").get("path")
         if isinstance(path, str) and Path(path).suffix.lower() == ".bihx" and (folder / "page.json").is_file():
-            return {
-                "project_id": pid,
-                "title": Path(path).name,
-                "layout": "folder",
-                "standalone": True,
-                "document_id": folder.name,
-                "phase": state.get("phase", "phase_1_discovery"),
-            }
-    return None
+            yield (
+                {
+                    "project_id": pid,
+                    "title": Path(path).name,
+                    "layout": "folder",
+                    "standalone": True,
+                    "document_id": folder.name,
+                    "phase": state.get("phase", "phase_1_discovery"),
+                },
+                Path(path),
+            )
+
+
+def _standalone_info(root: Path) -> dict[str, Any] | None:
+    # CLI/MCP list one project, without disclosing its local file paths.
+    return next((info for info, _ in _standalone_files(root)), None)
+
+
+def standalone_files() -> Iterator[tuple[Path, dict[str, Any], Path]]:
+    """Walk only published standalone metadata, including files saved under a new name."""
+    folder = _existing_home() / "standalone"
+    if not folder.is_symlink():
+        for root in sorted(folder.glob("*")):
+            for info, path in _standalone_files(root):
+                yield root, info, path
+
+
+def standalone_home(file: Path) -> Path:
+    """Save As keeps the draft, session log and source bindings in the original runtime."""
+    from bi_harness.core.storage import fingerprint
+
+    original = _existing_home() / "standalone" / fingerprint(str(file))[:24]
+    if original.is_dir() and any(path == file for _, path in _standalone_files(original)):
+        return original
+    matches = {root for root, _, path in standalone_files() if path == file}
+    # Never choose arbitrarily between two unrelated drafts of the same path.
+    return next(iter(matches)) if len(matches) == 1 else original
 
 
 def ensure_project_runtime_initialized(

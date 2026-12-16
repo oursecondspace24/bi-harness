@@ -1,5 +1,6 @@
-import { Select, Checkbox, Tooltip } from '../components/ui';
+import { Combobox, Select, Checkbox, Tooltip } from '../components/ui';
 import { useState, useEffect, useRef } from 'react';
+import type { LLMModelOption } from '../types';
 import { NativeDialog } from './NativeDialog';
 import { path, request } from './canvasStore';
 import { isTauriRuntime, confirmAction } from '../platform/bridge';
@@ -33,10 +34,13 @@ export type Provider = {
   id: string;
   name: string;
   models: string[];
+  model?: string;
+  base_url?: string;
   protocol?: 'openai' | 'anthropic';
   efforts?: Record<string, string[]>;
   effort_overrides?: Record<string, string[]>;
   context_windows?: Record<string, number>;
+  advertised_windows?: Record<string, number>;
   context_window_overrides?: Record<string, number>;
   display_names?: Record<string, string>;
 };
@@ -59,10 +63,12 @@ export const models = (providers: Provider[]) =>
   providers.flatMap((p) =>
     p.models.filter(Boolean).map((m) => ({
       id: p.id + '::' + m,
+      modelId: m,
       label: `${p.name} / ${p.display_names?.[m] || m}`,
       efforts: p.efforts?.[m] || [],
       contextWindow: p.context_windows?.[m] ?? 128_000,
       contextWindowConfigured: p.context_window_overrides?.[m] !== undefined,
+      contextWindowAdvertised: p.advertised_windows?.[m] !== undefined,
     })),
   );
 export function BoardDialog({
@@ -233,6 +239,177 @@ const levels = [
   ['xhigh', '极高'],
   ['max', '最高'],
 ];
+function ProviderEditor({
+  provider,
+  close,
+  saved,
+}: {
+  provider?: Provider;
+  close: () => void;
+  saved: () => void;
+}) {
+  const [name, setName] = useState(provider?.name || '');
+  const [baseUrl, setBaseUrl] = useState(provider?.base_url || '');
+  const [protocol, setProtocol] = useState(provider?.protocol || 'openai');
+  const [key, setKey] = useState('');
+  const [model, setModel] = useState(provider?.model || provider?.models[0] || '');
+  const [discovered, setDiscovered] = useState<LLMModelOption[]>();
+  const [busy, setBusy] = useState<'refresh' | 'save'>();
+  const [error, setError] = useState('');
+  // Preserve an existing endpoint verbatim: changing it invalidates the provider's cached models.
+  const url = baseUrl.trim();
+  const sameConnection = provider && !key.trim() && protocol === provider.protocol && url === provider.base_url;
+  const connection = { base_url: url, protocol, ...(key.trim() ? { api_key: key.trim() } : {}) };
+  const choices =
+    discovered ?? (sameConnection ? provider.models.map((id) => ({ id, label: provider.display_names?.[id] || id })) : []);
+
+  function invalidateDiscovery() {
+    if (discovered?.some((option) => option.id === model)) setModel('');
+    setDiscovered(undefined);
+    setError('');
+  }
+  async function refresh() {
+    if (busy || (!sameConnection && !key.trim())) return;
+    setBusy('refresh');
+    setError('');
+    try {
+      // A new profile must never fall back to the global API. An unchanged,
+      // saved connection can use its own credentials without reading them here.
+      const result = await request<{ models: LLMModelOption[] }>(
+        '/api/llm/models',
+        'POST',
+        sameConnection ? { provider_id: provider.id } : connection,
+      );
+      setDiscovered(result.models);
+      const replaceDefault =
+        !sameConnection && model === provider?.model && result.models.length > 0 && !result.models.some((m) => m.id === model);
+      if (!model.trim() || replaceDefault) setModel(result.models[0]?.id || '');
+    } catch (e) {
+      setError(`刷新失败：${String(e)}`);
+    } finally {
+      setBusy(undefined);
+    }
+  }
+  return (
+    <NativeDialog open title={provider ? '编辑服务商' : '添加服务商'} onClose={close} busy={!!busy}>
+      <form
+        className="hs-stack provider-add"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (busy) return;
+          setBusy('save');
+          setError('');
+          try {
+            await request('/api/llm/providers', 'POST', {
+              ...(provider ? { id: provider.id } : {}),
+              ...connection,
+              name: name.trim(),
+              model: model.trim(),
+              ...(discovered ? { discovered_models: discovered } : {}),
+            });
+            saved();
+          } catch (e) {
+            setError(`保存失败：${String(e)}`);
+            setBusy(undefined);
+          }
+        }}
+      >
+        <label>
+          服务商名称
+          <input name="name" required disabled={!!busy} value={name} onChange={(e) => setName(e.target.value)} />
+        </label>
+        <label>
+          API Base URL
+          <input
+            name="base_url"
+            type="url"
+            placeholder="https://api.example.org/v1"
+            required
+            disabled={!!busy}
+            value={baseUrl}
+            onChange={(e) => {
+              setBaseUrl(e.target.value);
+              invalidateDiscovery();
+            }}
+          />
+        </label>
+        <label className="pref-row">
+          接口协议
+          <Select
+            name="protocol"
+            aria-label="服务商接口协议"
+            disabled={!!busy}
+            value={protocol}
+            onChange={(e) => {
+              setProtocol(e.target.value as typeof protocol);
+              invalidateDiscovery();
+            }}
+          >
+            <option value="openai">OpenAI 兼容</option>
+            <option value="anthropic">Anthropic</option>
+          </Select>
+        </label>
+        <label>
+          API Key
+          <input
+            type="password"
+            name="api_key"
+            autoComplete="off"
+            required={!provider}
+            placeholder={provider ? '留空则保留已保存的密钥' : '仅保存到本机'}
+            disabled={!!busy}
+            value={key}
+            onChange={(e) => {
+              setKey(e.target.value);
+              invalidateDiscovery();
+            }}
+          />
+        </label>
+        {provider && !sameConnection && !key.trim() && <small>地址或协议已变更，刷新前请重新输入密钥。</small>}
+        <div className="pref-row">
+          {choices.length > 0 && (
+            <Combobox
+              aria-label="服务商默认模型"
+              disabled={!!busy}
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+            >
+              <option value="">手动填写模型 ID</option>
+              {choices.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label === item.id ? item.id : `${item.label} (${item.id})`}
+                </option>
+              ))}
+            </Combobox>
+          )}
+          <button
+            type="button"
+            className="cdx-btn"
+            disabled={!!busy || !/^https?:\/\/\S+$/.test(url) || (!sameConnection && !key.trim())}
+            onClick={() => void refresh()}
+          >
+            {busy === 'refresh' ? '正在刷新…' : '刷新模型'}
+          </button>
+        </div>
+        {discovered && <small role="status">已获取 {discovered.length} 个模型，可选择或手动填写默认模型 ID。</small>}
+        <label>
+          默认模型 ID
+          <input name="model" required disabled={!!busy} value={model} onChange={(e) => setModel(e.target.value)} />
+        </label>
+        {error && <small role="alert">{error}</small>}
+        <div className="pref-actions">
+          <button type="button" className="cdx-btn" disabled={!!busy} onClick={close}>
+            取消
+          </button>
+          <button className="cdx-btn cdx-btn-dark" disabled={!!busy}>
+            {busy === 'save' ? '保存中…' : '保存服务商'}
+          </button>
+        </div>
+      </form>
+    </NativeDialog>
+  );
+}
+
 type EffortDraft = { ref: string; label: string; levels: string[]; auto: boolean };
 type ContextWindowDraft = {
   ref: string;
@@ -240,16 +417,21 @@ type ContextWindowDraft = {
   tokens: string;
   effectiveTokens: number;
   configured: boolean;
+  advertised?: number;
 };
 export function ModelCenter({
+  activeProvider,
   onProvidersChanged,
   onProvidersLoaded,
   revision,
 }: {
+  activeProvider?: string;
   onProvidersChanged?: () => Promise<void>;
   onProvidersLoaded?: (providers: Provider[]) => void;
   revision?: number;
 }) {
+  const [providerEditor, editProvider] = useState<Provider | 'new'>();
+  const [changingProvider, setChangingProvider] = useState(false);
   const [editing, edit] = useState<EffortDraft>();
   const [effortError, fail] = useState('');
   const [saving, save] = useState(false);
@@ -285,6 +467,28 @@ export function ModelCenter({
     void load().catch((e) => say(String(e)));
   }, [revision]);
   useEffect(() => () => ctrl.current?.abort(), []);
+  async function reloadProviders(message: string) {
+    setChangingProvider(true);
+    try {
+      await Promise.all([load(), onProvidersChanged?.()]);
+      window.dispatchEvent(new Event('bih:context-window-updated'));
+      say(message);
+    } catch (e) {
+      say(`${message}，但重新加载失败：${String(e)}`);
+    } finally {
+      setChangingProvider(false);
+    }
+  }
+  async function setDefault(provider: Provider) {
+    setChangingProvider(true);
+    try {
+      await request('/api/llm/config', 'POST', { preferred_provider: provider.id });
+      await reloadProviders(`已将「${provider.name}」设为默认服务商`);
+    } catch (e) {
+      setChangingProvider(false);
+      say(`设置默认服务商失败：${String(e)}`);
+    }
+  }
   async function run() {
     toggle(true);
     const abort = new AbortController();
@@ -311,56 +515,63 @@ export function ModelCenter({
       toggle(false);
     }
   }
+  const query = q.trim().toLowerCase();
   const filtered = models(providers)
-    .filter((m) => m.label.toLowerCase().includes(q.toLowerCase()))
+    .filter((m) => m.label.toLowerCase().includes(query) || m.modelId.toLowerCase().includes(query))
     .sort((a, b) => Number(fav.includes(b.id)) - Number(fav.includes(a.id)));
   return (
     <div className="provider-center">
       <h3>服务商与可用模型 · {models(providers).length} 个模型</h3>
       <small>在此添加其他 API 服务商、刷新模型、配置思考强度并测速。</small>
       <div className="hs-stack">
-        <details>
-          <summary>添加服务商</summary>
-          <form
-            className="hs-stack provider-add"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              const form = e.currentTarget;
-              try {
-                await request('/api/llm/providers', 'POST', Object.fromEntries(new FormData(form)));
-                form.reset();
-                await Promise.all([load(), onProvidersChanged?.()]);
-                say('服务商已添加');
-              } catch (err) {
-                say(String(err));
-              }
+        <button type="button" className="cdx-btn" disabled={busy || changingProvider} onClick={() => editProvider('new')}>
+          添加服务商
+        </button>
+        {providerEditor && (
+          <ProviderEditor
+            provider={providerEditor === 'new' ? undefined : providerEditor}
+            close={() => editProvider(undefined)}
+            saved={() => {
+              editProvider(undefined);
+              void reloadProviders(providerEditor === 'new' ? '服务商已添加' : '服务商已更新');
             }}
-          >
-            <input name="name" placeholder="服务商名称" required />
-            <input type="url" name="base_url" placeholder="API Base URL" required />
-            <Select name="protocol" aria-label="接口协议">
-              <option value="openai">OpenAI 兼容</option>
-              <option value="anthropic">Anthropic</option>
-            </Select>
-            <input type="password" name="api_key" autoComplete="off" placeholder="API Key" required />
-            <input name="model" placeholder="默认模型 ID" required />
-            <button className="cdx-btn">保存服务商</button>
-          </form>
-        </details>
+          />
+        )}
         {providers.map((p) => (
-          <div key={p.id} className="hs-row">
+          <div key={p.id} className="hs-row" style={{ flexWrap: 'wrap' }}>
             <b style={{ flex: 1 }}>
               {p.name} · {p.models.length}
             </b>
+            {p.id !== activeProvider && (p.id === 'manual' || p.id.length === 32) && (
+              <button
+                type="button"
+                className="cdx-btn"
+                disabled={busy || changingProvider}
+                onClick={() => void setDefault(p)}
+              >
+                设为默认
+              </button>
+            )}
+            {p.id.length === 32 && (
+              <button
+                type="button"
+                className="cdx-btn"
+                disabled={busy || changingProvider}
+                onClick={() => editProvider(p)}
+              >
+                编辑
+              </button>
+            )}
             <button
               className="cdx-btn"
-              disabled={busy}
+              disabled={busy || changingProvider}
               onClick={async () => {
                 try {
                   const d = await request<{ models: { id: string }[] }>('/api/llm/models', 'POST', {
                     provider_id: p.id,
                   });
                   await load();
+                  window.dispatchEvent(new Event('bih:context-window-updated'));
                   say(`已获取 ${d.models.length} 个模型`);
                 } catch (e) {
                   say(String(e));
@@ -372,12 +583,12 @@ export function ModelCenter({
             {p.id.length === 32 && (
               <button
                 className="cdx-btn"
-                disabled={busy}
+                disabled={busy || changingProvider}
                 onClick={async () => {
                   try {
                     if (!(await confirmAction(`移除服务商「${p.name}」？使用该服务商的会话需重新选择模型。`))) return;
                     await request('/api/llm/providers', 'POST', { id: p.id, remove: true });
-                    await Promise.all([load(), onProvidersChanged?.()]);
+                    await reloadProviders('服务商已移除');
                   } catch (e) {
                     say(String(e));
                   }
@@ -417,7 +628,7 @@ export function ModelCenter({
                   {fav.includes(m.id) ? '★' : '☆'}
                 </button>
               </Tooltip>
-              <label>
+              <label title={m.modelId}>
                 <Checkbox
                   disabled={busy}
                   checked={chosen.includes(m.id)}
@@ -454,13 +665,14 @@ export function ModelCenter({
                     tokens: configuredTokens === undefined ? '' : String(configuredTokens),
                     effectiveTokens,
                     configured: configuredTokens !== undefined,
+                    advertised: found?.advertised_windows?.[modelId],
                   });
                 }}
               >
                 上下文窗口
               </button>
               <small>
-                {m.contextWindowConfigured ? '窗口' : '估算'} · {m.contextWindow.toLocaleString()} tokens
+                {m.contextWindowConfigured ? '窗口' : m.contextWindowAdvertised ? '服务商' : '估算'} · {m.contextWindow.toLocaleString()} tokens
               </small>
               {results[m.id] && <small>{results[m.id]}</small>}
             </div>
@@ -559,7 +771,7 @@ export function ModelCenter({
                   await load();
                   editWindow(undefined);
                   window.dispatchEvent(new Event('bih:context-window-updated'));
-                  say(tokens === null ? '已恢复模型上下文窗口估算' : '已保存模型上下文窗口');
+                  say(tokens === null ? '已恢复自动识别上下文窗口' : '已保存模型上下文窗口');
                 } catch (e) {
                   failWindow(String(e));
                 } finally {
@@ -574,7 +786,7 @@ export function ModelCenter({
           <b>{windowEditing.label}</b>
           <p>
             当前用于占用比例和自动压缩的窗口：{windowEditing.effectiveTokens.toLocaleString()} tokens
-            {windowEditing.configured ? ' · 已配置' : ' · 按模型名称估算'}
+            {windowEditing.configured ? ' · 已配置' : windowEditing.advertised ? ' · 服务商提供' : ' · 按模型名称估算'}
           </p>
           <label>
             上下文窗口容量（tokens）
@@ -589,7 +801,10 @@ export function ModelCenter({
               aria-label="上下文窗口容量（tokens）"
             />
           </label>
-          <small>窗口容量会影响占用比例和自动摘要阈值。留空后恢复按模型名称估算；当前使用量仍为估算值。</small>
+          <small>
+            留空后恢复{windowEditing.advertised ? `服务商提供的 ${windowEditing.advertised.toLocaleString()} tokens` : '按模型名称估算'}；
+            当前使用量仍为估算值。
+          </small>
           {windowError && <p role="alert">{windowError}</p>}
         </NativeDialog>
       )}

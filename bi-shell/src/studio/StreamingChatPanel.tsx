@@ -56,12 +56,7 @@ interface PlanPromptView {
   verification_items?: string[];
 }
 
-interface GoalChecklistItem {
-  id: string;
-  title: string;
-  status: 'pending' | 'in_progress' | 'done';
-  note?: string;
-}
+type GoalItems = NonNullable<AgentJobSummary['goal_checklist']>;
 
 interface BtwCardView {
   id: string;
@@ -72,6 +67,7 @@ interface BtwCardView {
 }
 
 interface ChatMsg {
+  job_id?: string;
   document_id?: string;
   target_widget_id?: string;
   change_group?: string;
@@ -79,6 +75,7 @@ interface ChatMsg {
   kind?: string;
   content: string;
   command_mode?: string;
+  goal_checklist?: GoalItems | null;
   image_ids?: string[];
   file_refs?: string[];
   tool_calls?: Array<{ tool: string; error?: boolean; result_preview?: string; image_ids?: string[] }>;
@@ -169,7 +166,11 @@ function slashRangeAt(input: string, cursor: number) {
   return { start, end, needsSpace, query: input.slice(start + 1, end).toLowerCase() };
 }
 
-type ComposerModel = ModelChoice & { contextWindow?: number; contextWindowConfigured?: boolean };
+type ComposerModel = ModelChoice & {
+  contextWindow?: number;
+  contextWindowConfigured?: boolean;
+  contextWindowAdvertised?: boolean;
+};
 
 interface StreamingChatPanelProps {
   skills?: { name: string; title?: string; description?: string; scope?: string }[];
@@ -206,6 +207,33 @@ interface StreamingChatPanelProps {
   onTurnFinished: () => void;
 }
 
+function GoalChecklist({ items, live = false }: { items: GoalItems; live?: boolean }) {
+  const completed = items.filter((item) => item.status === 'done').length;
+  return (
+    <details className="cdx-goal-card" open={live} aria-label={live ? '当前任务清单' : '历史任务清单'}>
+      <summary>
+        <span>/goal 自主任务清单</span>
+        <span className="tabular" aria-live={live ? 'polite' : undefined}>
+          {completed}/{items.length} 已完成
+        </span>
+      </summary>
+      <ul className="cdx-goal-list">
+        {items.map(({ id, title, status, note }, index) => (
+          <li key={`${id}:${index}`} className={`cdx-goal-row ${status}`}>
+            <span role="img" aria-label={status === 'done' ? '已完成' : status === 'in_progress' ? '进行中' : '待开始'}>
+              {status === 'done' ? '✓' : status === 'in_progress' ? '●' : '○'}
+            </span>
+            <div>
+              {title}
+              {note?.trim() && <small>{note}</small>}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 function ContextRing({
   usage,
   model,
@@ -226,7 +254,11 @@ function ContextRing({
     Math.min(100, usage && selectedWindow ? (usage.used_tokens / selectedWindow) * 100 : usage?.usage_pct ?? 0),
   );
   const compactTokens = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n.toLocaleString());
-  const estimated = selectedWindow ? !model?.contextWindowConfigured : usage?.max_tokens_source !== 'override';
+  const source = selectedWindow
+    ? model?.contextWindowConfigured ? 'override' : model?.contextWindowAdvertised ? 'provider' : 'estimate'
+    : usage?.max_tokens_source ?? 'estimate';
+  const estimated = source === 'estimate';
+  const windowLabel = estimated ? '窗口容量按模型名称估算' : source === 'provider' ? '窗口容量由服务商提供' : '窗口容量为手动配置';
   const prefix = estimated ? '≈' : '';
   const visibleUsage = usage
     ? `${Math.round(pct)}% · ${prefix}${compactTokens(usage.used_tokens)}/${compactTokens(capacity)}`
@@ -241,7 +273,7 @@ function ContextRing({
   const dash = c - (pct / 100) * c;
   const strokeColor = pct >= 75 ? '#c2410c' : pct >= 50 ? '#b45309' : '#52525b';
   const titleText = usage
-    ? `上下文占用约 ${pct.toFixed(1)}%（${usage.used_tokens.toLocaleString()} / ${capacity.toLocaleString()} tokens；${estimated ? '窗口容量按模型名称估算' : '窗口容量为手动配置'}，使用量为估算 · 满 ${usage.auto_compact_threshold}% 自动压缩）。点击立即 /compact`
+    ? `上下文占用约 ${pct.toFixed(1)}%（${usage.used_tokens.toLocaleString()} / ${capacity.toLocaleString()} tokens；${windowLabel}，使用量为估算 · 满 ${usage.auto_compact_threshold}% 自动压缩）。点击立即 /compact`
     : pendingLabel;
 
   return (
@@ -251,7 +283,7 @@ function ContextRing({
       title={titleText}
       aria-label={
         usage
-          ? `上下文窗口：约占用 ${pct.toFixed(0)}%，${usage.used_tokens.toLocaleString()} / ${capacity.toLocaleString()} tokens，${estimated ? '窗口容量估算' : '窗口容量已配置'}；点击压缩`
+          ? `上下文窗口：约占用 ${pct.toFixed(0)}%，${usage.used_tokens.toLocaleString()} / ${capacity.toLocaleString()} tokens，${windowLabel}；点击压缩`
           : pendingLabel
       }
       disabled={busy}
@@ -395,7 +427,7 @@ export function StreamingChatPanel({
   const [grillSubmitting, setGrillSubmitting] = useState(false);
   const [pendingPlan, setPendingPlan] = useState<PlanPromptView | null>(null);
   const [planFeedback, setPlanFeedback] = useState('');
-  const [goalItems, setGoalItems] = useState<GoalChecklistItem[]>([]);
+  const [goalItems, setGoalItems] = useState<GoalItems>([]);
   const [btwCards, setBtwCards] = useState<BtwCardView[]>([]);
   const [liveUsage, setLiveUsage] = useState<ContextUsage | null>(contextUsage);
   useEffect(() => {
@@ -602,6 +634,7 @@ export function StreamingChatPanel({
         setPendingApproval(null);
         setPendingGrill(null);
         setPendingPlan(null);
+        setGoalItems(activeJob?.job_id === jobId ? activeJob.goal_checklist || [] : []);
         setStatusLine('正在同步后台任务…');
       }
 
@@ -718,7 +751,7 @@ export function StreamingChatPanel({
             } else if (et === 'steering_deferred') {
               setStatusLine('补充要求已保存到会话，将在下一次发送时带上。');
             } else if (et === 'goal_checklist') {
-              setGoalItems((ev.items as GoalChecklistItem[]) || []);
+              if (Array.isArray(ev.items)) setGoalItems(ev.items);
             } else if (et === 'tool_result') {
               const ok = Boolean(ev.ok);
               setLiveTools((prev) =>
@@ -769,7 +802,7 @@ export function StreamingChatPanel({
         }
       }
     },
-    [onLiveCanvasRefresh, onTurnFinished, sid],
+    [activeJob, onLiveCanvasRefresh, onTurnFinished, sid],
   );
 
   // Auto re-attach if switching back to a workbench with a running background job!
@@ -833,7 +866,7 @@ export function StreamingChatPanel({
   }, [input, knownSlashCommands]);
   const commandTokens = useMemo(() => {
     const tokens: Array<{ cmd: string; start: number }> = [];
-    const pattern = /(^|[\s([{,，:：;；!?！？])(\/[a-z\d_-]+)(?=$|[\s)\]},.!?:：;；!?！？])/gi;
+    const pattern = /(^|[\s([{,，:：;；!?！？])(\/[a-z\d_-]+)(?=$|[\s)\]},.!?:;，：；！？])/gi;
     for (const match of input.matchAll(pattern)) {
       const cmd = match[2].toLowerCase();
       const start = match.index! + match[1].length;
@@ -1078,9 +1111,7 @@ export function StreamingChatPanel({
         setCompactNotice('引导当前任务暂不支持图片附件，请移除图片后再引导。');
         return;
       }
-      const modeToken = commandTokens.find(({ cmd }) =>
-        ['/plan', '/grill-me', '/goal'].includes(cmd.toLowerCase()),
-      );
+      const modeToken = commandTokens.find(({ cmd }) => INLINE_SLASH_COMMANDS.has(cmd.toLowerCase()));
       const needsIsolatedTurn = !!target || fileRefs.length > 0 || !!modeToken;
       const deliveryMode = requestedMode === 'steer' && needsIsolatedTurn ? 'queue' : requestedMode;
       if (deliveryMode === 'queue' && attachedImageIds.length) {
@@ -1213,8 +1244,10 @@ export function StreamingChatPanel({
       setRejectFeedback('');
     });
   };
-  const handleSubmitGrill = (selected: string | string[]) => {
-    if (!pendingGrill || grillSubmitting) return;
+  const hasGrillAnswer = !!grillCustomText.trim() || grillMultiSel.length > 0;
+  const handleSubmitGrill = () => {
+    if (!pendingGrill || grillSubmitting || !hasGrillAnswer) return;
+    const selected = pendingGrill.allow_multi ? grillMultiSel : grillMultiSel[0] || grillCustomText.trim();
     const prompt_id = pendingGrill.prompt_id;
     setGrillSubmitting(true);
     return submit(
@@ -1260,7 +1293,10 @@ export function StreamingChatPanel({
     else onQuickSwitchModel(id);
   }
 
-  const completedGoals = goalItems.filter((g) => g.status === 'done').length;
+  // A chat refresh can arrive before the stream's final event. Only one copy
+  // of the checklist should be visible during the handoff to saved history.
+  const showLiveGoals =
+    goalItems.length > 0 && !chatHistory.some((m) => m.job_id === lastJob.current && m.goal_checklist?.length);
 
   return (
     <div className="cdx-agent-panel" aria-label="会话与任务">
@@ -1278,15 +1314,8 @@ export function StreamingChatPanel({
               <button
                 type="button"
                 className="cdx-btn cdx-btn-dark"
-                disabled={
-                  grillSubmitting ||
-                  (!grillCustomText.trim() && grillMultiSel.length === 0)
-                }
-                onClick={() =>
-                  void handleSubmitGrill(
-                    pendingGrill.allow_multi ? grillMultiSel : grillMultiSel[0] || grillCustomText.trim(),
-                  )
-                }
+                disabled={grillSubmitting || !hasGrillAnswer}
+                onClick={() => void handleSubmitGrill()}
               >
                 {grillSubmitting ? '提交中…' : '提交并继续'}
               </button>
@@ -1339,9 +1368,7 @@ export function StreamingChatPanel({
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                     e.preventDefault();
-                    void handleSubmitGrill(
-                      pendingGrill.allow_multi ? grillMultiSel : grillMultiSel[0] || grillCustomText.trim(),
-                    );
+                    void handleSubmitGrill();
                   }
                 }}
               />
@@ -1359,25 +1386,7 @@ export function StreamingChatPanel({
         </div>
       )}
 
-      {/* Goal Mode Live Checklist Bar */}
-      {goalItems.length > 0 && (
-        <div className="cdx-goal-card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', fontWeight: 600 }}>
-            <span>/goal 自主任务清单</span>
-            <span className="tabular">
-              {completedGoals}/{goalItems.length} 已完成
-            </span>
-          </div>
-          <div className="cdx-goal-list">
-            {goalItems.map((it) => (
-              <div key={it.id} className={`cdx-goal-row ${it.status}`}>
-                <span>{it.status === 'done' ? '✓' : it.status === 'in_progress' ? '●' : '○'}</span>
-                <span>{it.title}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      {showLiveGoals && <GoalChecklist key={lastJob.current} items={goalItems} live />}
 
       {/* Floating Isolated /btw Side Answer Cards */}
       {btwCards.length > 0 && (
@@ -1478,6 +1487,7 @@ export function StreamingChatPanel({
                 />
               ))}
               {m.role === 'assistant' ? <Message value={m.content} /> : <div className="cdx-msg-body">{m.content}</div>}
+              {m.role === 'assistant' && !!m.goal_checklist?.length && <GoalChecklist items={m.goal_checklist} />}
               {m.change_group && (m.document_id || '') === documentId && (
                 <button className="cdx-link-btn" onClick={() => void restore(false, m.change_group)}>
                   撤销本轮画布修改
@@ -1619,26 +1629,30 @@ export function StreamingChatPanel({
 
             {/* Interactive /plan Approval Gate Card */}
             {pendingPlan && (
-              <div className="cdx-interactive-card">
-                <div className="cdx-btw-tag">/plan 实施计划 · 待批准</div>
-                <div style={{ fontWeight: 600, fontSize: '13px', color: '#18181b' }}>{pendingPlan.title}</div>
-                {pendingPlan.summary && <div style={{ fontSize: '12px', color: '#52525b' }}>{pendingPlan.summary}</div>}
-                <ol
-                  style={{ margin: '4px 0', paddingLeft: '18px', fontSize: '12px', color: '#27272a', lineHeight: 1.55 }}
-                >
+              <section className="cdx-interactive-card bih-plan-card" aria-label="实施计划">
+                <small>/plan 实施计划 · 待批准</small>
+                <strong>{pendingPlan.title}</strong>
+                {pendingPlan.summary && <div>{pendingPlan.summary}</div>}
+                <ol aria-label="实施步骤">
                   {pendingPlan.steps.map((s, i) => (
                     <li key={i}>{s}</li>
                   ))}
                 </ol>
-                {pendingPlan.affected_files && pendingPlan.affected_files.length > 0 && (
-                  <div style={{ fontSize: '11px', color: '#71717a' }}>
-                    涉及文件：{pendingPlan.affected_files.join('、')}
-                  </div>
+                {!!pendingPlan.affected_files?.length && <small>涉及文件：{pendingPlan.affected_files.join('、')}</small>}
+                {!!pendingPlan.verification_items?.length && (
+                  <>
+                    <strong>验证项</strong>
+                    <ul aria-label="验证项">
+                      {pendingPlan.verification_items.map((item, index) => (
+                        <li key={index}>{item}</li>
+                      ))}
+                    </ul>
+                  </>
                 )}
                 <input
                   type="text"
                   className="cdx-input"
-                  style={{ fontSize: '11.5px', padding: '5px 8px' }}
+                  aria-label="计划反馈"
                   placeholder="可选：补充要求或修改意见"
                   value={planFeedback}
                   onChange={(e) => setPlanFeedback(e.target.value)}
@@ -1655,7 +1669,7 @@ export function StreamingChatPanel({
                     调整计划
                   </button>
                 </div>
-              </div>
+              </section>
             )}
 
             <div className="cdx-msg-body">{liveAssistantText}</div>

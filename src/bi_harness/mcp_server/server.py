@@ -50,8 +50,9 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         "bi-harness-studio",
         instructions=(
             "Open existing .bihx dashboards inside BI Harness Studio with document_open, not by unzipping, "
-            "hosting or opening index.html in a browser. Use project_list to select the project, then use the "
-            "returned document_id with document_read and widget_get. Save only when explicitly requested."
+            "hosting or opening index.html in a browser. Use project_list to select the project and document_create "
+            "for new dashboards. Use the returned document_id with document_read and widget_get. "
+            "Save only when explicitly requested."
         ),
     )
     from functools import wraps
@@ -242,6 +243,12 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
     def document_list(project_id: str) -> str:
         return _safe_json(lambda: documents.listing(ws.get_project(project_id)))
 
+    def preview(p, board, session_id, reveal):
+        board["preview_requested"] = reveal and request_document_preview(
+            ws, p.project_id, board["document_id"], session_id
+        )
+        return board
+
     @exposed
     def document_create(
         project_id: str,
@@ -249,11 +256,21 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         datasets: list[str] | None = None,
         widgets: list[dict[str, Any]] | None = None,
         legacy: bool = False,
+        session_id: str | None = None,
+        reveal: bool = True,
     ) -> str:
-        """Create a blank draft, or explicitly copy selected legacy datasets/board."""
-        return _safe_json(
-            lambda: documents.create_draft(ws, ws.get_project(project_id), title, datasets or [], widgets, legacy)
-        )
+        """Create a draft and request a preview in an open Studio window for this project.
+
+        Use datasets only for existing legacy tables, not filenames. Pass session_id to target
+        a chat or reveal=false to create silently. preview_requested is not display confirmation.
+        """
+
+        def run():
+            p = ws.get_project(project_id)
+            draft = documents.create_draft(ws, p, title, datasets or [], widgets, legacy)
+            return preview(p, draft, session_id, reveal)
+
+        return _safe_json(run)
 
     @exposed
     def document_model(project_id: str, document_id: str) -> str:
@@ -272,10 +289,7 @@ def create_mcp_server(workspace: Workspace | None = None) -> MCPServer:
         def run():
             p = ws.get_project(project_id)
             opened = documents.open_file(ws, DirectorySandbox(ws, p).resolve_safe_path(path), p)
-            opened["preview_requested"] = reveal and request_document_preview(
-                ws, p.project_id, opened["document_id"], session_id
-            )
-            return opened
+            return preview(p, opened, session_id, reveal)
 
         return _safe_json(run)
 

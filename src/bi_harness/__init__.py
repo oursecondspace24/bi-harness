@@ -1,3 +1,3 @@
 """BI Harness Studio — Deterministic DuckDB data auditing, modeling, and frozen BI shell runtime."""
 
-__version__ = "3.2.5"
+__version__ = "3.2.6"

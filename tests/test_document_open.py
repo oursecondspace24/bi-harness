@@ -77,7 +77,8 @@ async def test_native_open_switches_one_chat_and_subsequent_tool_scope(package, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sid", ["chat", "new"])
-async def test_mcp_open_reaches_only_matching_studio_event_stream(package, sid):
+@pytest.mark.parametrize("tool", ["document_open", "document_create"])
+async def test_mcp_open_reaches_only_matching_studio_event_stream(package, sid, tool):
     ws, p, name, did = package
     if sid != "new":
         Journal(p, sid).update({"title": "已有会话"})
@@ -91,14 +92,18 @@ async def test_mcp_open_reaches_only_matching_studio_event_stream(package, sid):
     stream = (await sse(request, project_id=p.project_id, session_id=sid)).body_iterator
     try:
         assert "connected" in await anext(stream)
-        args = {"project_id": p.project_id, "path": name}
+        args = {"path": name} if tool == "document_open" else {"title": "收入差异"}
+        args["project_id"] = p.project_id
         if sid != "new":
             args["session_id"] = sid
-        imported = await server.call_tool("document_open", {**args, "reveal": False})
-        assert not json.loads(imported.content[0].text)["preview_requested"]
+        silent = json.loads((await server.call_tool(tool, {**args, "reveal": False})).content[0].text)
+        assert not silent["preview_requested"]
         assert take_document_preview(ws, p.project_id, sid, start) is None
-        opened = await server.call_tool("document_open", args)
-        assert json.loads(opened.content[0].text)["preview_requested"]
+        opened = json.loads((await server.call_tool(tool, args)).content[0].text)
+        assert opened["preview_requested"]
+        if tool == "document_create":
+            did = opened["document_id"]
+            assert did != silent["document_id"] and opened["dirty"] and not opened["path"]
         assert take_document_preview(ws, "source", sid, start) is None
         if "session_id" in args:
             assert take_document_preview(ws, p.project_id, "other", start) is None

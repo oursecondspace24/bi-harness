@@ -23,7 +23,13 @@ triple = next(
 resources = tauri / "runtime"
 if resources.exists():
     shutil.rmtree(resources)
-files = ["shared/INDEX.md", "shared/macros.sql", "prompts/system_prompt.md", "bi-shell/dist/export/shell.html"]
+files = [
+    "shared/INDEX.md",
+    "shared/macros.sql",
+    "prompts/system_prompt.md",
+    "prompts/mcp_skill.md",
+    "bi-shell/dist/export/shell.html",
+]
 files.append("bi-shell/node_modules/parquet-wasm/esm/parquet_wasm_bg.wasm")
 files += [
     "bi-shell/node_modules/@duckdb/duckdb-wasm/dist/" + n for n in ["duckdb-mvp.wasm", "duckdb-browser-mvp.worker.js"]

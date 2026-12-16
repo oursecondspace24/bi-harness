@@ -421,12 +421,7 @@ def create_app(
             body = await request.json()
         except Exception:
             body = {}
-        result = await fetch_remote_models(ws, body if isinstance(body, dict) and body else None)
-        if result.get("ok") and isinstance(body, dict) and body.get("provider_id"):
-            from bi_harness.agent.llm_config import cache_models
-
-            cache_models(body["provider_id"], result["models"])
-        return result
+        return await fetch_remote_models(ws, body if isinstance(body, dict) and body else None)
 
     @app.post("/api/llm/test")
     async def api_test_llm(request: Request):
@@ -1004,7 +999,8 @@ def create_app(
 
     @app.get("/api/mcp/connection-config")
     def api_mcp_connection_config():
-        executable = Path(sys.executable).resolve()
+        # Resolving a venv's python symlink would launch the base interpreter without our dependencies.
+        executable = Path(sys.executable).absolute()
         bundled = bool(getattr(sys, "frozen", False)) or executable.name.startswith("bih-server")
         return {
             "enabled": bool(load_global_settings()["mcp_server"]),

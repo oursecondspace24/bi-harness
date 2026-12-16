@@ -90,7 +90,7 @@ import { SmartFilePreviewTab } from './SmartFilePreviewTab';
 import { StreamingChatPanel } from './StreamingChatPanel';
 import { UnifiedSettingsModal } from './UnifiedSettingsModal';
 
-import { ContextBar, Glyph, ProjectNav, type NavProject } from './ProjectNav';
+import { ContextBar, Glyph, ProjectNav, type NavProject, type StandaloneFile } from './ProjectNav';
 import { ProjectDialogs, type ProjectAction } from './ProjectDialogs';
 import { BoardPanel, DataPanel, BlankBoard } from './BoardPanel';
 import { Dropdown, Select, Checkbox, Toast } from '../components/ui';
@@ -284,6 +284,7 @@ export function StudioApp() {
 
   // Project and file tree state
   const [recentWorkspaces, setRecentWorkspaces] = useState<RecentWorkspaceEntry[]>([]);
+  const [standaloneFiles, setStandaloneFiles] = useState<StandaloneFile[]>([]);
   const [fileTree, setFileTree] = useState<FileTreeNode[]>([]);
   const [fileRoots, setFileRoots] = useState<FileRootTree[]>([]);
   const [dynamicTabs, setDynamicTabs] = useState<OpenDynamicTab[]>([]);
@@ -416,6 +417,32 @@ export function StudioApp() {
     }
   }, []);
 
+  // A reopened or renamed BIHX can have a local draft even if its original
+  // archive has since moved. Keep this inventory separate from recent folders.
+  const standalonePaths = overview?.standalone
+    ? JSON.stringify([overview.project_id, ...overview.documents.map((d) => d.path)])
+    : '';
+  useEffect(() => {
+    let controller: AbortController | undefined;
+    const refresh = async () => {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      try {
+        const data = await request<{ documents: StandaloneFile[] }>('/api/studio/standalone', 'GET', undefined, signal);
+        if (!signal.aborted) setStandaloneFiles(data.documents || []);
+      } catch {
+        if (!signal.aborted) showToast('无法读取独立看板列表，请稍后切回窗口重试。');
+      }
+    };
+    void refresh();
+    window.addEventListener('focus', refresh);
+    return () => {
+      controller?.abort();
+      window.removeEventListener('focus', refresh);
+    };
+  }, [standalonePaths, showToast]);
+
   const showFiles = uiState.right_open && uiState.right_panel === 'files';
   const filesVisible = useRef(showFiles);
   filesVisible.current = showFiles;
@@ -484,6 +511,9 @@ export function StudioApp() {
         setAgentDraftPrompt(null);
         setWorkspaceTab('bi');
         setActiveTabId('bi');
+        if (data.standalone && data.document_id) {
+          updateUiState({ preview_open: true, ...(window.innerWidth < 1130 ? { right_open: false } : {}) });
+        }
       }
       did.current = data.document_id || '';
       if (session === 'new')
@@ -535,13 +565,13 @@ export function StudioApp() {
     [updateUiState, showToast],
   );
   const enterWorkspace = useCallback(
-    async (resolve: () => Promise<string>, session?: string) => {
+    async (resolve: () => Promise<string>, session?: string, document?: string) => {
       const nav = ++switching.current;
       setBootError('');
       setOpening(true);
       try {
         const pid = await resolve();
-        if (nav === switching.current) await loadProjectOverview(pid, false, true, nav, false, { session });
+        if (nav === switching.current) await loadProjectOverview(pid, false, true, nav, false, { session, document });
       } catch (e) {
         if (nav === switching.current) {
           if (!currentPid.current) setBootError(String(e));
@@ -608,7 +638,7 @@ export function StudioApp() {
     [enterWorkspace],
   );
   const openProjectDirect = useCallback(
-    (pid: string, session?: string) => enterWorkspace(async () => pid, session),
+    (pid: string, session?: string, document?: string) => enterWorkspace(async () => pid, session, document),
     [enterWorkspace],
   );
 
@@ -712,7 +742,10 @@ export function StudioApp() {
             project_id: inProject ? pid : undefined,
           });
           if (currentPid.current !== pid || sid.current !== session) return;
-          if (result.project_id !== pid) await openProjectDirect(result.project_id);
+          // After Save As, the original and the copy can share a standalone
+          // runtime. Opening the other file must not rebind the running chat.
+          const newChat = !inProject && session !== 'new' && did.current !== result.document_id;
+          if (result.project_id !== pid || newChat) await openProjectDirect(result.project_id);
           if (currentPid.current === result.project_id) await changeDocument(result.document_id);
         } catch (e) {
           if (!currentPid.current) setBootError(String(e));
@@ -817,7 +850,7 @@ export function StudioApp() {
     window.addEventListener('keydown', save);
     return () => window.removeEventListener('keydown', save);
   }, [activeTabId, board, fileAction, uiState.preview_open, settingsOpen, focus]);
-  const switchSession = async (session: string) => {
+  const switchSession = async (session: string, document = '') => {
     const pid = currentPid.current;
     if (!pid || (sid.current === session && session !== 'new')) {
       setShowNav(false);
@@ -827,14 +860,21 @@ export function StudioApp() {
     try {
       await writes.current.catch(() => {});
       if (session === 'new') setTemporary((t) => ({ ...t, [pid + ':new']: undefined }));
-      await loadProjectOverview(pid, true, false, nav, false, { session, document: '' });
+      await loadProjectOverview(pid, true, false, nav, false, { session, document });
     } catch (e) {
       if (pid === currentPid.current) showToast(String(e));
     }
   };
-  const selectSession = (pid: string, s = 'new') => {
-    if (pid === selectedProjectId) void switchSession(s);
-    else guardSwitchWorkspace(() => openProjectDirect(pid, s));
+  const selectSession = (pid: string, s?: string, document?: string) => {
+    if (!pid) return;
+    if (pid !== selectedProjectId) guardSwitchWorkspace(() => openProjectDirect(pid, s || 'new', document));
+    else if (document && !s && (sid.current === 'new' || did.current === document)) {
+      setShowNav(false);
+      void changeDocument(document);
+    } else {
+      // Picking a different local draft must never rebind a historical session.
+      void switchSession(s || 'new', document);
+    }
   };
   const patchSession = async (pid: string, s: string, patch: Partial<Session>) => {
     if (s === 'new') {
@@ -1530,14 +1570,19 @@ export function StudioApp() {
     for (const w of recentWorkspaces)
       if (w.exists !== false) list.set(w.folder_id, { id: w.folder_id, title: w.name, folder: w.path });
     for (const p of projects) if (!list.has(p.project_id)) list.set(p.project_id, { id: p.project_id, title: p.title });
-    if (overview)
+    for (const file of standaloneFiles) {
+      const group = list.get(file.project_id);
+      if (group?.standalone) group.standalone.push(file);
+      else list.set(file.project_id, { id: file.project_id, title: file.title, folder: file.path, standalone: [file] });
+    }
+    if (overview && !list.get(overview.project_id)?.standalone)
       list.set(overview.project_id, {
         id: overview.project_id,
         title: overview.state.title || overview.project_id,
         folder: overview.folder_path,
       });
     return Array.from(list.values());
-  }, [projects, recentWorkspaces, overview?.project_id, overview?.state.title, overview?.folder_path]);
+  }, [projects, recentWorkspaces, standaloneFiles, overview?.project_id, overview?.state.title, overview?.folder_path]);
   const navActions = {
     projects: navProjects,
     current: selectedProjectId || '',
@@ -1662,6 +1707,11 @@ export function StudioApp() {
                 <button className="cdx-btn" onClick={navActions.onManage}>
                   更改默认项目
                 </button>
+                {!left && standaloneFiles.length > 0 && (
+                  <button className="cdx-btn" onClick={toggleNav}>
+                    查看本地看板草稿
+                  </button>
+                )}
               </div>
             )}
           </div>

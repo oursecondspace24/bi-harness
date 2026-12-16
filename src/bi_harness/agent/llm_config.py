@@ -63,6 +63,52 @@ def _advertised_efforts(item):
     return {}
 
 
+def _advertised_window(item):
+    """Only accept explicit context limits, never an output token limit."""
+    if isinstance(item, dict):
+        for source in (item, item.get("capabilities")):
+            if not isinstance(source, dict):
+                continue
+            for key in ("context_window", "context_length", "max_context_length", "max_context_tokens"):
+                tokens = source.get(key)
+                if type(tokens) is int and 1024 <= tokens <= 2_000_000:
+                    return {"context_window": tokens}
+    return {}
+
+
+def _model_options(raw_list, *, draft=False):
+    """Normalize both a new discovery and its round trip through an unsaved editor."""
+    if not isinstance(raw_list, list):
+        raise HarnessError("服务商返回的模型列表格式不正确")
+    models = []
+    seen = set()
+    for raw in raw_list:
+        item = raw if isinstance(raw, dict) else {}
+        mid = raw if isinstance(raw, str) else item.get("id") or item.get("model")
+        if not isinstance(mid, str) or not (mid := mid.strip()) or mid in seen:
+            continue
+        seen.add(mid)
+        if draft:
+            label = item.get("label")
+            efforts = _advertised_efforts({"effort_levels": item.get("efforts")})
+        else:
+            label = item.get("display_name") or item.get("name")
+            efforts = _advertised_efforts(item)
+        models.append(
+            {
+                "id": mid,
+                "label": label if isinstance(label, str) and label else mid,
+                "description": str(item.get("owned_by") or "remote /v1/models") if item else "",
+                **efforts,
+                **_advertised_vision(item),
+                **_advertised_window(item),
+            }
+        )
+    if raw_list and not models:
+        raise HarnessError("服务商未返回有效的模型 ID")
+    return models
+
+
 @dataclass
 class ResolvedLLMConfig:
     api_key: str
@@ -114,7 +160,23 @@ def _manual_selection(saved: dict[str, Any]) -> tuple[str, str]:
 
 def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str, Any]:
     """Persist user LLM preference to gitignored .bih_llm.json (preserving existing key if omitted)."""
+    with _registry_lock:
+        return _save_llm_settings(workspace, payload)
+
+
+def _save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str, Any]:
     existing = load_saved_llm_settings(workspace)
+    if "preferred_provider" in payload:
+        pid = payload["preferred_provider"]
+        if not isinstance(pid, str) or (pid != "manual" and pid not in providers()):
+            raise HarnessError("服务商不存在，请刷新后重试")
+        if pid == "manual" and not existing.get("api_key"):
+            raise HarnessError("尚未配置自定义 API")
+        # Change only the reference. Do not copy the profile's credentials,
+        # or replace the saved manual connection when switching defaults.
+        existing["preferred_provider"] = pid
+        replace_json(workspace.data_dir / LOCAL_LLM_CONFIG_FILE, existing)
+        return get_public_llm_status(workspace)
     previous_model, previous_protocol = _manual_selection(existing)
     protocol = str(payload.get("protocol") or previous_protocol).strip()
     if protocol not in ("anthropic", "openai"):
@@ -135,6 +197,16 @@ def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str
     else:
         manual_api_key = str(existing.get("api_key") or "")
 
+    endpoint_changed = (
+        manual_base_url != str(existing.get("base_url") or "").strip().rstrip("/")
+        or protocol != previous_protocol
+    )
+    models = None
+    if "discovered_models" in payload and manual_api_key:
+        models = _model_options(payload["discovered_models"], draft=True)
+    elif existing and (endpoint_changed or manual_api_key != existing.get("api_key", "")):
+        # Changing an endpoint or account invalidates the old remote catalog.
+        models = []
     custom_models = payload.get("custom_models")
     if not isinstance(custom_models, list):
         custom_models = existing.get("custom_models") or []
@@ -156,6 +228,8 @@ def save_llm_settings(workspace: Workspace, payload: dict[str, Any]) -> dict[str
         os.chmod(fp, 0o600)
     except OSError:
         pass
+    if models is not None:
+        cache_models("manual", models)
     return get_public_llm_status(workspace)
 
 
@@ -167,7 +241,12 @@ def resolve_effective_llm_config(
     ov = override or {}
     saved = load_saved_llm_settings(workspace)
     manual_model, manual_protocol = _manual_selection(saved)
-    if pid := ov.get("provider_id"):
+    pid = ov.get("provider_id")
+    if not any(ov.get(key) for key in ("provider_id", "mode", "base_url", "api_key", "protocol")):
+        preferred = saved.get("preferred_provider")
+        if isinstance(preferred, str) and preferred != "manual" and preferred in providers():
+            pid = preferred
+    if pid:
         # Old session and queue references resolve only against BI Harness's saved API.
         if pid in ("claude", "manual"):
             if not saved.get("api_key"):
@@ -285,6 +364,14 @@ def _normalize_models_url(base_url: str) -> str:
     return f"{b}/v1/models"
 
 
+def _check_response(data: Any) -> None:
+    """Some compatible endpoints signal errors in a successful HTTP response or mid-stream."""
+    if not isinstance(data, dict):
+        raise HarnessError("服务商返回的响应格式不正确")
+    if data.get("error") or data.get("type") == "error":
+        raise HarnessError("服务商返回错误，请检查接口、模型及账户状态")
+
+
 async def fetch_remote_models(
     workspace: Workspace | None = None,
     override: dict[str, Any] | None = None,
@@ -302,28 +389,17 @@ async def fetch_remote_models(
             resp = await client.get(url, headers=headers)
             resp.raise_for_status()
             body = resp.json()
-        raw_list = body.get("data") if isinstance(body, dict) else (body if isinstance(body, list) else [])
-        models: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for item in raw_list or []:
-            mid = (
-                str(item.get("id") or item.get("model") or "").strip() if isinstance(item, dict) else str(item).strip()
-            )
-            if mid and mid not in seen:
-                seen.add(mid)
-                models.append(
-                    {
-                        "id": mid,
-                        "label": str(item.get("display_name") or item.get("name") or mid)
-                        if isinstance(item, dict)
-                        else mid,
-                        "description": str(item.get("owned_by") or "remote /v1/models")
-                        if isinstance(item, dict)
-                        else "",
-                        **_advertised_efforts(item),
-                        **_advertised_vision(item),
-                    }
-                )
+        if isinstance(body, dict):
+            _check_response(body)
+            body = body.get("data", body.get("models"))
+        models = _model_options(body)
+        if override and (pid := override.get("provider_id")):
+            # A refresh can finish after the provider was removed or the
+            # connection changed in a different window. Never publish stale data.
+            with _registry_lock:
+                if resolve_effective_llm_config(workspace, override) != cfg:
+                    raise HarnessError("接口配置已更改，请重新刷新模型")
+                cache_models(pid, models)
         return {"ok": True, "url": url, "count": len(models), "models": models}
     except Exception as exc:
         return {"ok": False, "url": url, "models": [], "error": str(exc)}
@@ -367,6 +443,7 @@ async def test_llm_connection(
                 )
                 resp.raise_for_status()
                 data = resp.json()
+                _check_response(data)
                 blocks = data.get("content") or []
                 reply = "".join(
                     str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
@@ -388,8 +465,11 @@ async def test_llm_connection(
                 )
                 resp.raise_for_status()
                 data = resp.json()
-                reply = str((data.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+                _check_response(data)
+                reply = (data.get("choices") or [{}])[0].get("message", {}).get("content")
 
+        if not isinstance(reply, str) or not reply.strip():
+            raise HarnessError("接口已响应，但未收到模型回复，请检查模型和协议")
         ms = round((time.perf_counter() - t0) * 1000)
         return {
             "ok": True,
@@ -398,7 +478,7 @@ async def test_llm_connection(
             "source": cfg.source,
             "base_url": cfg.base_url,
             "latency_ms": ms,
-            "reply_preview": reply[:120],
+            "reply_preview": reply.strip()[:120],
         }
     except Exception as exc:
         ms = round((time.perf_counter() - t0) * 1000)
@@ -527,14 +607,14 @@ def save_provider(payload):
 def _save_provider(payload):
     from uuid import uuid4
 
-    from bi_harness.core.errors import HarnessError
-
     items = providers()
     pid = payload.get("id") or uuid4().hex
-    if not re.fullmatch("[a-f0-9]{32}", pid):
+    if not isinstance(pid, str) or not re.fullmatch("[a-f0-9]{32}", pid):
         raise HarnessError("无效服务商")
+    discovered = None
     if payload.get("remove"):
         items.pop(pid, None)
+        discovered = []
     else:
         old = items.get(pid, {})
         item = {
@@ -545,28 +625,47 @@ def _save_provider(payload):
             raise HarnessError("请填写服务商名称、协议、地址、密钥和模型")
         if not item["base_url"].startswith(("http://", "https://")):
             raise HarnessError("API 地址无效")
-        item["models"] = list(dict.fromkeys([item["model"], *payload.get("models", old.get("models", []))]))
+        if "discovered_models" in payload:
+            discovered = _model_options(payload["discovered_models"], draft=True)
+        elif old and any(item[k] != old[k] for k in ("base_url", "protocol", "api_key")):
+            discovered = []
+        ids = (
+            [m["id"] for m in discovered]
+            if discovered is not None
+            else payload.get("models", old.get("models", []))
+        )
+        item["models"] = list(dict.fromkeys([item["model"], *ids]))
         items[pid] = item
     replace_json(_provider_file(), items)
     _provider_file().chmod(0o600)
+    if discovered is not None:
+        _cache_capabilities(pid, discovered)
     return {"id": pid}
+
+
+def _cache_capabilities(pid, models):
+    for filename, field in (
+        ("model_names.json", "label"),
+        ("model_efforts.json", "efforts"),
+        ("model_vision.json", "vision"),
+        ("model_capacities.json", "context_window"),
+    ):
+        path = _provider_file().with_name(filename)
+        cached = json.loads(path.read_text("utf8")) if path.is_file() else {}
+        values = {m["id"]: m[field] for m in models if isinstance(m, dict) and field in m}
+        if values:
+            cached[pid] = values
+        elif pid in cached:
+            del cached[pid]
+        else:
+            continue
+        replace_json(path, cached)
 
 
 def cache_models(pid, models):
     with _registry_lock:
-        names = {m["id"]: m["label"] for m in models if isinstance(m, dict) and m.get("label")}
-        levels = {m["id"]: m["efforts"] for m in models if isinstance(m, dict) and "efforts" in m}
-        vision = {m["id"]: m["vision"] for m in models if isinstance(m, dict) and "vision" in m}
+        _cache_capabilities(pid, models)
         models = [m["id"] if isinstance(m, dict) else m for m in models]
-        for filename, data in (
-            ("model_names.json", names),
-            ("model_efforts.json", levels),
-            ("model_vision.json", vision),
-        ):
-            path = _provider_file().with_name(filename)
-            cached = json.loads(path.read_text("utf8")) if path.is_file() else {}
-            cached[pid] = data
-            replace_json(path, cached)
         if pid in providers():
             _save_provider({"id": pid, "models": models})
             return
@@ -574,6 +673,11 @@ def cache_models(pid, models):
         cached = json.loads(path.read_text("utf8")) if path.is_file() else {}
         cached[pid] = models
         replace_json(path, cached)
+
+
+def advertised_windows():
+    path = _provider_file().with_name("model_capacities.json")
+    return json.loads(path.read_text("utf8")) if path.is_file() else {}
 
 
 def catalog(ws, *, with_capabilities=False):
@@ -596,11 +700,18 @@ def catalog(ws, *, with_capabilities=False):
     for item in items:
         selected = [status["model"]] if item["id"] == active else []
         item["models"] = list(dict.fromkeys(filter(None, [*selected, *item["models"], *cached.get(item["id"], [])])))
-    items.sort(key=lambda item: item["id"] != active)
     items += [
-        {"id": k, "name": v["name"], "models": v["models"], "protocol": v["protocol"], "base_url": v["base_url"]}
+        {
+            "id": k,
+            "name": v["name"],
+            "model": v["model"],
+            "models": v["models"],
+            "protocol": v["protocol"],
+            "base_url": v["base_url"],
+        }
         for k, v in providers().items()
     ]
+    items.sort(key=lambda item: item["id"] != active)
     if with_capabilities:
         from bi_harness.agent.compactor import get_model_context_window
         from bi_harness.core.global_config import load_model_context_windows
@@ -611,11 +722,11 @@ def catalog(ws, *, with_capabilities=False):
         advertised = json.loads(levels_path.read_text("utf8")) if levels_path.is_file() else {}
         overrides = _overrides()
         context_overrides = load_model_context_windows()
+        capacities = advertised_windows()
         protocols = {"manual": m["protocol"], "default": status["protocol"]}
         for item in items:
             pid = item["id"]
-            labels = {}
-            item["display_names"] = {**labels, **names.get(pid, {})}
+            item["display_names"] = names.get(pid, {})
             protocol = item["protocol"] = item.get("protocol") or protocols[pid]
             item["efforts"] = {
                 mid: allowed_efforts(protocol, mid, pid, overrides, advertised) for mid in item["models"]
@@ -625,8 +736,9 @@ def catalog(ws, *, with_capabilities=False):
                 for mid in item["models"]
                 if f"{protocol}:{pid}::{mid}" in overrides
             }
+            windows = item["advertised_windows"] = capacities.get(pid, {})
             item["context_windows"] = {
-                mid: context_overrides.get(f"{pid}::{mid}", get_model_context_window(mid))
+                mid: context_overrides.get(f"{pid}::{mid}", windows.get(mid) or get_model_context_window(mid))
                 for mid in item["models"]
             }
             item["context_window_overrides"] = {
@@ -667,6 +779,8 @@ async def benchmark(ws, ref):
         ):
             resp.raise_for_status()
             async for line in resp.aiter_lines():
+                if line.startswith("event:") and line[6:].strip() == "error":
+                    raise HarnessError("服务商返回流式错误，测速未完成")
                 if not line.startswith("data:"):
                     continue
                 raw = line[5:].strip()
@@ -675,14 +789,17 @@ async def benchmark(ws, ref):
                 if not raw:
                     continue
                 ev = json.loads(raw)
+                _check_response(ev)
                 usage = ev.get("usage") or {}
-                count = usage.get("output_tokens") or usage.get("completion_tokens") or count
+                tokens = usage.get("output_tokens") or usage.get("completion_tokens")
+                if type(tokens) is int and tokens > 0:
+                    count = tokens
                 delta = (
                     ev.get("delta", {}).get("text")
                     if anth
                     else ((ev.get("choices") or [{}])[0].get("delta") or {}).get("content")
                 )
-                if delta:
+                if isinstance(delta, str) and delta:
                     last = time.perf_counter()
                     first = first or last
                     length += len(delta)
@@ -697,5 +814,7 @@ async def benchmark(ws, ref):
             "tokens_per_sec": round((count - 1) / (last - first), 1) if count and last > first else None,
             "chars": length,
         }
-    except (ValueError, httpx.HTTPError) as exc:
+    except HarnessError as exc:
+        return {"ok": False, "error": str(exc)}
+    except (ValueError, AttributeError, TypeError, KeyError, httpx.HTTPError) as exc:
         return {"ok": False, "error": type(exc).__name__}

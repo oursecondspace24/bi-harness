@@ -100,7 +100,9 @@ export function SkillLink({ projectId }: { projectId?: string }) {
   return (
     <section className="pref-card">
       <h3>在其他 Agent 中安装 Skill</h3>
-      <small>为已启用的技能生成限时本机安装文本。链接 10 分钟后失效，也可提前撤销。此功能不需要开启 MCP。</small>
+      <small>
+        仅限本机下载，链接 10 分钟后失效，也可提前撤销。下载技能无需开启 MCP；若要让其他 Agent 操作看板，请另行接入上方的 MCP 服务端。
+      </small>
       {skills.length ? (
         <div className="pref-row">
           <Select

@@ -3,13 +3,16 @@
 import asyncio
 import io
 import json
+import re
+import sys
 import zipfile
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from bi_harness.agent import runner
@@ -348,6 +351,7 @@ def test_loopback_skill_links_revoke_on_change_and_disable(workspace, tmp_path, 
 
     url = generate()
     with zipfile.ZipFile(io.BytesIO(guest.get(url).content)) as z:
+        assert z.read("demo/SKILL.md") == markdown().encode()
         assert set(z.namelist()) == {
             "demo/SKILL.md",
             "demo/scripts/report.py",
@@ -379,6 +383,90 @@ def test_loopback_skill_links_revoke_on_change_and_disable(workspace, tmp_path, 
     now = downloads.time.monotonic()
     monkeypatch.setattr(downloads, "time", SimpleNamespace(monotonic=lambda: now + 601))
     assert guest.get(url).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_builtin_skill_zip_uses_real_mcp_tools_without_changing_studio_skills(isolated_workspace, monkeypatch):
+    from bi_harness.mcp_server.server import create_mcp_server
+    from bi_harness.skills import downloads
+
+    monkeypatch.setattr(downloads, "_links", {})
+    ws = isolated_workspace
+    client = TestClient(create_app(ws), base_url="http://127.0.0.1:47822", client=("127.0.0.1", 5555))
+    catalog = {s["name"]: s for s in items(client, None) if s["scope"] == "builtin"}
+    assert {"dashboard", "gap", "saas-revenue-audit"} <= catalog.keys()
+    links = {}
+    mentioned = set()
+    for name, item in catalog.items():
+        link = post(client, "link", id=item["id"])
+        links[name] = link["url"]
+        assert link["text"] == "下载并安装此Skill " + link["url"]
+        with zipfile.ZipFile(io.BytesIO(client.get(link["url"]).content)) as z:
+            md = z.read(f"{name}/SKILL.md").decode()
+            assert json.loads(z.read(f"{name}/skill.json"))["name"] == name
+        start, header, instructions = md.split("---\n", 2)
+        meta = yaml.safe_load(header)
+        assert not start and meta["name"] == name and meta["description"]
+        assert item["description"] in instructions
+        assert "MCP 服务端" in instructions and "复制接入配置" in instructions
+        assert ".bihx" in instructions and "`document_open`" in instructions
+        assert not any(t in instructions for t in ("dataset_schema", "ask_user_choice", "dashboard_draft"))
+        mentioned.update(re.findall(r"`([a-z_]+)`", instructions))
+
+    # An in-app preview of the same link must still install the native instructions.
+    assert not client.get("/api/mcp/connection-config").json()["enabled"]
+    project = ws.init_project("sales")
+    native = SkillManager(ws).load_skill("dashboard")["skill_md"]
+    assert "dashboard_draft" in native
+    preview = post(client, "preview", project_id="sales", scope="project", source=links["dashboard"])
+    post(client, "install", token=preview["token"])
+    manager = SkillManager(ws, project)
+    assert next(s for s in manager.list_skills() if s["name"] == "dashboard")["scope"] == "project"
+    assert manager.load_skill("dashboard")["skill_md"] == native
+    (ws.skills_dir / "gap" / "SKILL.md").write_text("new native instructions", encoding="utf8")
+    assert client.get(links["gap"]).status_code == 404
+
+    # Every named tool in the exported guide must actually exist on the server.
+    client.post("/api/settings/global", json={"mcp_server": True}).raise_for_status()
+    tools = await create_mcp_server(ws).list_tools()
+    tool_names = {t.name for t in tools}
+    arguments = {key for t in tools for key in t.input_schema.get("properties", {})}
+    assert {"project_list", "document_create", "document_model", "widget_upsert", "document_save"} <= mentioned
+    assert not mentioned - tool_names - arguments - {"preview_requested"}
+
+
+@pytest.mark.asyncio
+async def test_external_dashboard_workflow_builds_an_unsaved_draft(isolated_workspace, tmp_path):
+    """Follow the exported instructions for an ordinary folder using the in-process MCP server."""
+    from bi_harness.core.global_config import save_global_settings
+    from bi_harness.mcp_server.server import create_mcp_server
+
+    root = tmp_path / "quarterly sales"
+    root.mkdir()
+    (root / "orders.csv").write_text("amount\n42\n", encoding="utf8")
+    project_id = isolated_workspace.open_folder(root).project_id
+    save_global_settings({"mcp_server": True})
+    server = create_mcp_server(isolated_workspace)
+
+    async def call(name, **args):
+        response = await server.call_tool(name, args)
+        assert not response.is_error, response
+        result = json.loads(response.content[0].text)
+        assert not result.get("error"), result
+        return result
+
+    assert project_id in {p["project_id"] for p in (await call("project_list"))["projects"]}
+    board = await call("document_create", project_id=project_id, title="Orders")
+    scope = {"project_id": project_id, "document_id": board["document_id"]}
+    model = await call("document_model", **scope)
+    await call("data_ingest", **scope, revision=model["revision"], source="orders.csv", table_name="orders")
+    assert (await call("document_model", **scope))["datasets"] == ["orders"]
+    await call("schema_block", block_type="data_table")
+    spec = {"type": "data_table", "title": "Amounts", "query": {"view": "orders", "columns": ["amount"]}}
+    await call("widget_upsert", **scope, widget_id="amounts", spec=spec)
+    draft = await call("document_read", **scope)
+    assert "amounts" in {w["id"] for w in draft["widgets"]}
+    assert draft["dirty"] and not draft["path"] and not list(root.glob("*.bihx"))
 
 
 def test_disable_one_mcp_server_drops_only_its_tools(workspace, monkeypatch):
@@ -441,3 +529,93 @@ def test_legacy_mcp_server_without_enabled_flag_stays_disabled(workspace, monkey
     assert saved.is_success
     assert saved.json()["servers"]["legacy"]["enabled"] is False
     assert load_mcp_servers()["legacy"]["enabled"] is False
+
+
+def test_copyable_mcp_config_keeps_venv_symlink_and_bundled_command(workspace, tmp_path, monkeypatch):
+    client = TestClient(create_app(workspace))
+    python = tmp_path / "开发环境 .venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(python))
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    config = client.get("/api/mcp/connection-config").json()
+    assert config == {
+        "enabled": False,
+        "command": str(python),
+        "args": ["-m", "bi_harness.cli.main", "mcp"],
+        "env": {
+            "BIH_WORKSPACE": str(workspace.root),
+            "BIH_DATA_DIR": str(workspace.data_dir),
+            "BIH_HOME": str(get_bih_home()),
+        },
+    }
+    server = tmp_path / "BI Harness Studio.app" / "Contents" / "MacOS" / "bih-server"
+    monkeypatch.setattr(sys, "executable", str(server))
+    monkeypatch.setattr(sys, "frozen", True)
+    bundled = client.get("/api/mcp/connection-config").json()
+    assert bundled == {**config, "command": str(server), "args": ["mcp"]}
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_discovers_all_pages_and_reports_tool_results(workspace, monkeypatch):
+    """Exercise real SDK objects and sessions over memory streams, never a configured command."""
+    from mcp import types
+    from mcp.server import Server
+    from mcp.shared.memory import create_client_server_memory_streams
+
+    from bi_harness.agent import mcp_client
+
+    schema = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+
+    async def listing(ctx, params):
+        if params and params.cursor:
+            assert params.cursor == "next"
+            return types.ListToolsResult(tools=[types.Tool(name=k, input_schema=schema) for k in ("total", "fail")])
+        return types.ListToolsResult(tools=[types.Tool(name="echo", input_schema=schema)], next_cursor="next")
+
+    async def call(ctx, params):
+        n = params.arguments["n"]
+        if params.name == "total":
+            return types.CallToolResult(content=[], structured_content={"total": n})
+        failed = params.name == "fail"
+        text = "synthetic failure" if failed else str(n)
+        return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=failed)
+
+    server = Server("synthetic", on_list_tools=listing, on_call_tool=call)
+
+    @asynccontextmanager
+    async def transport(params):
+        assert params.command == "synthetic"
+        async with create_client_server_memory_streams() as (client_streams, server_streams), asyncio.TaskGroup() as tg:
+            tg.create_task(server.run(*server_streams, server.create_initialization_options()))
+            try:
+                yield client_streams
+            finally:
+                await client_streams[1].aclose()
+
+    monkeypatch.setattr("mcp.client.stdio.stdio_client", transport)
+    monkeypatch.setattr(mcp_client, "_DISCOVERED_TOOLS", {})
+    monkeypatch.setattr(mcp_client, "_CONFIGS", {})
+    client = TestClient(create_app(workspace))
+    config = {"demo": {"command": "synthetic", "enabled": True}}
+    client.post("/api/mcp/servers", json={"servers": config}).raise_for_status()
+    discover = "/api/mcp/servers/demo/discover"
+    assert not client.post(discover).json()["ok"]
+    client.post("/api/settings/global", json={"mcp_client": True}).raise_for_status()
+    found = client.post(discover).json()
+    assert found["ok"] and found["count"] == 3, found
+    names = ["mcp__demo__echo", "mcp__demo__total", "mcp__demo__fail"]
+    assert [t["full_name"] for t in found["tools"]] == names
+    assert client.get("/api/mcp/servers").json()["cached_tools"] == {"demo": found["tools"]}
+    exposed = {t["function"]["name"]: t["function"]["parameters"] for t in runner._all_openai_tools()}
+    assert all(exposed[name] == schema for name in names)
+
+    async def invoke(name):
+        return await runner._execute_tool_async(workspace, workspace.get_project("sales"), name, {"n": 42})
+
+    assert await invoke(names[0]) == {"status": "ok", "error": False, "output": "42"}
+    assert json.loads((await invoke(names[1]))["output"]) == {"total": 42}
+    assert await invoke(names[2]) == {"status": "error", "error": True, "output": "synthetic failure"}
+    config["demo"]["enabled"] = False
+    assert client.post("/api/mcp/servers", json={"servers": config}).json()["cached_tools"] == {}
+    assert (await invoke(names[0]))["error"]

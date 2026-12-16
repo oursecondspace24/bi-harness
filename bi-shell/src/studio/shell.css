@@ -323,6 +323,30 @@
 .hs-folder[data-open='false'] svg:last-child {
   transform: rotate(-90deg);
 }
+.hs-local-toggle[aria-expanded='false'] svg {
+  transform: rotate(-90deg);
+}
+.hs-local-board {
+  display: block;
+  min-width: 0;
+  text-align: left;
+  padding-block: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hs-local-board small {
+  display: flex;
+  gap: 4px;
+  font-size: var(--hs-sm);
+  font-weight: 400;
+  color: var(--muted);
+}
+.hs-local-board bdi {
+  direction: rtl;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .hs-shell .hs-line .hs-icon {
   color: var(--muted);
   width: 25px;
