@@ -228,6 +228,10 @@ with tempfile.TemporaryDirectory() as tmp:
             # Read the actual project draft from the separate Studio sidecar, not the standalone copy.
             board_path = f"{project}/documents/{opened['document_id']}"
             overview = api(f"{board_path}/overview?session_id=new")
+            display = api(f"{board_path}/canvas/display")
+            assert display["document_id"] == opened["document_id"] and display["project_id"] == profile["project_id"]
+            assert display["page"] == overview["page"] and display["change_cursor"] == overview["change_cursor"]
+            assert "session" not in display and "chat_history" not in display
             [hero] = [w for w in overview["page"]["widgets"] if w.get("hero_card")]
             assert hero["id"] == edited["id"]
             assert overview["page"]["title"] == hero["title"] == edited["title"] == "Sales report"
@@ -254,7 +258,7 @@ with tempfile.TemporaryDirectory() as tmp:
         print(
             "PASS: clean startup, project, mentions, skill ZIP, Python, isolated BIHX v3 sources, save/open, "
             "widget query, MCP client discovery/disable and bundled MCP stdio "
-            "(project_list, document_create, document_open, widget_get, card tree, hero patch -> HTTP + SSE)"
+            "(project_list, document_create, document_open, widget_get, card tree, hero patch -> detached display + HTTP + SSE)"
         )
     finally:
         proc.terminate()

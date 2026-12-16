@@ -2,7 +2,15 @@ import type { ReactNode } from 'react';
 import { HtmlRuntime, type BoardRuntime } from '../blocks/HtmlCard';
 import { applyFilters, path, request, setCanvas, useCanvas } from './canvasStore';
 
-export function StudioHtml({ children, visible }: { children: ReactNode; visible: boolean }) {
+export function StudioHtml({
+  children,
+  visible,
+  readOnly = false,
+}: {
+  children: ReactNode;
+  visible: boolean;
+  readOnly?: boolean;
+}) {
   const page = useCanvas((s) => s.page),
     pid = useCanvas((s) => s.pid),
     doc = useCanvas((s) => s.documentId);
@@ -13,8 +21,8 @@ export function StudioHtml({ children, visible }: { children: ReactNode; visible
     key: JSON.stringify([pid, doc]),
     change: page,
     filters,
-    raw,
-    exit: () => setCanvas({ focus: false }),
+    raw: readOnly || raw,
+    exit: readOnly ? undefined : () => setCanvas({ focus: false }),
     async send(op, args, id) {
       const state = useCanvas.getState();
       if (pid !== state.pid || doc !== state.documentId || state.byId[id]?.type !== 'html')
@@ -31,6 +39,7 @@ export function StudioHtml({ children, visible }: { children: ReactNode; visible
       if (!['board', 'node', 'model', 'query', 'dataset', 'view', 'update', 'create', 'tree'].includes(op))
         throw Error('不支持此操作');
       const write = ['dataset', 'view', 'update', 'create', 'tree'].includes(op);
+      if (write && readOnly) throw Error('请在主窗口编辑看板。');
       if (write) setCanvas((s) => ({ busy: s.busy + 1 }));
       try {
         const { value } = await request<{ value: unknown }>(path(pid, doc) + '/html', 'POST', {

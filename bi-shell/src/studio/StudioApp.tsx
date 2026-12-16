@@ -53,6 +53,7 @@ import {
   reportDirty,
   unwatchFolders,
   getConnectionSync,
+  openBoardWindow,
   openFolderDialogNative,
   openFolderInNewWindow,
   startNativeFolderWatch,
@@ -1615,6 +1616,16 @@ export function StudioApp() {
     setCanvas({ focus: false });
     updateUiState({ preview_open: false });
   };
+  const detachBoard = async () => {
+    if (!overview?.document_id) return;
+    const { project_id, document_id } = overview;
+    try {
+      await openBoardWindow(project_id, document_id);
+      if (currentPid.current === project_id && did.current === document_id) hidePreview();
+    } catch (e) {
+      showToast(`无法打开独立看板：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
   const activeFile = dynamicTabs.find((t) => t.id === activeTabId);
   const split = (side: 'left' | 'right' | 'preview', label: string) => (
     <div
@@ -1970,6 +1981,16 @@ export function StudioApp() {
                       </>
                     )}
                   </Dropdown>
+                  {activeTabId === 'bi' && canvasPage && overview.document_id && (
+                    <button
+                      className="hs-icon"
+                      title="在独立窗口打开看板"
+                      aria-label="在独立窗口打开看板"
+                      onClick={() => void detachBoard()}
+                    >
+                      <Glyph name="detach" />
+                    </button>
+                  )}
                   <button
                     className="hs-icon"
                     title={focus ? '退出全屏 · Esc' : activeTabId === 'bi' ? '原始看板 · Esc 退出' : '全屏预览'}

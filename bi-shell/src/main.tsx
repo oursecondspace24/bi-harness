@@ -5,6 +5,7 @@ import './studio/workbench.css';
 import './studio/studio.css';
 import { initializeAppearance } from './components/appearance';
 import { initPlatformConnection } from './platform/bridge';
+import { BoardDisplay } from './studio/BoardDisplay';
 import { StudioApp } from './studio/StudioApp';
 
 async function bootstrap() {
@@ -24,9 +25,14 @@ async function bootstrap() {
     };
   }
 
+  const params = new URLSearchParams(window.location.search);
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
-      <StudioApp />
+      {params.get('display') === 'board' ? (
+        <BoardDisplay projectId={params.get('project') || ''} documentId={params.get('document') || ''} />
+      ) : (
+        <StudioApp />
+      )}
     </StrictMode>,
   );
 }

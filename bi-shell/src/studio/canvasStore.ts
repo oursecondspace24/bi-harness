@@ -17,7 +17,7 @@ type Delta = {
   group_id?: string;
 };
 type ResponseWidget = { widget: WidgetSpec; revision: string; result?: WidgetQueryResult; group_id?: string };
-type Snapshot = {
+export type CanvasSnapshot = {
   document_id?: string;
   project_id: string;
   metadata_revision: string;
@@ -179,7 +179,7 @@ export function clearCanvas() {
   for (const id of pending.keys()) abort(id);
   setCanvas(empty(), true);
 }
-export function initCanvas(s: Snapshot, reload: () => void) {
+export function initCanvas(s: CanvasSnapshot, reload: () => void) {
   const previous = get();
   const same = previous.pid === s.project_id && previous.documentId === (s.document_id || '');
   clearCanvas();

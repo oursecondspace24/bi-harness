@@ -9,10 +9,11 @@ from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ValidationError
 
-from bi_harness.core.errors import HarnessError
+from bi_harness.core.errors import HarnessError, NotFoundError
 from bi_harness.core.storage import RevisionConflict
 from bi_harness.data.duckdb_conn import get_relation_schema, open_project_db
 from bi_harness.page import changes
+from bi_harness.page.catalog import CatalogManager
 from bi_harness.page.manager import PageManager
 
 
@@ -62,6 +63,33 @@ def router(ws):
 
     def page(pid):
         return PageManager(ws, ws.get_project(pid))
+
+    @api.get("/canvas/display")
+    def display(project_id: str):
+        # DocumentScope binds /documents/{did}/canvas/display for this request only.
+        # A detached window must never fall back to a session's board or a legacy page.
+        p = ws.get_project(project_id)
+        if not p.document_id or (p.document_dir / ".creating").exists():
+            raise NotFoundError("看板不存在")
+        # Subscribe from before the read so a concurrent edit can at worst replay twice.
+        cursor = changes.cursor(p)
+        spec = PageManager(ws, p)._load_page()
+        catalog = CatalogManager(ws, p)
+        tree = p.metric_tree_path
+        return {
+            "project_id": p.project_id,
+            "document_id": p.document_id,
+            "page": spec,
+            "change_cursor": cursor,
+            "metadata_revision": changes.metadata_revision(spec),
+            "revisions": changes.revisions(spec),
+            "history": {},
+            "metric_tree": json.loads(tree.read_text(encoding="utf-8")) if tree.is_file() else None,
+            "catalog": {
+                "custom_themes": catalog._load_bucket("themes"),
+                "components": catalog._load_bucket("components"),
+            },
+        }
 
     @api.post("/canvas/create")
     def create(project_id: str):

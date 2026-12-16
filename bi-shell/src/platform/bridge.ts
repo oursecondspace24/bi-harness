@@ -148,6 +148,22 @@ export async function confirmAppExitNative(quit: boolean, files: string[]): Prom
   }
 }
 
+export async function openBoardWindow(projectId: string, documentId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('open_board_window', { projectId, documentId });
+    return;
+  }
+  // Open synchronously during the click. Reusing a named window without navigating
+  // preserves its scroll position and local filters on subsequent opens.
+  const url = new URL(window.location.pathname, window.location.origin);
+  url.search = new URLSearchParams({ display: 'board', project: projectId, document: documentId }).toString();
+  const popup = window.open('', `bih-board-${url.search}`, 'popup,width=1200,height=800,resizable=yes');
+  if (!popup) throw Error('浏览器阻止了看板窗口，请允许此站点弹出窗口后重试。');
+  if (popup.location.href.split('#')[0] !== url.href) popup.location.replace(url.href);
+  popup.focus();
+}
+
 export async function openFolderInNewWindow(folderPath: string): Promise<void> {
   if (isTauriRuntime()) {
     try {

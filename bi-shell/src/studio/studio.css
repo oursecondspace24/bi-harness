@@ -225,6 +225,21 @@
 .st-explore .caliber-diff-grid {
   grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
 }
+.hs-board-display {
+  height: 100vh;
+  overflow: auto;
+  container: canvas / inline-size;
+}
+.hs-display-status {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 12px;
+  padding: 24px;
+  min-height: 100%;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
 .st-dashboard > .bih-page-container {
   color: var(--bih-text);
   background: var(--bih-bg);

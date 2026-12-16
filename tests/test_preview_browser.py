@@ -16,6 +16,8 @@ from bi_harness.agent import llm_config, runner
 from bi_harness.assets.manager import AssetManager
 from bi_harness.core.global_config import save_global_settings
 from bi_harness.export.verifier import _find_chrome_binary, _free_port, _wait_cdp_ws_url
+from bi_harness.page import documents
+from bi_harness.page.manager import PageManager
 from bi_harness.server.app import create_app
 
 pytestmark = pytest.mark.skipif(
@@ -24,16 +26,20 @@ pytestmark = pytest.mark.skipif(
 
 
 class StudioBrowser:
-    def __init__(self, socket):
+    def __init__(self, socket, session_id=None):
         self.socket = socket
+        self.session_id = session_id
         self.seq = 0
 
     def call(self, method, **params):
         self.seq += 1
-        self.socket.send(json.dumps(dict(id=self.seq, method=method, params=params)))
+        command = dict(id=self.seq, method=method, params=params)
+        if self.session_id:
+            command["sessionId"] = self.session_id
+        self.socket.send(json.dumps(command))
         while True:
             message = json.loads(self.socket.recv(timeout=15))
-            if message.get("id") == self.seq:
+            if message.get("id") == self.seq and message.get("sessionId") == self.session_id:
                 assert "error" not in message, message
                 return message["result"]
 
@@ -414,3 +420,74 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
         assert queue_events[0]["turn_id"] == queue_events[4]["turn_id"]
         assert all(item["asset_id"] in journal for item in assets[1:]) and "iVBORw0KGgo" not in journal
         assert assets[0]["asset_id"] not in journal  # Manual attachment is a draft, pending explicit Send.
+
+
+def test_detached_board_tracks_only_its_own_draft(isolated_workspace, tmp_path):
+    ws = isolated_workspace
+    root = tmp_path / "dashboards"
+    root.mkdir()
+    project = ws.open_folder(root, initialize=True)
+
+    def draft(title):
+        widgets = [{"type": "text", "id": "status", "title": "Status", "text": title + " initial"}]
+        return documents.create_draft(ws, project, title, [], widgets)["document_id"]
+
+    first = draft("North")
+    draft("South")
+    manager = PageManager(ws, documents.document(project, first))
+    with studio_browser(ws, root, permission="strict") as main:
+        main_id = main.call("Target.getTargetInfo")["targetInfo"]["targetId"]
+
+        def popups():
+            return [
+                page["targetId"]
+                for page in main.call("Target.getTargets")["targetInfos"]
+                if page["type"] == "page" and page["targetId"] != main_id
+            ]
+
+        def detach():
+            main.click("""document.querySelector('button[title="在独立窗口打开看板"]')""")
+            main.wait("document.querySelector('.hs-preview').hidden")
+
+        rows = "[...document.querySelectorAll('.hs-board-row .hs-row-main')]"
+        main.click("""document.querySelector('.hs-chat-head button[title="更多操作"]')""")
+        main.button("项目看板")
+        main.click(f"{rows}.find(b => b.textContent.includes('North'))")
+        detach()
+        [target] = popups()
+        session = main.call("Target.attachToTarget", targetId=target, flatten=True)
+        display = StudioBrowser(main.socket, session["sessionId"])
+        card = """document.querySelector('[data-widget-id="status"]')"""
+        display.wait(f"{card}?.innerText.includes('North initial')")
+        assert display.js("Object.fromEntries(new URLSearchParams(location.search))") == {
+            "display": "board",
+            "project": project.project_id,
+            "document": first,
+        }
+        assert not display.js("!!document.querySelector('.hs-chat,.hs-preview-head,.frame-tools')")
+        display.js("window.originalHero = document.querySelector('.hs-board-display h1'); true")
+
+        # A portrait display and a wide monitor must both keep the board accessible.
+        for width in (390, 1600):
+            display.call("Emulation.setDeviceMetricsOverride", width=width, height=800, deviceScaleFactor=1, mobile=False)
+            display.wait(f"innerWidth === {width} && {card}.getBoundingClientRect().right <= innerWidth")
+
+        # Reopening must raise the existing window without reloading its interactive state.
+        main.call("Page.bringToFront")
+        main.click("""document.querySelector('button[title="展开预览"]')""")
+        detach()
+        assert popups() == [target]
+        main.call("Page.bringToFront")
+        main.click(f"{rows}.find(b => b.textContent.includes('South'))")
+        main.wait(f"{card}?.innerText.includes('South initial')")
+
+        # A backend edit to the original draft should reach only the detached window.
+        manager.patch_widget(widget_id="status", patch={"text": "North changed"})
+        display.wait(f"{card}?.innerText.includes('North changed')")
+        assert display.js("window.originalHero?.isConnected && window.originalHero.textContent === 'North'")
+        assert main.js(f"{card}.innerText.includes('South initial')")
+        main.call("Target.closeTarget", targetId=target)
+        editor = "document.querySelector('textarea.cdx-composer-input')"
+        main.click(editor)
+        main.call("Input.insertText", text="继续编辑")
+        main.wait(f"{editor}.value === '继续编辑'")

@@ -15,6 +15,8 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuil
 use tauri_plugin_dialog::DialogExt;
 
 static WIN_COUNTER: AtomicUsize = AtomicUsize::new(1);
+const BOARD_PREFIX: &str = "bih_board_";
+static BOARD_OPEN: Mutex<()> = Mutex::new(());
 static EXIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize, Clone)]
@@ -203,6 +205,35 @@ fn other_edits(dirty: &Mutex<HashMap<String, Vec<String>>>, label: &str) -> Vec<
     files
 }
 
+// Only Studio windows handle editor checks, app quit and project commands.
+// A read-only board must never keep the sidecar alive after the last Studio closes.
+fn is_studio(label: &str) -> bool {
+    !label.starts_with(BOARD_PREFIX)
+}
+
+fn studios<T>(windows: HashMap<String, T>) -> impl Iterator<Item = T> {
+    windows
+        .into_iter()
+        .filter(|(label, _)| is_studio(label))
+        .map(|(_, win)| win)
+}
+
+fn focus_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    if window.is_minimized()? {
+        window.unminimize()?;
+    }
+    window.show()?;
+    window.set_focus()
+}
+
+fn active_studio(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let win = studios(app.webview_windows())
+        .max_by_key(|win| (win.is_focused().unwrap_or(false), win.label() == "main"))?;
+    // A quit confirmation must be visible even when invoked from the second monitor.
+    let _ = focus_window(&win);
+    Some(win)
+}
+
 fn ask_close(app: &AppHandle, label: &str, quit: bool) {
     let files = if quit {
         other_edits(&app.state::<SidecarState>().dirty, label)
@@ -250,7 +281,11 @@ fn close_action(quit: bool, windows: usize) -> CloseAction {
 
 #[tauri::command]
 fn confirm_app_exit(app: AppHandle, window: tauri::Window, quit: bool, files: Vec<String>) {
-    match close_action(quit, app.webview_windows().len()) {
+    if !is_studio(window.label()) {
+        let _ = window.destroy();
+        return;
+    }
+    match close_action(quit, studios(app.webview_windows()).count()) {
         CloseAction::Window => {
             let _ = window.destroy();
         }
@@ -311,6 +346,52 @@ fn open_folder_window(app: AppHandle, folder_path: String) -> Result<String, Str
         .disable_drag_drop_handler()
         .build()
         .map_err(|e| format!("Failed to open new window: {}", e))?;
+    Ok(label)
+}
+
+fn board_window_target(project: &str, document: &str) -> Result<(String, String), String> {
+    if project.trim().is_empty() || document.trim().is_empty() {
+        return Err("请先打开看板。".into());
+    }
+    // Hex keeps the label valid and distinguishes all (project, document) pairs,
+    // including IDs containing separators, without a global window registry.
+    let hex = |id: &str| id.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let label = format!("{BOARD_PREFIX}{}_{}", hex(project), hex(document));
+    let url = format!(
+        "index.html?display=board&project={}&document={}",
+        url_encode(project),
+        url_encode(document)
+    );
+    Ok((label, url))
+}
+
+#[tauri::command]
+async fn open_board_window(
+    app: AppHandle,
+    project_id: String,
+    document_id: String,
+) -> Result<String, String> {
+    let (label, url) = board_window_target(&project_id, &document_id)?;
+    // Serialize look-up and creation for simultaneous clicks from two editors.
+    let _guard = BOARD_OPEN.lock().map_err(|_| "无法创建看板窗口。")?;
+    if let Some(win) = app.get_webview_window(&label) {
+        focus_window(&win).map_err(|e| format!("无法激活看板窗口：{e}"))?;
+    } else {
+        WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(PathBuf::from(url)))
+            .title("看板 — BI Harness Studio")
+            .on_document_title_changed(|win, title| {
+                if !title.trim().is_empty() {
+                    let _ = win.set_title(&title);
+                }
+            })
+            .inner_size(1200.0, 800.0)
+            .min_inner_size(360.0, 240.0)
+            .resizable(true)
+            .maximizable(true)
+            .disable_drag_drop_handler()
+            .build()
+            .map_err(|e| format!("无法创建看板窗口：{e}"))?;
+    }
     Ok(label)
 }
 
@@ -513,18 +594,21 @@ pub fn run() {
             open_release_page,
             restart_updated_app,
             open_folder_window,
+            open_board_window,
             watch_folder,
             unwatch_folders,
             window_dirty,
             confirm_app_exit
         ])
         .on_window_event(|window, event| match event {
-            WindowEvent::CloseRequested { api, .. } if !EXIT_CONFIRMED.load(Ordering::SeqCst) => {
+            WindowEvent::CloseRequested { api, .. }
+                if is_studio(window.label()) && !EXIT_CONFIRMED.load(Ordering::SeqCst) =>
+            {
                 api.prevent_close();
                 ask_close(
                     window.app_handle(),
                     window.label(),
-                    window.app_handle().webview_windows().len() <= 1,
+                    studios(window.app_handle().webview_windows()).count() <= 1,
                 );
             }
             WindowEvent::Destroyed => {
@@ -609,11 +693,7 @@ pub fn run() {
             app.on_menu_event(|app_handle, event| match event.id().as_ref() {
                 "quit_app" => app_handle.exit(0),
                 "open_folder" => {
-                    if let Some(win) = app_handle
-                        .webview_windows()
-                        .values()
-                        .find(|w| w.is_focused().unwrap_or(false))
-                    {
+                    if let Some(win) = active_studio(app_handle) {
                         let _ = app_handle.emit_to(win.label(), "bih-menu-open-folder", ());
                     }
                 }
@@ -652,12 +732,7 @@ pub fn run() {
         }
         if let RunEvent::ExitRequested { ref api, .. } = event {
             if !EXIT_CONFIRMED.load(Ordering::SeqCst) {
-                let wins = app_handle.webview_windows();
-                if let Some(win) = wins
-                    .values()
-                    .find(|w| w.is_focused().unwrap_or(false))
-                    .or_else(|| wins.values().next())
-                {
+                if let Some(win) = active_studio(app_handle) {
                     api.prevent_exit();
                     ask_close(app_handle, win.label(), true);
                 }
@@ -700,6 +775,51 @@ mod tests {
         dirty.lock().unwrap().remove("win2");
         assert_eq!(pending_count(&dirty), Ok(1));
         assert!(other_edits(&dirty, "main").is_empty());
+    }
+
+    #[test]
+    fn board_windows_are_unique_and_roundtrip_their_document_scope() {
+        let (project, document) = ("含空格 #?&%+", "board_预算/收入");
+        let (label, url) = board_window_target(project, document).unwrap();
+        assert!(!is_studio(&label));
+        assert!(label
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+        assert_eq!(label, board_window_target(project, document).unwrap().0);
+        assert_ne!(label, board_window_target("other", document).unwrap().0);
+        assert_ne!(label, board_window_target(project, "other").unwrap().0);
+        assert_ne!(
+            board_window_target("a_b", "c").unwrap().0,
+            board_window_target("a", "b_c").unwrap().0
+        );
+        assert!(board_window_target("", "d").is_err());
+        assert!(board_window_target("p", "  ").is_err());
+        let url = tauri::Url::parse(&format!("tauri://localhost/{url}")).unwrap();
+        let scope: HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(scope.len(), 3);
+        assert_eq!(scope["display"], "board");
+        assert_eq!(scope["project"], project);
+        assert_eq!(scope["document"], document);
+    }
+
+    #[test]
+    fn read_only_displays_do_not_mask_the_last_studio_window() {
+        let board = board_window_target("project", "board").unwrap().0;
+        let mut windows = HashMap::from([
+            ("main".to_string(), 1),
+            ("bih_win_2".to_string(), 2),
+            (board, 3),
+        ]);
+        assert_eq!(
+            close_action(false, studios(windows.clone()).count()),
+            CloseAction::Window
+        );
+        windows.remove("main");
+        assert_eq!(studios(windows.clone()).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            close_action(false, studios(windows).count()),
+            CloseAction::CheckQuit
+        );
     }
 
     #[test]

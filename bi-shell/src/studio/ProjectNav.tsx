@@ -48,13 +48,14 @@ interface NavProps extends NavActions {
 export function Glyph({
   name,
 }: {
-  name: 'search' | 'compose' | 'pin' | 'laptop' | 'expand' | 'restore' | 'save' | 'down' | 'archive';
+  name: 'search' | 'compose' | 'pin' | 'laptop' | 'detach' | 'expand' | 'restore' | 'save' | 'down' | 'archive';
 }) {
   const shapes = {
     search: 'M21 21l-5-5m2-6a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Z',
     compose: 'M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6M9 15l1-4L19 2l3 3-9 9Z',
     pin: 'M15 3l6 6-3 1-4 5v4l-9-9h4l5-4zM9 15l-6 6',
     laptop: 'M4 17V6a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v11M2 17h20l-1 2H3Z',
+    detach: 'M10 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-5M14 3h7v7M21 3 10 14',
     expand: 'M4 9V4h5M15 4h5v5M4 15v5h5m6 0h5v-5',
     restore: 'M9 4v5H4m16 0h-5V4M4 15h5v5m6 0v-5h5',
     save: 'M20 8l-5-5H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2ZM7 4v5h8V4M7 20v-7h9v7',
