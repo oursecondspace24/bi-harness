@@ -20,8 +20,9 @@ use bih_agent::{
 };
 use bih_core::{
     emit_event, ensure_project_runtime_initialized, global_event_bus, is_standalone_root,
-    load_global_settings, take_document_preview, utc_now_iso, HarnessError, ProjectLayout,
-    ProjectPaths, StateManager, Workspace,
+    load_global_settings, load_ui_state, remove_recent_workspace, save_ui_state,
+    take_document_preview, utc_now_iso, HarnessError, ProjectLayout, ProjectPaths, StateManager,
+    Workspace,
 };
 use bih_db::{
     get_relation_schema, ingest_data, list_relations, list_views, open_project_db, query_json,
@@ -56,6 +57,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/schemas/{block_type}", get(api_schema_block))
         .route("/api/skills", get(api_skills))
         .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/{project_id}", delete(remove_project))
         .route("/api/projects/{project_id}/overview", get(project_overview))
         .route("/api/projects/{project_id}/relations", get(project_relations))
         .route("/api/projects/{project_id}/sql", post(project_sql))
@@ -396,6 +398,43 @@ async fn create_project(
     })))
 }
 
+async fn remove_project(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let ws = state.workspace.clone();
+    let pid = project_id.clone();
+    let out = run_blocking(move || {
+        // Resolve path if registered so we remove both folder_id and path from recent list.
+        // NEVER delete user's real mounted folder on disk!
+        if let Ok(proj) = ws.get_project(&pid) {
+            let root_str = proj.root.to_string_lossy().to_string();
+            let _ = remove_recent_workspace(&root_str);
+            if is_standalone_root(&proj.root) {
+                let _ = std::fs::remove_dir_all(&proj.root);
+            } else if proj.root.starts_with(&ws.projects_dir) && proj.root != ws.projects_dir {
+                let _ = std::fs::remove_dir_all(&proj.root);
+            }
+        }
+        let workspaces = remove_recent_workspace(&pid);
+        let ui = load_ui_state();
+        if ui.get("last_project_id").and_then(Value::as_str) == Some(pid.as_str()) {
+            let mut patch = Map::new();
+            patch.insert("last_project_id".into(), Value::Null);
+            save_ui_state(&patch);
+        }
+        emit_event(&ws, "project_removed", json!({ "project_id": pid }));
+        Ok(json!({
+            "status": "ok",
+            "removed": pid,
+            "workspaces": workspaces,
+            "projects": ws.list_projects(),
+        }))
+    })
+    .await?;
+    Ok(Json(out))
+}
+
 fn context_usage_model(
     ws: &Workspace,
     planner_ref: &str,
@@ -491,7 +530,16 @@ fn build_project_snapshot(
         json!({ "nodes": [], "edges": [] })
     };
     let chat_history = view["messages"].clone();
-    let (effective_perm, perm_origin) = permission(&p);
+    let (base_perm, base_origin) = permission(&p);
+    let session_perm = view["meta"]
+        .get("permission_mode")
+        .and_then(Value::as_str)
+        .filter(|m| matches!(*m, "strict" | "auto_write" | "full"));
+    let (effective_perm, perm_origin) = if let Some(sp) = session_perm {
+        (sp.to_string(), "session".to_string())
+    } else {
+        (base_perm, base_origin)
+    };
     let metric_tree: Value = if p.metric_tree_path().is_file() {
         std::fs::read_to_string(p.metric_tree_path())
             .ok()
@@ -576,10 +624,21 @@ fn build_project_snapshot(
         .iter()
         .map(|d| d.to_string_lossy().to_string())
         .collect();
-    let default_send_mode = load_global_settings()
+    let global_cfg = load_global_settings();
+    let default_send_mode = global_cfg
         .get("default_send_mode")
         .and_then(Value::as_str)
         .unwrap_or("steer")
+        .to_string();
+    let default_planner = global_cfg
+        .get("default_planner")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let default_effort = global_cfg
+        .get("default_effort")
+        .and_then(Value::as_str)
+        .unwrap_or("default")
         .to_string();
 
     Ok(json!({
@@ -615,6 +674,8 @@ fn build_project_snapshot(
         "sessions": journal.list(Some(view)),
         "queued": view["queued"],
         "default_send_mode": default_send_mode,
+        "default_planner": default_planner,
+        "default_effort": default_effort,
         "document_id": p.document_id,
         "documents": boards,
         "permission": effective_perm,

@@ -8,6 +8,9 @@ import { CodeEditorTab } from './CodeEditorTab';
 import { MemoryWorkspace } from './MemoryWorkspace';
 import { StreamingChatPanel } from './StreamingChatPanel';
 import { StudioApp } from './StudioApp';
+import { getComposerText, installCodeMirrorPolyfills, pressComposerKey, setComposerText } from './composerTestUtils';
+
+installCodeMirrorPolyfills();
 import { emptyWidget } from './WidgetInspector';
 import { DataTableBlock } from '../blocks/DataTableBlock';
 import { MultiFilter } from '../components/HeroFilterBar';
@@ -158,26 +161,25 @@ test('IME enter never submits; a file mention persists after a failed launch', a
       onTurnFinished={noop}
     />,
   );
-  const input = screen.getByPlaceholderText(/和BI Harness一起工作/) as HTMLTextAreaElement;
-  fireEvent.change(input, { target: { value: '@收' } });
-  fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+  setComposerText('@收');
+  pressComposerKey('Enter', { isComposing: true });
   expect(get().target).toBeNull();
   const suggestion = await screen.findByRole('option', { name: /收入\.csv/ });
   expect(suggestion).toBeTruthy();
   expect(http.mock.calls.some(([url]) => url === '/api/projects/p/agent/start')).toBe(false);
-  fireEvent.keyDown(input, { key: 'Enter' });
+  pressComposerKey('Enter');
   expect(get().target).toBeNull();
-  expect(input.value).toBe('');
+  expect(getComposerText()).toBe('@data/收入.csv ');
   expect(screen.getByLabelText('移除引用 data/收入.csv')).toBeTruthy();
-  fireEvent.change(input, { target: { value: '换标题' } });
-  fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
-  fireEvent.keyDown(input, { key: 'Enter' });
+  setComposerText('@data/收入.csv 换标题');
+  pressComposerKey('Enter', { isComposing: true });
+  pressComposerKey('Enter');
   await screen.findByText('无法启动');
-  expect(input.value).toBe('换标题');
+  expect(getComposerText()).toBe('@data/收入.csv 换标题');
   expect(screen.getByLabelText('移除引用 data/收入.csv')).toBeTruthy();
   expect(
     JSON.parse(String(http.mock.calls.find(([url]) => url === '/api/projects/p/agent/start')?.[1]?.body)),
-  ).toMatchObject({ file_refs: ['data/收入.csv'], message: '换标题' });
+  ).toMatchObject({ file_refs: ['data/收入.csv'], message: '@data/收入.csv 换标题' });
   expect(get().target).toBeNull();
 });
 
@@ -309,6 +311,9 @@ test('Mod+S uses the latest draft revision, keeps the current canvas and support
     if (url === '/api/projects') return ok({ projects: [{ project_id: 'p', title: 'Sales project' }] });
     if (url === '/api/llm/config') return ok({}, 404);
     if (url === '/api/llm/providers') return ok({ providers: [] });
+    if (url === '/api/projects/p/files/tree')
+      return ok({ nodes: [{ name: 'sales.bihx', path: 'sales.bihx', kind: 'bihx', ext: '.bihx' }], roots: [] });
+    if (url === '/api/documents/open') return ok({ project_id: 'p', document_id: 'doc' });
     if (url.startsWith('/api/projects/p/overview?')) return ok({ ...overview, document_id: '', page: null });
     if (url.startsWith('/api/projects/p/documents/doc/overview?'))
       return ok({ ...overview, document_id: 'doc', page: { ...page, widgets: [] } });
@@ -328,7 +333,6 @@ test('Mod+S uses the latest draft revision, keeps the current canvas and support
   try {
     render(<StudioApp />);
     fireEvent.click(await screen.findByTitle('展开资源栏'));
-    fireEvent.click(await screen.findByTitle('看板'));
     fireEvent.click(await screen.findByTitle('sales.bihx'));
     const button = await screen.findByTitle('保存看板 (Ctrl/⌘+S)');
     const current = get().page;

@@ -51,6 +51,7 @@ fn classify_file(path: &Path) -> &'static str {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
+        "bihx" => "bihx",
         "csv" | "tsv" | "parquet" | "xlsx" | "xls" | "jsonl" | "ndjson" => "data",
         "sql" => "sql",
         "py" => "python",
@@ -1070,4 +1071,18 @@ fn glob_to_regex(pattern: &str) -> HarnessResult<Regex> {
     }
     rx.push('$');
     Regex::new(&rx).map_err(|e| HarnessError::new(format!("无效通配符 '{pattern}': {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_file_detects_bihx_and_text_types() {
+        assert_eq!(classify_file(Path::new("board.bihx")), "bihx");
+        assert_eq!(classify_file(Path::new("REPORT.BIHX")), "bihx");
+        assert_eq!(classify_file(Path::new("notes.md")), "markdown");
+        assert_eq!(classify_file(Path::new("query.sql")), "sql");
+        assert_eq!(classify_file(Path::new("data.csv")), "data");
+    }
 }

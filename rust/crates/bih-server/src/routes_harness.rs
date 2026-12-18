@@ -490,7 +490,29 @@ async fn create_document(
             .unwrap_or_default();
         let widgets = body.get("widgets").and_then(Value::as_array).cloned();
         let legacy = body.get("legacy").and_then(Value::as_bool).unwrap_or(false);
-        documents::create_draft(&ws, &p, title, &datasets, widgets.as_deref(), legacy)
+        let target_path = body
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let created = documents::create_draft(&ws, &p, title, &datasets, widgets.as_deref(), legacy)?;
+        if let Some(tp) = target_path {
+            let did = created
+                .get("document_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !did.is_empty() {
+                let d = documents::document(&p, did)?;
+                let rel = if tp.to_ascii_lowercase().ends_with(".bihx") {
+                    tp
+                } else {
+                    format!("{tp}.bihx")
+                };
+                return documents::save_with_datasets(&ws, &d, Some(Path::new(&rel)), None, None);
+            }
+        }
+        Ok(created)
     })
     .await?;
     Ok(Json(out))

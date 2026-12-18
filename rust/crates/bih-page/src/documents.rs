@@ -10,8 +10,8 @@ use crate::schemas::validate_widget_spec;
 use crate::sections::adapt_section_cards;
 use crate::tree::validate_tree;
 use bih_core::{
-    fingerprint_bytes, fingerprint_json, replace_json, replace_text, standalone_home, utc_now_iso,
-    HarnessError, HarnessResult, ProjectPaths, Workspace,
+    fingerprint_bytes, fingerprint_json, replace_json, replace_text, utc_now_iso, HarnessError,
+    HarnessResult, ProjectPaths, Workspace,
 };
 use bih_db::conn::{get_relation_schema, list_relations, open_project_db, quote_ident, validate_ident};
 use duckdb::{AccessMode, Config, Connection};
@@ -424,9 +424,10 @@ pub fn open_file(ws: &Workspace, path: &Path, project: Option<&ProjectPaths>) ->
     let owned_project: ProjectPaths = match project {
         Some(p) => p.clone(),
         None => {
-            let home = standalone_home(&file);
-            fs::create_dir_all(&home)?;
-            ws.open_folder_opts(&home, true, false)?
+            let parent = file
+                .parent()
+                .ok_or_else(|| HarnessError::new("无法确定 .bihx 所在目录"))?;
+            ws.open_folder_opts(parent, true, true)?
         }
     };
 
@@ -448,7 +449,7 @@ pub fn open_file(ws: &Workspace, path: &Path, project: Option<&ProjectPaths>) ->
             }
             if entry.get("dirty").and_then(Value::as_bool) == Some(true) {
                 return Err(HarnessError::revision_conflict(
-                    "本地草稿与外部文件均已修改，请先另存草稿",
+                    "当前看板与磁盘上的 .bihx 文件均已修改，请先另存为新文件",
                 ));
             }
             existing_id = Some(did.to_string());
@@ -1224,15 +1225,16 @@ mod tests {
 
         let d = document(&proj, did).unwrap();
         let rels = schema(&d).unwrap();
-        assert!(rels.iter().any(|r| r["name"] == "deal_snapshot"));
+        assert!(rels.iter().any(|r| r["name"] == "orders_fact"));
+        assert!(!rels.iter().any(|r| r["name"] == "deal_snapshot"));
 
         // Verify semantic query executes against materialized Rust DuckDB snapshot
         let con = open_project_db(&d, true).unwrap();
         let res = execute_widget_query(
             &con,
             &json!({
-                "view": "deal_snapshot",
-                "columns": ["asset", "part_no", "part_count"],
+                "view": "orders_fact",
+                "columns": ["order_id", "pay_date", "dept_l3", "net_yuan"],
                 "limit": 10
             }),
             None,

@@ -1,4 +1,5 @@
 //! BI Harness native Rust HTTP/SSE server library (100% wire-compatible with Python FastAPI backend).
+#![recursion_limit = "256"]
 
 pub mod auth;
 pub mod routes_canvas;

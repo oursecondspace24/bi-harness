@@ -118,10 +118,22 @@ impl Journal {
         meta.insert("title".into(), json!("新对话"));
         meta.insert("planner".into(), json!(""));
         meta.insert("effort".into(), json!("default"));
+        meta.insert("permission_mode".into(), Value::Null);
         meta.insert("document_id".into(), Value::Null);
         meta.insert("updated_at".into(), json!(""));
 
         if self.sid == "new" {
+            let g = load_global_settings();
+            if let Some(p) = g.get("default_planner").and_then(Value::as_str) {
+                if !p.is_empty() {
+                    meta.insert("planner".into(), json!(p));
+                }
+            }
+            if let Some(e) = g.get("default_effort").and_then(Value::as_str) {
+                if matches!(e, "default" | "low" | "medium" | "high" | "xhigh" | "max") {
+                    meta.insert("effort".into(), json!(e));
+                }
+            }
             return json!({
                 "meta": Value::Object(meta),
                 "messages": [],
@@ -144,7 +156,7 @@ impl Journal {
             let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
             match kind {
                 "meta" => {
-                    for k in ["title", "planner", "effort", "document_id"] {
+                    for k in ["title", "planner", "effort", "permission_mode", "document_id"] {
                         if let Some(v) = ev.get(k) {
                             meta.insert(k.into(), v.clone());
                         }
@@ -245,6 +257,15 @@ impl Journal {
         for k in ["title", "planner", "effort", "document_id"] {
             if let Some(v) = patch.get(k) {
                 rec.insert(k.into(), v.clone());
+            }
+        }
+        if let Some(pm) = patch.get("permission_mode") {
+            if pm.is_null() {
+                rec.insert("permission_mode".into(), Value::Null);
+            } else if let Some(s) = pm.as_str() {
+                if matches!(s, "strict" | "auto_write" | "full") {
+                    rec.insert("permission_mode".into(), json!(s));
+                }
             }
         }
         self.append(Value::Object(rec))?;
@@ -359,5 +380,32 @@ impl Journal {
             tb.cmp(ta)
         });
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bih_core::Workspace;
+
+    #[test]
+    fn session_persists_planner_effort_and_permission_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(Some(tmp.path()));
+        let proj = ws.init_project("sess_prefs", Some("Prefs"), "").unwrap();
+        let j = Journal::new(proj, "s_test_01");
+        let mut patch = Map::new();
+        patch.insert("planner".into(), json!("openai::gpt-5"));
+        patch.insert("effort".into(), json!("high"));
+        patch.insert("permission_mode".into(), json!("auto_write"));
+        let meta = j.update(&patch).unwrap();
+        assert_eq!(meta["planner"], json!("openai::gpt-5"));
+        assert_eq!(meta["effort"], json!("high"));
+        assert_eq!(meta["permission_mode"], json!("auto_write"));
+
+        let snap = j.snapshot();
+        assert_eq!(snap["meta"]["planner"], json!("openai::gpt-5"));
+        assert_eq!(snap["meta"]["effort"], json!("high"));
+        assert_eq!(snap["meta"]["permission_mode"], json!("auto_write"));
     }
 }

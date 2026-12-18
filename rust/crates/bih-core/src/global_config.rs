@@ -127,6 +127,8 @@ pub fn default_global_settings() -> Map<String, Value> {
     m.insert("shared_knowledge_dir".into(), json!(""));
     m.insert("default_project_dir".into(), json!(""));
     m.insert("default_permission_mode".into(), json!("strict"));
+    m.insert("default_planner".into(), json!(""));
+    m.insert("default_effort".into(), json!("default"));
     m.insert("default_send_mode".into(), json!("steer"));
     m.insert("mcp_client".into(), json!(false));
     m.insert("mcp_server".into(), json!(false));
@@ -206,6 +208,21 @@ pub fn save_global_settings(patch: &Map<String, Value>) -> Map<String, Value> {
     {
         if matches!(mode, "strict" | "auto_write" | "full") {
             cur.insert("default_permission_mode".into(), json!(mode));
+        }
+    }
+    if let Some(planner) = patch.get("default_planner").and_then(Value::as_str) {
+        let trimmed = planner.trim();
+        if trimmed.len() <= 256 {
+            cur.insert("default_planner".into(), json!(trimmed));
+        }
+    }
+    if let Some(effort) = patch
+        .get("default_effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        if matches!(effort, "default" | "low" | "medium" | "high" | "xhigh" | "max") {
+            cur.insert("default_effort".into(), json!(effort));
         }
     }
     if let Some(ed) = patch
@@ -736,5 +753,16 @@ mod tests {
         let id = make_folder_id(&sub);
         assert!(id.starts_with("fld_BI_Harness_"), "got {id}");
         assert_eq!(id.len(), "fld_BI_Harness_".len() + 8);
+    }
+
+    #[test]
+    fn default_global_settings_include_composer_prefs() {
+        let defaults = default_global_settings();
+        assert_eq!(defaults.get("default_planner"), Some(&json!("")));
+        assert_eq!(defaults.get("default_effort"), Some(&json!("default")));
+        assert_eq!(
+            defaults.get("default_permission_mode"),
+            Some(&json!("strict"))
+        );
     }
 }

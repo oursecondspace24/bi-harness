@@ -1,0 +1,11 @@
+{
+  "name": "html-to-bihx",
+  "title": "HTML 看板拆解为 BIHX 卡片",
+  "description": "将原始 HTML 看板（或单张巨型 html 卡片）按原始视觉布局与模块层级拆解为 BIHX 原生卡片/子卡片树：结构化数据入库、混合优先映射原生组件与轻量 HTML 子卡、对齐全局筛选与验数。",
+  "triggers": [
+    "/html-to-bihx",
+    "拆解HTML看板",
+    "HTML转BIHX",
+    "拆分卡片子卡片"
+  ]
+}

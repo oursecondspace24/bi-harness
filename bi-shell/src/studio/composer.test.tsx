@@ -3,9 +3,20 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { apiFetch, confirmAction } from '../platform/bridge';
 import type { AgentJobSummary, PublicLLMStatus } from '../types';
-import { clearCanvas } from './canvasStore';
+import { clearCanvas, setCanvas } from './canvasStore';
 import { StreamingChatPanel } from './StreamingChatPanel';
 import type { Session } from './Harness';
+import {
+  getComposerContent,
+  getComposerText,
+  installCodeMirrorPolyfills,
+  pressComposerKey,
+  queryComposerContent,
+  setComposerSelection,
+  setComposerText,
+} from './composerTestUtils';
+
+installCodeMirrorPolyfills();
 
 vi.mock('../platform/bridge', async (original) => ({
   ...(await original<typeof import('../platform/bridge')>()),
@@ -190,15 +201,14 @@ test('changing the next model does not replace the live context estimate for a r
 
 test('slash suggestions are anchored, filter local skills and mark command origin', async () => {
   render(<StreamingChatPanel {...options} skills={[{ name: 'sales-check', title: '本地销售检查', scope: 'user' }]} />);
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-  fireEvent.change(editor, { target: { value: '/sale' } });
+  setComposerText('/sale');
   const menu = screen.getByRole('listbox', { name: 'Harness 快捷指令' });
   expect(within(menu).getByText('/sales-check')).toBeTruthy();
   expect(within(menu).getByText('本地')).toBeTruthy();
-  fireEvent.keyDown(editor, { key: 'Enter' });
-  expect(editor.value).toBe('/sales-check ');
+  pressComposerKey('Enter');
+  expect(getComposerText()).toBe('/sales-check ');
 
-  fireEvent.change(editor, { target: { value: '/pla' } });
+  setComposerText('/pla');
   const builtins = screen.getByRole('listbox', { name: 'Harness 快捷指令' });
   expect(within(builtins).getByText('/plan')).toBeTruthy();
   expect(within(builtins).getByText('内置')).toBeTruthy();
@@ -206,20 +216,15 @@ test('slash suggestions are anchored, filter local skills and mark command origi
 
 test('leading-only shortcuts are suggested only when the slash token starts the prompt', () => {
   render(<StreamingChatPanel {...options} skills={[{ name: 'sales-check', title: '销售检查', scope: 'user' }]} />);
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
   const inlineText = '先比较结果 /';
-  fireEvent.change(editor, { target: { value: inlineText } });
-  editor.setSelectionRange(inlineText.length, inlineText.length);
-  fireEvent.select(editor);
+  setComposerText(inlineText);
   const inline = screen.getByRole('listbox', { name: 'Harness 快捷指令' });
   expect(within(inline).getByText('/plan')).toBeTruthy();
   expect(within(inline).getByText('/sales-check')).toBeTruthy();
   for (const command of ['/models', '/skills', '/tasks', '/btw', '/compact'])
     expect(within(inline).queryByText(command)).toBeNull();
 
-  fireEvent.change(editor, { target: { value: '/' } });
-  editor.setSelectionRange(1, 1);
-  fireEvent.select(editor);
+  setComposerText('/');
   const leading = screen.getByRole('listbox', { name: 'Harness 快捷指令' });
   expect(within(leading).getByText('/models')).toBeTruthy();
   expect(within(leading).getByText('/btw')).toBeTruthy();
@@ -227,25 +232,23 @@ test('leading-only shortcuts are suggested only when the slash token starts the 
 });
 
 test.each(['请先比较两个数据集 /pla', '请先比较两个数据集/pla'])(
-  'slash commands can be inserted after prompt text (%s) and Backspace removes the whole token',
+  'slash commands stay in-flow after prompt text (%s), render inline badge without top chip bar, and Backspace removes the whole token',
   (before) => {
     render(<StreamingChatPanel {...options} />);
-    const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-    fireEvent.change(editor, { target: { value: before } });
-    editor.setSelectionRange(before.length, before.length);
-    fireEvent.select(editor);
+    setComposerText(before);
 
     const menu = screen.getByRole('listbox', { name: 'Harness 快捷指令' });
     expect(within(menu).getByText('/plan')).toBeTruthy();
-    fireEvent.keyDown(editor, { key: 'Enter' });
-    expect(editor.value).toBe('请先比较两个数据集 /plan ');
-    expect(screen.getByRole('button', { name: /指令.*\/plan/ })).toBeTruthy();
+    pressComposerKey('Enter');
+    expect(getComposerText()).toBe('请先比较两个数据集 /plan ');
+    // Rendered inline inside CodeMirror without redundant external command chip bar
+    expect(document.querySelector('.bih-command-tokens')).toBeNull();
+    expect(document.querySelector('.cm-tok-slash')?.textContent).toBe('/plan');
 
-    editor.setSelectionRange(editor.value.length, editor.value.length);
-    fireEvent.select(editor);
-    fireEvent.keyDown(editor, { key: 'Backspace' });
-    expect(editor.value).toBe('请先比较两个数据集 ');
-    expect(screen.queryByRole('button', { name: /指令.*\/plan/ })).toBeNull();
+    setComposerSelection(getComposerText().length);
+    pressComposerKey('Backspace');
+    expect(getComposerText()).toBe('请先比较两个数据集 ');
+    expect(document.querySelector('.cm-tok-slash')).toBeNull();
   },
 );
 
@@ -255,40 +258,37 @@ test.each([
   ['对比实际与预算 /销量', '销量分析'],
 ])('inline skills can be selected and removed atomically: %s', (text, name) => {
   render(<StreamingChatPanel {...options} skills={[{ name, scope: name === 'gap' ? 'builtin' : 'user' }]} />);
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-  fireEvent.change(editor, { target: { value: text } });
+  setComposerText(text);
   const menu = screen.getByRole('listbox', { name: 'Harness 快捷指令' });
   fireEvent.click(within(menu).getByText('/' + name));
-  expect(editor.value).toBe(`对比实际与预算 /${name} `);
-  expect(screen.getByRole('button', { name: `指令 /${name}` })).toBeTruthy();
-  editor.setSelectionRange(editor.value.length, editor.value.length);
-  fireEvent.keyDown(editor, { key: 'Backspace' });
-  expect(editor.value).toBe('对比实际与预算 ');
+  expect(getComposerText()).toBe(`对比实际与预算 /${name} `);
+  expect(document.querySelector('.cm-tok-slash')?.textContent).toBe(`/${name}`);
+  setComposerSelection(getComposerText().length);
+  pressComposerKey('Backspace');
+  expect(getComposerText()).toBe('对比实际与预算 ');
 });
 
-test('a skill at the caret keeps the surrounding prose and one mode', () => {
+test('a skill at the caret keeps the surrounding prose and stays inline', () => {
   render(<StreamingChatPanel {...options} skills={[{ name: 'gap', scope: 'builtin' }]} />);
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
   const prefix = '/plan 请比较 /ga';
-  fireEvent.change(editor, { target: { value: prefix + '，按月' } });
-  editor.setSelectionRange(prefix.length, prefix.length);
-  fireEvent.select(editor);
-  fireEvent.keyDown(editor, { key: 'Tab' });
-  expect(editor.value).toBe('/plan 请比较 /gap，按月');
-  fireEvent.click(screen.getByRole('button', { name: '指令 /gap' }));
-  expect(editor.value).toBe('/plan 请比较 ，按月');
-  expect(screen.getByRole('button', { name: '指令 /plan' })).toBeTruthy();
+  setComposerText(prefix + '，按月', prefix.length);
+  pressComposerKey('Tab');
+  expect(getComposerText()).toBe('/plan 请比较 /gap，按月');
+  const slashTokens = Array.from(document.querySelectorAll('.cm-tok-slash')).map((el) => el.textContent);
+  expect(slashTokens).toEqual(['/plan', '/gap']);
+  // Atomic Backspace right after /gap removes /gap while preserving /plan and surrounding text
+  setComposerSelection('/plan 请比较 /gap'.length);
+  pressComposerKey('Backspace');
+  expect(getComposerText()).toBe('/plan 请比较 ，按月');
+  expect(Array.from(document.querySelectorAll('.cm-tok-slash')).map((el) => el.textContent)).toEqual(['/plan']);
 });
 
 test('completing a skill before Chinese prose does not replace the rest of the sentence', () => {
   render(<StreamingChatPanel {...options} skills={[{ name: 'gap' }]} />);
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
   const prefix = '先分析/ga';
-  fireEvent.change(editor, { target: { value: prefix + '再总结' } });
-  editor.setSelectionRange(prefix.length, prefix.length);
-  fireEvent.select(editor);
-  fireEvent.keyDown(editor, { key: 'Enter' });
-  expect(editor.value).toBe('先分析 /gap 再总结');
+  setComposerText(prefix + '再总结', prefix.length);
+  pressComposerKey('Enter');
+  expect(getComposerText()).toBe('先分析 /gap 再总结');
 });
 
 test.each([
@@ -301,12 +301,9 @@ test.each([
   '```\n/plan\n/gap',
 ])('slash inside a path, URL or code (%s) does not open commands', (text) => {
   render(<StreamingChatPanel {...options} skills={[{ name: 'gap' }]} />);
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-  fireEvent.change(editor, { target: { value: text } });
-  editor.setSelectionRange(text.length, text.length);
-  fireEvent.select(editor);
+  setComposerText(text);
   expect(screen.queryByRole('listbox', { name: 'Harness 快捷指令' })).toBeNull();
-  expect(screen.queryByLabelText('已识别的快捷指令')).toBeNull();
+  expect(document.querySelector('.cm-tok-slash')).toBeNull();
 });
 
 test.each([true, false])(
@@ -401,7 +398,7 @@ test('/grill-me ignores empty shortcuts and its cancel button releases the waiti
   const dialog = await screen.findByRole('region', { name: '需求确认' });
   expect(dialog.closest('.cdx-composer-box')).toBeTruthy();
   expect(screen.queryByRole('dialog')).toBeNull();
-  expect(screen.queryByPlaceholderText('和BI Harness一起工作')).toBeNull();
+  expect(queryComposerContent()).toBeNull();
   expect(within(dialog).getByText('采用哪一种时间口径？')).toBeTruthy();
   const answer = within(dialog).getByRole('textbox');
   fireEvent.change(answer, { target: { value: '  ' } });
@@ -428,8 +425,7 @@ test('a draft /btw sends the chosen model and effort without persisting a sessio
   const first = vi.fn(async () => 'created');
   render(<StreamingChatPanel {...options} onFirstSend={first} session={{ ...session, session_id: 'new' }} />);
   http.mockResolvedValueOnce(ok({ answer: 'side reply' }));
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作');
-  fireEvent.change(editor, { target: { value: '/btw hello' } });
+  setComposerText('/btw hello');
   fireEvent.click(screen.getByRole('button', { name: '发送' }));
   await screen.findByText('side reply');
   expect(http.mock.calls[0][0]).toBe('/api/projects/pid/chat/btw?session_id=new');
@@ -447,12 +443,11 @@ test('server queue mode wins over local settings; Cmd/Alt+Enter steer only the r
   const props = { ...options, activeJob: runningJob, defaultSendMode: 'queue' as const };
   const view = render(<StreamingChatPanel {...props} documentId="board-a" />);
   await screen.findByRole('button', { name: '停止生成' });
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
   async function send(message: string, modifiers: KeyboardEventInit = {}) {
-    fireEvent.change(editor, { target: { value: message } });
+    setComposerText(message);
     expect(screen.getByRole('button', { name: '排队' })).toBeTruthy();
-    fireEvent.keyDown(editor, { key: 'Enter', ...modifiers });
-    await waitFor(() => expect(editor.value).toBe(''));
+    pressComposerKey('Enter', modifiers);
+    await waitFor(() => expect(getComposerText()).toBe(''));
   }
 
   await send('先排队');
@@ -478,7 +473,7 @@ test('server queue mode wins over local settings; Cmd/Alt+Enter steer only the r
   expect(options.onTurnFinished).toHaveBeenCalledTimes(4);
 
   view.rerender(<StreamingChatPanel {...props} defaultSendMode="steer" documentId="board-b" />);
-  fireEvent.change(editor, { target: { value: '设置已更新' } });
+  setComposerText('设置已更新');
   expect(screen.getByRole('button', { name: '引导' })).toBeTruthy();
 });
 
@@ -488,9 +483,8 @@ test.each(['/plan', '/grill-me', '/goal', '/gap'])(
     mockRunningSession();
     render(<StreamingChatPanel {...options} activeJob={runningJob} skills={[{ name: 'gap' }]} />);
     await screen.findByRole('button', { name: '停止生成' });
-    const editor = screen.getByPlaceholderText('和BI Harness一起工作');
     const message = `请继续 ${command}${command === '/goal' ? '，' : ' '}完成这个目标`;
-    fireEvent.change(editor, { target: { value: message } });
+    setComposerText(message);
     fireEvent.click(screen.getByRole('button', { name: '引导' }));
 
     await screen.findByText(`包含 ${command} 指令，已加入队列；该指令会作为独立任务执行。`);
@@ -500,7 +494,7 @@ test.each(['/plan', '/grill-me', '/goal', '/gap'])(
   },
 );
 
-test('Enter after Chinese prose and @ waits for a file selection, without blocking email addresses', async () => {
+test('Enter after Chinese prose and @ waits for a file selection, keeps @file inline in flow without blocking emails', async () => {
   http.mockImplementation(async (url) => {
     if (url.startsWith('/api/projects/pid/mentions?'))
       return ok({ paths: [{ kind: 'file', name: '订单.csv', path: 'data/订单.csv' }] });
@@ -508,25 +502,25 @@ test('Enter after Chinese prose and @ waits for a file selection, without blocki
     throw new Error(`Unexpected request: ${url}`);
   });
   render(<StreamingChatPanel {...options} />);
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-  fireEvent.change(editor, { target: { value: '请分析@订单' } });
-  fireEvent.keyDown(editor, { key: 'Enter' });
+  setComposerText('请分析@订单');
+  pressComposerKey('Enter');
   expect(screen.getByText(/请从 @ 列表选择文件或目录/)).toBeTruthy();
-  expect(editor.value).toBe('请分析@订单');
+  expect(getComposerText()).toBe('请分析@订单');
   await screen.findByRole('option', { name: /订单\.csv/ });
   expect(http.mock.calls.some(([url]) => url.endsWith('/agent/start'))).toBe(false);
-  fireEvent.keyDown(editor, { key: 'Enter' });
-  expect(editor.value).toBe('请分析');
+  pressComposerKey('Enter');
+  expect(getComposerText()).toBe('请分析@data/订单.csv ');
+  expect(document.querySelector('.bih-ref-chips')).toBeNull();
   expect(screen.getByLabelText('移除引用 data/订单.csv')).toBeTruthy();
-  const message = '请分析，联系人 analyst@example.test';
-  fireEvent.change(editor, { target: { value: message } });
-  fireEvent.keyDown(editor, { key: 'Enter' });
+  const message = '请分析@data/订单.csv ，联系人 analyst@example.test';
+  setComposerText(message);
+  pressComposerKey('Enter');
   await screen.findByText('模拟未启动');
   const sent = http.mock.calls.find(([url]) => url.endsWith('/agent/start'));
   expect(JSON.parse(String(sent?.[1]?.body))).toMatchObject({ message, file_refs: ['data/订单.csv'] });
 });
 
-test('first submit uses real session, preserves references on launch failure and lists installed skills', async () => {
+test('first submit uses real session, preserves inline references on launch failure and lists installed skills', async () => {
   const first = vi.fn(async () => 'created');
   render(
     <StreamingChatPanel
@@ -536,36 +530,35 @@ test('first submit uses real session, preserves references on launch failure and
       skills={[{ name: 'sales-check', title: '自定义检查' }]}
     />,
   );
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-  fireEvent.change(editor, { target: { value: '/sale' } });
+  setComposerText('/sale');
   expect(screen.getByText('自定义检查')).toBeTruthy();
-  fireEvent.keyDown(editor, { key: 'Enter' });
-  expect(editor.value).toBe('/sales-check ');
+  pressComposerKey('Enter');
+  expect(getComposerText()).toBe('/sales-check ');
   http.mockResolvedValueOnce(ok({ paths: [{ kind: 'dir', name: 'orders', path: '@data/orders' }] }));
-  fireEvent.change(editor, { target: { value: '/sales-check @orders' } });
+  setComposerText('/sales-check @orders');
   fireEvent.click(await screen.findByText('orders'));
   expect(first).not.toHaveBeenCalled();
+  expect(getComposerText()).toBe('/sales-check @@data/orders ');
   http.mockResolvedValueOnce(ok({ message: '任务未启动' }, 400));
-  fireEvent.keyDown(editor, { key: 'Enter' });
+  pressComposerKey('Enter');
   await screen.findByText('任务未启动');
   expect(first).toHaveBeenCalledTimes(1);
   expect(JSON.parse(String(http.mock.calls[1][1]?.body))).toMatchObject({
     file_refs: ['@data/orders'],
     effort: 'medium',
     session_id: 'created',
-    message: '/sales-check',
+    message: '/sales-check @@data/orders',
   });
   expect(screen.getByLabelText('移除引用 @data/orders')).toBeTruthy();
-  expect(editor.value).toBe('/sales-check ');
+  expect(getComposerText()).toBe('/sales-check @@data/orders ');
 });
 
-test('withdrawing a pending message restores file references and retains typed text', async () => {
+test('withdrawing a pending message restores inline file references and retains typed text', async () => {
   render(<StreamingChatPanel {...options} queued={[{ id: 'q', message: 'later' }]} />);
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-  fireEvent.change(editor, { target: { value: 'first' } });
+  setComposerText('first');
   http.mockResolvedValueOnce(ok({ file_refs: ['a.md', '@docs'] }));
   fireEvent.click(screen.getByText('撤回'));
-  await waitFor(() => expect(editor.value).toBe('first\nlater'));
+  await waitFor(() => expect(getComposerText()).toBe('first\n@a.md @@docs later'));
   expect(screen.getByLabelText('移除引用 a.md')).toBeTruthy();
   expect(screen.getByLabelText('移除引用 @docs')).toBeTruthy();
   expect(http).toHaveBeenCalledTimes(1);
@@ -587,7 +580,7 @@ test('direct send during a running job shows the server priority notice and the 
   expect(options.onTurnFinished).toHaveBeenCalledTimes(1);
   http.mockResolvedValueOnce(ok(q));
   fireEvent.click(screen.getByRole('button', { name: '撤回' }));
-  await screen.findByDisplayValue(q.message);
+  await waitFor(() => expect(getComposerText()).toBe(q.message));
   expect(http).toHaveBeenLastCalledWith(`${sessionPath}/queue/q1`, expect.objectContaining({ method: 'DELETE' }));
 });
 
@@ -604,8 +597,7 @@ test('direct send blocks duplicate sends and withdrawal, then removes only the d
     { id: 'now', message: '立即分析', paused: true },
   ];
   render(<StreamingChatPanel {...options} queued={queued} />);
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-  fireEvent.change(editor, { target: { value: '未发送的草稿' } });
+  setComposerText('未发送的草稿');
   const row = within(screen.getByText('已暂停 · 立即分析').parentElement!);
   const send = row.getByRole('button', { name: '直接发送' });
   const withdraw = row.getByRole('button', { name: '撤回' });
@@ -620,7 +612,7 @@ test('direct send blocks duplicate sends and withdrawal, then removes only the d
   await screen.findByText('已直接发送，任务已启动。');
   expect(screen.queryByText(/立即分析/)).toBeNull();
   expect(screen.getByText('排队 · 保持排队')).toBeTruthy();
-  expect(editor.value).toBe('未发送的草稿');
+  expect(getComposerText()).toBe('未发送的草稿');
   expect(options.onTurnFinished).toHaveBeenCalledTimes(1);
 });
 
@@ -650,11 +642,10 @@ test('a settings barrier delays dispatch; submitted context uses the saved model
   );
   const view = render(<StreamingChatPanel {...options} onBeforeSend={gate} skills={[{ name: 'gap' }]} />);
   fireEvent.click(screen.getByText('对比差异'));
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-  expect(editor.value).toBe('/gap ');
-  fireEvent.change(editor, { target: { value: '/gap A B' } });
-  fireEvent.keyDown(editor, { key: 'Enter' });
-  fireEvent.keyDown(editor, { key: 'Enter' });
+  expect(getComposerText()).toBe('/gap ');
+  setComposerText('/gap A B');
+  pressComposerKey('Enter');
+  pressComposerKey('Enter');
   expect(gate).toHaveBeenCalledTimes(1);
   expect(http).not.toHaveBeenCalled();
   view.rerender(
@@ -682,8 +673,7 @@ test('withdrawal in flight survives session switch and requires confirmation on 
       }),
   );
   const view = render(<StreamingChatPanel key="first" {...options} queued={[q]} />);
-  const editor = () => screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-  fireEvent.change(editor(), { target: { value: 'draft' } });
+  setComposerText('draft');
   const withdraw = screen.getByText('撤回');
   fireEvent.click(withdraw);
   fireEvent.click(withdraw);
@@ -692,7 +682,7 @@ test('withdrawal in flight survives session switch and requires confirmation on 
   fireEvent.click(sendNow);
   expect(http).toHaveBeenCalledTimes(1);
   view.rerender(<StreamingChatPanel key="second" {...options} session={{ ...session, session_id: 'other' }} />);
-  fireEvent.change(editor(), { target: { value: 'elsewhere' } });
+  setComposerText('elsewhere');
   done(
     ok({
       ...q,
@@ -703,18 +693,18 @@ test('withdrawal in flight survives session switch and requires confirmation on 
       target_widget_id: 'demo',
     }),
   );
-  await waitFor(() => expect(sessionStorage.getItem('bih:draft:pid:sid')).toBe('draft\nqueued'));
-  expect(editor().value).toBe('elsewhere');
+  await waitFor(() => expect(sessionStorage.getItem('bih:draft:pid:sid')).toBe('draft\n@@data/a queued'));
+  expect(getComposerText()).toBe('elsewhere');
   expect(screen.queryByText(/已撤回/)).toBeNull();
   view.rerender(<StreamingChatPanel key="first" {...options} documentId="after" />);
-  expect(editor().value).toBe('draft\nqueued');
+  expect(getComposerText()).toBe('draft\n@@data/a queued');
   expect(screen.getByLabelText('移除引用 @data/a')).toBeTruthy();
   expect(screen.getByText(/已撤回.*看板.*权限.*主模型/)).toBeTruthy();
   vi.mocked(confirmAction).mockResolvedValueOnce(false);
   fireEvent.click(screen.getByRole('button', { name: '发送' }));
   await waitFor(() => expect(confirmAction).toHaveBeenCalledTimes(1));
   expect(http).toHaveBeenCalledTimes(1);
-  expect(editor().value).toBe('draft\nqueued');
+  expect(getComposerText()).toBe('draft\n@@data/a queued');
   http.mockResolvedValueOnce(ok({ message: 'failed' }, 400));
   fireEvent.click(screen.getByRole('button', { name: '发送' }));
   await screen.findByText('failed');
@@ -738,20 +728,18 @@ test.each(['hello', '/compact', '/btw query'])(
     const create = vi.fn(async () => 'sid');
     render(<StreamingChatPanel {...unconfigured} onFirstSend={create} />);
     expect(screen.getByText(/尚未配置模型/)).toBeTruthy();
-    const input = screen.getByPlaceholderText('和BI Harness一起工作') as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: text } });
+    setComposerText(text);
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
     expect(unconfigured.onOpenLlmSettings).toHaveBeenCalledTimes(1);
     expect(create).not.toHaveBeenCalled();
     expect(http).not.toHaveBeenCalled();
-    expect(input.value).toBe(text);
+    expect(getComposerText()).toBe(text);
   },
 );
 
 test('local commands remain available when unconfigured, configured providers override outdated status', async () => {
   const view = render(<StreamingChatPanel {...unconfigured} skills={[{ name: 'gap' }]} />);
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作');
-  fireEvent.change(editor, { target: { value: '/skills' } });
+  setComposerText('/skills');
   fireEvent.click(screen.getByRole('button', { name: '发送' }));
   expect(unconfigured.onOpenLlmSettings).not.toHaveBeenCalled();
   fireEvent.click(contextRing());
@@ -761,7 +749,7 @@ test('local commands remain available when unconfigured, configured providers ov
   expect(http).not.toHaveBeenCalled();
   view.rerender(<StreamingChatPanel {...options} llmStatus={unconfigured.llmStatus} />);
   http.mockResolvedValueOnce(ok({ message: 'started' }, 400));
-  fireEvent.change(editor, { target: { value: 'hello' } });
+  setComposerText('hello');
   fireEvent.click(screen.getByRole('button', { name: '发送' }));
   await screen.findByText('started');
   expect(http).toHaveBeenCalledTimes(1);
@@ -844,14 +832,14 @@ test('a one-time gate has no session grant and stop cancels the job without gran
   emit('cancelled', { tool_calls: [{ tool: 'skill_install', cancelled: true, error: true }] });
   await screen.findByText('已取消');
   expect(screen.queryByRole('region', { name: '操作审批' })).toBeNull();
-  expect(screen.getByPlaceholderText('和BI Harness一起工作')).toBeTruthy();
+  expect(getComposerContent()).toBeTruthy();
 });
 
 test('two grill questions in one turn preserve the draft and pair each answer with its question live and on reload', async () => {
   const emit = mockJobStream();
   const view = render(<StreamingChatPanel {...options} activeJob={{ ...runningJob, command_mode: 'grill' }} />);
   const draft = '这段是未发送的普通消息';
-  fireEvent.change(screen.getByPlaceholderText('和BI Harness一起工作'), { target: { value: draft } });
+  setComposerText(draft);
   const tool = 'ask_user_choice';
   const first = {
     prompt_id: 'prm_1',
@@ -877,7 +865,7 @@ test('two grill questions in one turn preserve the draft and pair each answer wi
   const panel = within(await screen.findByRole('region', { name: '需求确认' }));
   expect(panel.getByText(first.context_note)).toBeTruthy();
   expect(screen.getAllByText(first.question)).toHaveLength(1);
-  expect(screen.queryByDisplayValue(draft)).toBeNull();
+  expect(queryComposerContent()).toBeNull();
   for (const name of firstAnswer.selected) fireEvent.click(panel.getByRole('checkbox', { name }));
   fireEvent.change(panel.getByRole('textbox'), { target: { value: ` ${firstAnswer.custom} ` } });
   http.mockResolvedValueOnce(ok({ message: '临时不可用' }, 503));
@@ -908,7 +896,7 @@ test('two grill questions in one turn preserve the draft and pair each answer wi
   http.mockResolvedValueOnce(ok({ ok: true, prompt_id: second.prompt_id }));
   fireEvent.click(weekly);
   fireEvent.click(next.getByText('提交并继续'));
-  expect((await screen.findByDisplayValue(draft)).getAttribute('placeholder')).toBe('和BI Harness一起工作');
+  await waitFor(() => expect(getComposerText()).toBe(draft));
   const posts = http.mock.calls.filter(([, init]) => init?.method === 'POST');
   expect(posts.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
     [answerUrl, { prompt_id: first.prompt_id, answer: firstAnswer }],
@@ -935,7 +923,7 @@ test('two grill questions in one turn preserve the draft and pair each answer wi
   const history = [{ role: 'assistant', job_id: runningJob.job_id, content: '已确认', tool_calls: calls }];
   view.rerender(<StreamingChatPanel key="reopened" {...options} chatHistory={history} />);
   checkAnswers();
-  expect(screen.getByDisplayValue(draft)).toBeTruthy();
+  expect(getComposerText()).toBe(draft);
   expect(screen.queryByRole('region', { name: '需求确认' })).toBeNull();
 });
 
@@ -943,7 +931,7 @@ test('terminal approvals use the composer, separate permit and reject, and retai
   const emit = mockJobStream();
   const view = render(<StreamingChatPanel {...options} activeJob={runningJob} />);
   const draft = '稍后对比上月数据';
-  fireEvent.change(screen.getByPlaceholderText('和BI Harness一起工作'), { target: { value: draft } });
+  setComposerText(draft);
   const tool = 'terminal_run';
   const command = `echo ${'sales/'.repeat(50)}actual`;
   const rejected = 'echo budget';
@@ -964,7 +952,7 @@ test('terminal approvals use the composer, separate permit and reject, and retai
     expect(panel.closest('.cdx-composer-box')).toBeTruthy();
     expect(panel.querySelector('pre')?.textContent).toBe(command);
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(screen.queryByDisplayValue(draft)).toBeNull();
+    expect(queryComposerContent()).toBeNull();
     expect(within(panel).getByText('确认选择').hasAttribute('disabled')).toBe(true);
     const row = within(activityRows(tool).at(-1)!);
     expect(row.getByText('待审批')).toBeTruthy();
@@ -977,7 +965,7 @@ test('terminal approvals use the composer, separate permit and reject, and retai
   expect(http).toHaveBeenCalledTimes(1);
   http.mockResolvedValueOnce(ok({ ok: true }));
   fireEvent.click(first.getByText('确认选择'));
-  await screen.findByDisplayValue(draft);
+  await waitFor(() => expect(getComposerText()).toBe(draft));
   expect(http).toHaveBeenLastCalledWith(
     '/api/approvals/approval-1',
     expect.objectContaining({ method: 'POST', body: JSON.stringify({ decision: 'allow_once', feedback: '' }) }),
@@ -993,7 +981,7 @@ test('terminal approvals use the composer, separate permit and reject, and retai
   fireEvent.change(second.getByLabelText('拒绝意见'), { target: { value: ` ${feedback} ` } });
   http.mockResolvedValueOnce(ok({ ok: true }));
   fireEvent.click(second.getByText('确认选择'));
-  await screen.findByDisplayValue(draft);
+  await waitFor(() => expect(getComposerText()).toBe(draft));
   expect(http).toHaveBeenLastCalledWith(
     '/api/approvals/approval-2',
     expect.objectContaining({ method: 'POST', body: JSON.stringify({ decision: 'reject', feedback }) }),
@@ -1025,6 +1013,52 @@ test('terminal approvals use the composer, separate permit and reject, and retai
   const history = [{ role: 'assistant', job_id: runningJob.job_id, content: '已核对', tool_calls: calls }];
   view.rerender(<StreamingChatPanel {...options} chatHistory={history} />);
   checkResults();
+});
+
+test('live preview markdown renders headings, bold and inline code, and in-flow card mentions serialize cleanly', async () => {
+  setCanvas({
+    pid: 'pid',
+    documentId: 'doc1',
+    byId: {
+      w1: { id: 'w1', type: 'chart', title: '成交趋势图', span: 6 },
+    },
+  });
+  const view = render(<StreamingChatPanel {...options} documentId="doc1" />);
+  const mdText = '# 重点分析\n请检查 **转化率** 和 `gmv` 指标\n';
+  setComposerText(mdText, mdText.length);
+  expect(document.querySelector('.cm-md-h1')).toBeTruthy();
+  expect(document.querySelector('.cm-md-bold')).toBeTruthy();
+  expect(document.querySelector('.cm-md-code')).toBeTruthy();
+
+  // Right-click card reference inserts an inline pill right at the caret (no external chip bar)
+  setComposerText('请重点优化', '请重点优化'.length);
+  setCanvas({ target: 'w1', targetSubcard: { id: 'sub1', title: '首单转化', summary: '首单转化' } });
+  await waitFor(() => expect(document.querySelector('.cm-tok-card')).toBeTruthy());
+  expect(document.querySelector('.bih-ref-chips')).toBeNull();
+  expect(document.querySelector('.cm-tok-card')?.textContent).toContain('成交趋势图 › 首单转化');
+
+  // Inject one-click @file ref from right-pane file viewer
+  view.rerender(
+    <StreamingChatPanel
+      {...options}
+      documentId="doc1"
+      pendingFileRef={{ path: 'docs/caliber.md', seq: 1 }}
+      onConsumeFileRef={vi.fn()}
+    />,
+  );
+  await waitFor(() => expect(screen.getByLabelText('移除引用 docs/caliber.md')).toBeTruthy());
+
+  // Submitting serializes @[卡片:...] -> @... while preserving structured target_widget_id & file_refs
+  http.mockResolvedValueOnce(ok({ message: 'intercepted' }, 400));
+  pressComposerKey('Enter');
+  await screen.findByText('intercepted');
+  const sent = http.mock.calls.find(([url]) => url.endsWith('/agent/start'));
+  const body = JSON.parse(String(sent?.[1]?.body));
+  expect(body.target_widget_id).toBe('w1');
+  expect(body.file_refs).toEqual(['docs/caliber.md']);
+  expect(body.message).toContain('@成交趋势图 › 首单转化');
+  expect(body.message).toContain('@docs/caliber.md');
+  expect(body.message).not.toContain('@[卡片:');
 });
 
 test('an unsuccessful terminal command is not shown as successful, even before a final model reply', async () => {

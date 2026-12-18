@@ -7,12 +7,11 @@ import { modes, type Mode } from './Harness';
 import { FolderPickerModal } from './FolderPickerModal';
 import type { RecentWorkspaceEntry } from './FilePanel';
 
-export type ProjectAction = 'create' | 'manage' | 'open-board' | 'open-standalone';
+export type ProjectAction = 'create' | 'manage' | 'open-board';
 const titles = {
   create: '新建项目',
   manage: '项目与目录',
-  'open-board': '在项目中打开看板',
-  'open-standalone': '独立打开看板',
+  'open-board': '打开 .bihx 看板',
 };
 
 interface Props {
@@ -29,6 +28,7 @@ interface Props {
   created: (pid: string) => void;
   updated: (defaultRoot: string) => void;
   opened: (file: string, inProject: boolean) => void;
+  onRemoveProject?: () => void;
 }
 
 function FolderField({
@@ -70,7 +70,17 @@ function FolderField({
   );
 }
 
-export function ProjectDialogs({ action, defaultRoot, project, recent, close, updated, created, opened }: Props) {
+export function ProjectDialogs({
+  action,
+  defaultRoot,
+  project,
+  recent,
+  close,
+  updated,
+  created,
+  opened,
+  onRemoveProject,
+}: Props) {
   const [name, setName] = useState('');
   const [location, change] = useState(action === 'manage' ? defaultRoot : defaultRoot.replace(/[/\\][^/\\]+$/, ''));
   const [other, setOther] = useState('');
@@ -235,9 +245,27 @@ export function ProjectDialogs({ action, defaultRoot, project, recent, close, up
               onChange={change}
             />
             <small>启动时优先打开上次使用的有效项目，否则使用此目录。</small>
+            {project && onRemoveProject && (
+              <div className="hs-danger-zone">
+                <div>
+                  <strong>从侧边栏移除此项目</strong>
+                  <small>仅从侧边栏与最近记录中移除，不会删除您电脑上的本地文件夹与文件。</small>
+                </div>
+                <button
+                  type="button"
+                  className="cdx-btn hs-btn-danger"
+                  disabled={busy}
+                  onClick={() => {
+                    close();
+                    onRemoveProject();
+                  }}
+                >
+                  移除项目
+                </button>
+              </div>
+            )}
           </>
         )}
-        {action === 'open-standalone' && <small>使用独立项目打开，不会更改原项目的会话绑定。</small>}
         {error && (
           <div className="bih-error-box" role="alert">
             {error}

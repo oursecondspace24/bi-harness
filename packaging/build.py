@@ -44,6 +44,7 @@ for name in (
     "retention",
     "profile",
     "breakdown",
+    "html-to-bihx",
     "saas-revenue-audit",
 ):
     files += ["skills/" + name + "/" + f for f in ("SKILL.md", "skill.json")]

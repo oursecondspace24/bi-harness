@@ -5,6 +5,9 @@ import { StreamingChatPanel } from './StreamingChatPanel';
 import { apiFetch } from '../platform/bridge';
 import { ComposerPicker } from './ComposerPicker';
 import { ModelCenter, models } from './Harness';
+import { installCodeMirrorPolyfills, pressComposerKey, setComposerText } from './composerTestUtils';
+
+installCodeMirrorPolyfills();
 
 vi.mock('../platform/bridge', async (original) => ({
   ...(await original<typeof import('../platform/bridge')>()),
@@ -116,9 +119,8 @@ test.each([
       onTurnFinished={vi.fn()}
     />,
   );
-  const editor = screen.getByPlaceholderText('和BI Harness一起工作');
-  fireEvent.change(editor, { target: { value: '继续' } });
-  fireEvent.keyDown(editor, { key: 'Enter' });
+  setComposerText('继续');
+  pressComposerKey('Enter');
   await waitFor(() => expect(http.mock.calls.some(([url]) => url.endsWith('/queue'))).toBe(true));
   const call = http.mock.calls.find(([url]) => url.endsWith('/queue'))!;
   expect(JSON.parse(String(call[1]?.body))).toMatchObject({ effort: expected });

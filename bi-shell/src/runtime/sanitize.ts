@@ -60,10 +60,52 @@ type DOMPurifyLike = {
 };
 
 let domPurifyPromise: Promise<DOMPurifyLike> | null = null;
+let domPurifySync: DOMPurifyLike | null = null;
+const markdownHtmlCache = new Map<string, string>();
+const MAX_MD_CACHE = 400;
 
 function loadDOMPurify(): Promise<DOMPurifyLike> {
-  domPurifyPromise ??= import('dompurify').then((mod) => (mod.default ?? mod) as unknown as DOMPurifyLike);
+  domPurifyPromise ??= import('dompurify').then((mod) => {
+    const inst = (mod.default ?? mod) as unknown as DOMPurifyLike;
+    domPurifySync = inst;
+    return inst;
+  });
   return domPurifyPromise;
+}
+
+// Warm up DOMPurify eagerly so subsequent session switches render Markdown synchronously without blank-frame flash.
+void loadDOMPurify();
+
+function hardenLinksHtml(cleanHtml: string): string {
+  if (typeof document === 'undefined') return cleanHtml;
+  const box = document.createElement('div');
+  box.innerHTML = cleanHtml;
+  hardenLinks(box);
+  return box.innerHTML;
+}
+
+export function renderSafeMarkdownSync(markdown: string): string | null {
+  const key = markdown || '';
+  const hit = markdownHtmlCache.get(key);
+  if (hit !== undefined) return hit;
+  if (!domPurifySync) return null;
+  const rawHtml = marked.parse(key, { async: false, gfm: true, breaks: true });
+  if (typeof rawHtml !== 'string') return null;
+  const clean = domPurifySync.sanitize(rawHtml, {
+    ALLOWED_TAGS: [...ALLOWED_ELEMENTS, '#text'],
+    ALLOWED_ATTR: ALLOWED_ATTRS,
+    FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'svg', 'math'],
+    ALLOW_ARIA_ATTR: false,
+    ALLOW_DATA_ATTR: false,
+    KEEP_CONTENT: true,
+  });
+  const hardened = hardenLinksHtml(clean);
+  if (markdownHtmlCache.size >= MAX_MD_CACHE) {
+    const first = markdownHtmlCache.keys().next().value;
+    if (first !== undefined) markdownHtmlCache.delete(first);
+  }
+  markdownHtmlCache.set(key, hardened);
+  return hardened;
 }
 
 function hardenLinks(container: HTMLElement): void {

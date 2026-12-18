@@ -14,6 +14,7 @@ export type Session = {
   planner: string;
   document_id?: string;
   effort?: string;
+  permission_mode?: Mode;
   updated_at?: string;
 };
 export type Board = {
@@ -50,6 +51,8 @@ export type HarnessOverview = {
   session: Session;
   queued: Array<{ id: string; message: string; paused?: boolean }>;
   default_send_mode?: 'steer' | 'queue';
+  default_planner?: string;
+  default_effort?: string;
   permission: Mode;
   permission_source: string;
   document_id: string;
@@ -128,10 +131,13 @@ export function BoardDialog({
     setError('');
     try {
       const root = path(project) + '/documents';
+      const rawName = name.trim() || '未命名看板';
+      const safeFile = rawName.replace(/[\\/:*?"<>|]/g, '_').replace(/\.bihx$/i, '') + '.bihx';
       const task =
         action === 'create'
           ? request<Board>(root, 'POST', {
-              title: name.trim() || '未命名看板',
+              title: rawName.replace(/\.bihx$/i, ''),
+              path: safeFile,
               datasets: selected,
               legacy: copy,
             })
@@ -151,7 +157,7 @@ export function BoardDialog({
   return (
     <NativeDialog
       open
-      title={action === 'save' ? (board?.path ? '另存为 BIHX' : '保存 BIHX') : '新建看板草稿'}
+      title={action === 'save' ? (board?.path ? '另存为 BIHX' : '保存 BIHX') : '新建看板 (.bihx)'}
       onClose={close}
       busy={busy}
     >
@@ -228,7 +234,7 @@ export function BoardDialog({
         )}
         {error && <span role="alert">{error}</span>}
         <button className="cdx-btn cdx-btn-dark" disabled={busy || (action === 'save' && !name.trim())}>
-          {busy ? '处理中…' : action === 'create' ? '打开草稿' : '保存文件'}
+          {busy ? '处理中…' : action === 'create' ? '创建并打开' : '保存文件'}
         </button>
       </form>
     </NativeDialog>

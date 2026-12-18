@@ -44,7 +44,7 @@ bih serve --port 8765
 | `/grill-me`、`/plan`、`/goal` | 逐题澄清需求、确认步骤和验证项后执行、在运行中与历史消息里查看任务清单和备注 |
 | `/btw`、`/compact` | 旁路提问，不写入主会话；压缩上下文，保留原始日志 |
 | `/models`、`/tasks`、`/skills` | 配置模型、查看任务、列出可用技能 |
-| `/dashboard`、`/gap`、`/profile`、`/trend` | 生成看板、分析差异、检查数据质量、查看趋势 |
+| `/dashboard`、`/html-to-bihx`、`/gap`、`/profile`、`/trend` | 生成看板、将 raw HTML 看板拆解为 BIHX 卡片/子卡片树、分析差异、检查数据质量、查看趋势 |
 | `/breakdown`、`/reconcile`、`/funnel`、`/retention` | 贡献拆解、对账、漏斗、留存 |
 
 「设置 → 技能」支持从本地目录、HTTPS ZIP、`SKILL.md` 直链或 Git 仓库安装。先预览来源、版本和附带脚本，再确认安装。技能默认全局生效，也可限定当前项目。可逐项停用，也可关闭「启用外部技能」，暂时只保留内置技能。只安装可信来源的技能。

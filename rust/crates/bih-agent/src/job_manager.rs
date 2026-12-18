@@ -158,7 +158,12 @@ impl JobManager {
         let history = snap["history"].as_array().cloned().unwrap_or_default();
 
         let (eff_perm, _) = permission(&project);
-        let perm = opts.permission_mode.unwrap_or(eff_perm);
+        let session_perm = meta
+            .get("permission_mode")
+            .and_then(Value::as_str)
+            .filter(|m| matches!(*m, "strict" | "auto_write" | "full"))
+            .map(String::from);
+        let perm = opts.permission_mode.or(session_perm).unwrap_or(eff_perm);
         let eff = opts
             .effort
             .or_else(|| meta.get("effort").and_then(Value::as_str).map(String::from))

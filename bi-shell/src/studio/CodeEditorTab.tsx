@@ -9,6 +9,7 @@ import { json as jsonLang } from '@codemirror/lang-json';
 import { oneDark } from '@codemirror/theme-one-dark';
 import { apiFetch, apiUrl } from '../platform/bridge';
 import { downloadRowsAsCsv } from '../runtime/format';
+import { renderSafeMarkdownInto, renderSafeMarkdownSync } from '../runtime/sanitize';
 import { path, request } from './canvasStore';
 
 interface RunResult {
@@ -39,6 +40,7 @@ interface CodeEditorTabProps {
   onSaved: (path: string) => void;
   onPinnedExploreCard: () => void;
   onRelationsMutated: () => void;
+  onReferenceFile?: (filePath: string) => void;
 }
 
 export function CodeEditorTab({
@@ -54,8 +56,10 @@ export function CodeEditorTab({
   onSaved,
   onPinnedExploreCard,
   onRelationsMutated,
+  onReferenceFile,
 }: CodeEditorTabProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const mdPreviewRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const [content, setContent] = useState(initialDraftContent || '');
   const [dirty, setDirty] = useState(isNewUnsaved);
@@ -91,6 +95,28 @@ export function CodeEditorTab({
   const ext = filePath.split('.').pop()?.toLowerCase() || '';
   const isSql = ext === 'sql';
   const isPy = ext === 'py';
+  const isMarkdown = ext === 'md' || ext === 'markdown';
+  const [mdView, setMdView] = useState<'preview' | 'source'>(() =>
+    isMarkdown && !isNewUnsaved ? 'preview' : 'source',
+  );
+  useEffect(() => {
+    setMdView(isMarkdown && !isNewUnsaved ? 'preview' : 'source');
+  }, [filePath, isMarkdown, isNewUnsaved]);
+
+  const showMdPreview = isMarkdown && mdView === 'preview';
+  const syncMdHtml = showMdPreview && !loading ? renderSafeMarkdownSync(content) : null;
+  useEffect(() => {
+    if (!showMdPreview || loading || syncMdHtml !== null) return;
+    let live = true;
+    const host = mdPreviewRef.current;
+    if (!host) return;
+    void renderSafeMarkdownInto(host, content).then(() => {
+      if (!live) return;
+    });
+    return () => {
+      live = false;
+    };
+  }, [showMdPreview, loading, content, syncMdHtml]);
 
   const latestContentRef = useRef(content);
   latestContentRef.current = content;
@@ -208,7 +234,7 @@ export function CodeEditorTab({
   });
   const theme = useRef(new Compartment());
   useEffect(() => {
-    if (loading || !hostRef.current) return;
+    if (loading || showMdPreview || !hostRef.current) return;
     const langExt = isSql
       ? sqlLang()
       : isPy
@@ -267,11 +293,11 @@ export function CodeEditorTab({
       view.destroy();
       viewRef.current = null;
     };
-  }, [loading, filePath, readOnly]);
+  }, [loading, filePath, readOnly, showMdPreview]);
 
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || loading) return;
+    if (!view || loading || showMdPreview) return;
     const root = document.documentElement;
     const sync = () => {
       const dark = root.dataset.uiTheme ? root.dataset.uiTheme === 'dark' : darkTheme;
@@ -281,7 +307,7 @@ export function CodeEditorTab({
     const observer = new MutationObserver(sync);
     observer.observe(root, { attributes: true, attributeFilter: ['data-ui-theme'] });
     return () => observer.disconnect();
-  }, [loading, filePath, readOnly, darkTheme]);
+  }, [loading, filePath, readOnly, darkTheme, showMdPreview]);
 
   const handlePinToExplore = async () => {
     if (!result || result.status !== 'ok') return;
@@ -332,14 +358,46 @@ export function CodeEditorTab({
           {statusMsg && <span style={{ fontSize: '12px', color: 'var(--bih-accent)' }}>{statusMsg}</span>}
         </div>
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-          <button
-            type="button"
-            className="bih-btn"
-            disabled={saving || loading || readOnly}
-            onClick={() => void handleSave()}
-          >
-            {saving ? '保存中...' : '保存 (Ctrl/⌘S)'}
-          </button>
+          {isMarkdown && (
+            <div className="ide-view-toggle" role="group" aria-label="Markdown 视图模式">
+              <button
+                type="button"
+                className="bih-btn"
+                aria-pressed={mdView === 'preview'}
+                onClick={() => setMdView('preview')}
+              >
+                预览
+              </button>
+              <button
+                type="button"
+                className="bih-btn"
+                aria-pressed={mdView === 'source'}
+                onClick={() => setMdView('source')}
+              >
+                源码
+              </button>
+            </div>
+          )}
+          {onReferenceFile && (
+            <button
+              type="button"
+              className="bih-btn"
+              title="将此文件引用插入到对话输入框"
+              onClick={() => onReferenceFile(filePath)}
+            >
+              @ 引用到对话
+            </button>
+          )}
+          {!showMdPreview && (
+            <button
+              type="button"
+              className="bih-btn"
+              disabled={saving || loading || readOnly}
+              onClick={() => void handleSave()}
+            >
+              {saving ? '保存中...' : '保存 (Ctrl/⌘S)'}
+            </button>
+          )}
           {(isSql || isPy) && (
             <button
               type="button"
@@ -353,7 +411,23 @@ export function CodeEditorTab({
         </div>
       </div>
 
-      <div className="ide-cm-host" ref={hostRef} />
+      {showMdPreview ? (
+        <div className="ide-md-preview-wrap">
+          {loading ? (
+            <div className="st-empty">正在读取文档…</div>
+          ) : syncMdHtml !== null ? (
+            <div
+              ref={mdPreviewRef}
+              className="ide-md-preview cdx-md-body"
+              dangerouslySetInnerHTML={{ __html: syncMdHtml }}
+            />
+          ) : (
+            <div ref={mdPreviewRef} className="ide-md-preview cdx-md-body" />
+          )}
+        </div>
+      ) : (
+        <div className="ide-cm-host" ref={hostRef} />
+      )}
 
       {result && (
         <div className="ide-output-drawer" style={{ height: `${drawerHeight}px` }}>

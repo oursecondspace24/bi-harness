@@ -92,22 +92,55 @@ import { SmartFilePreviewTab } from './SmartFilePreviewTab';
 import { StreamingChatPanel, type ChatMsg } from './StreamingChatPanel';
 import { UnifiedSettingsModal } from './UnifiedSettingsModal';
 
-import { ContextBar, Glyph, ProjectNav, type NavProject, type StandaloneFile } from './ProjectNav';
+import { ContextBar, Glyph, ProjectNav, type NavProject } from './ProjectNav';
 import { ProjectDialogs, type ProjectAction } from './ProjectDialogs';
-import { BoardPanel, DataPanel, BlankBoard } from './BoardPanel';
+import { DataPanel, BlankBoard } from './BoardPanel';
 import { Dropdown, Select, Checkbox, Toast } from '../components/ui';
 import './shell.css';
 
 const CodeEditorTab = lazy(() => import('./CodeEditorTab').then((m) => ({ default: m.CodeEditorTab })));
 
-interface OpenDynamicTab {
+interface WorkbenchTab {
   id: string;
-  kind: 'data' | 'code' | 'db' | 'html';
-  path: string;
+  kind: 'bihx' | 'code' | 'data' | 'db' | 'html' | 'explore' | 'memory';
+  path?: string;
+  documentId?: string;
   label: string;
   draftContent?: string;
   isNewUnsaved?: boolean;
   filePreview?: boolean;
+}
+
+interface ComposerPrefs {
+  default_planner?: string;
+  default_effort?: string;
+  default_permission_mode?: Mode;
+}
+
+const COMPOSER_PREFS_KEY = 'bih:composer-prefs';
+
+function loadCachedComposerPrefs(): ComposerPrefs {
+  try {
+    const raw = localStorage.getItem(COMPOSER_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveCachedComposerPrefs(patch: ComposerPrefs): ComposerPrefs {
+  const next: ComposerPrefs = { ...loadCachedComposerPrefs() };
+  if (patch.default_planner !== undefined) next.default_planner = patch.default_planner;
+  if (patch.default_effort !== undefined) next.default_effort = patch.default_effort;
+  if (patch.default_permission_mode !== undefined) next.default_permission_mode = patch.default_permission_mode;
+  try {
+    localStorage.setItem(COMPOSER_PREFS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
 }
 
 interface ProjectOverviewResponse extends HarnessOverview {
@@ -190,7 +223,7 @@ export function StudioApp() {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [overview, setOverview] = useState<ProjectOverviewResponse | null>(null);
   const draftSession = useRef<Partial<Session>>({});
-  const [chatEpoch, setChatEpoch] = useState(0);
+  const composerPrefsRef = useRef<ComposerPrefs>(loadCachedComposerPrefs());
   // Track actual writes, not just the last React render of a "saving" indicator.
   // A rejected save must be visible to a close already in progress as well as to its caller.
   const pendingSaves = useRef(new Map<Promise<string>, string>());
@@ -234,8 +267,6 @@ export function StudioApp() {
   }, []);
   const [documentAction, setDocumentAction] = useState<'save' | 'refresh'>();
   const [providerList, providers] = useState<Provider[]>([]);
-  const [temporary, setTemporary] = useState<Record<string, Mode | undefined>>({});
-  const [workspaceTab, setWorkspaceTab] = useState<'explore' | 'bi' | 'memory'>('bi');
   const currentPid = useRef<string | null>(null);
   const switching = useRef(0),
     overviewSeq = useRef(0),
@@ -278,11 +309,12 @@ export function StudioApp() {
 
   // Project and file tree state
   const [recentWorkspaces, setRecentWorkspaces] = useState<RecentWorkspaceEntry[]>([]);
-  const [standaloneFiles, setStandaloneFiles] = useState<StandaloneFile[]>([]);
   const [fileTree, setFileTree] = useState<FileTreeNode[]>([]);
   const [fileRoots, setFileRoots] = useState<FileRootTree[]>([]);
-  const [dynamicTabs, setDynamicTabs] = useState<OpenDynamicTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string>('bi');
+  const [openTabs, setOpenTabs] = useState<WorkbenchTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const activeTab = useMemo(() => openTabs.find((t) => t.id === activeTabId) || null, [openTabs, activeTabId]);
+  const activeIsBihx = activeTab?.kind === 'bihx';
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || document.querySelector('.settings-page,dialog[open],[role="dialog"]')) return;
@@ -295,7 +327,7 @@ export function StudioApp() {
         e.key.toLowerCase() === 'z' &&
         !useCanvas.getState().focus &&
         uiState.preview_open &&
-        activeTabId === 'bi' &&
+        activeIsBihx &&
         !(e.target as HTMLElement)?.closest('input,textarea,select,[contenteditable],dialog')
       ) {
         e.preventDefault();
@@ -304,7 +336,7 @@ export function StudioApp() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeTabId, busy, history, uiState.preview_open]);
+  }, [activeIsBihx, busy, history, uiState.preview_open]);
   const [dirtyFiles, setDirtyFiles] = useState<Record<string, boolean>>({});
 
   // Background jobs across all projects
@@ -333,9 +365,11 @@ export function StudioApp() {
   const [gateNote, setGateNote] = useState('已完成前期探查与口径核对，执行物理建表并进入 BI 阶段。');
   const [matBusy, setMatBusy] = useState(false);
 
-  // Patch mode state + pasted reference images
+  // Patch mode state + pasted reference images + inline @file refs
   const [llmStatus, setLlmStatus] = useState<PublicLLMStatus | null>(null);
   const [agentDraftPrompt, setAgentDraftPrompt] = useState<string | null>(null);
+  const [pendingFileRef, setPendingFileRef] = useState<{ path: string; seq: number } | null>(null);
+  const fileRefSeq = useRef(0);
 
   // Export modal state
   const [exportMode, setExportMode] = useState<'snapshot' | 'wasm'>('snapshot');
@@ -420,31 +454,58 @@ export function StudioApp() {
     }
   }, []);
 
-  // A reopened or renamed BIHX can have a local draft even if its original
-  // archive has since moved. Keep this inventory separate from recent folders.
-  const standalonePaths = overview?.standalone
-    ? JSON.stringify([overview.project_id, ...overview.documents.map((d) => d.path)])
-    : '';
-  useEffect(() => {
-    let controller: AbortController | undefined;
-    const refresh = async () => {
-      controller?.abort();
-      controller = new AbortController();
-      const { signal } = controller;
-      try {
-        const data = await request<{ documents: StandaloneFile[] }>('/api/studio/standalone', 'GET', undefined, signal);
-        if (!signal.aborted) setStandaloneFiles(data.documents || []);
-      } catch {
-        if (!signal.aborted) showToast('无法读取独立看板列表，请稍后切回窗口重试。');
+  const persistComposerPrefs = useCallback((patch: ComposerPrefs) => {
+    composerPrefsRef.current = saveCachedComposerPrefs(patch);
+    const body: Record<string, unknown> = {};
+    if (patch.default_planner !== undefined) body.default_planner = patch.default_planner;
+    if (patch.default_effort !== undefined) body.default_effort = patch.default_effort;
+    if (patch.default_permission_mode !== undefined) body.default_permission_mode = patch.default_permission_mode;
+    if (Object.keys(body).length > 0) {
+      void request('/api/settings/global', 'POST', body).catch(() => {
+        // Keep localStorage preference mirror even if backend sync fails.
+      });
+    }
+  }, []);
+
+  const upsertWorkbenchTab = useCallback(
+    (tab: WorkbenchTab, activate = true, revealPane = true) => {
+      setOpenTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tab.id);
+        if (idx >= 0) {
+          const cur = prev[idx];
+          if (cur.label === tab.label && cur.path === tab.path && cur.documentId === tab.documentId) return prev;
+          const next = [...prev];
+          next[idx] = { ...cur, ...tab };
+          return next;
+        }
+        return [...prev, tab];
+      });
+      if (activate) setActiveTabId(tab.id);
+      if (revealPane) {
+        updateUiState({ preview_open: true, ...(window.innerWidth < 1130 ? { right_open: false } : {}) });
+        setShowNav(false);
       }
-    };
-    void refresh();
-    window.addEventListener('focus', refresh);
-    return () => {
-      controller?.abort();
-      window.removeEventListener('focus', refresh);
-    };
-  }, [standalonePaths, showToast]);
+    },
+    [updateUiState],
+  );
+
+  const openBihxTab = useCallback(
+    (doc: Pick<Board, 'document_id' | 'title' | 'path'>, activate = true, revealPane = true) => {
+      const fallback = doc.path?.split(/[/\\]/).pop() || '看板';
+      upsertWorkbenchTab(
+        {
+          id: `bihx:${doc.document_id}`,
+          kind: 'bihx',
+          documentId: doc.document_id,
+          path: doc.path || undefined,
+          label: doc.title || fallback,
+        },
+        activate,
+        revealPane,
+      );
+    },
+    [upsertWorkbenchTab],
+  );
 
   const showFiles = uiState.right_open && uiState.right_panel === 'files';
   const filesVisible = useRef(showFiles);
@@ -505,22 +566,43 @@ export function StudioApp() {
         return;
       const navigating = enter || !!select?.session;
       if (enter || select) overviewSeq.current++;
+      // Sync latest persisted global defaults when backend reports them.
+      if (data.default_planner || data.default_effort) {
+        const synced: ComposerPrefs = {};
+        if (data.default_planner && !composerPrefsRef.current.default_planner)
+          synced.default_planner = data.default_planner;
+        if (data.default_effort && !composerPrefsRef.current.default_effort)
+          synced.default_effort = data.default_effort;
+        if (Object.keys(synced).length > 0) composerPrefsRef.current = saveCachedComposerPrefs(synced);
+      }
       if (navigating) {
         draftSession.current = {};
         sid.current = session;
-        setChatEpoch((epoch) => epoch + 1);
         setShowNav(false);
-        setCanvas({ target: null, selected: null, focus: false });
+        setCanvas({ target: null, targetSubcard: null, selected: null, focus: false });
         setAgentDraftPrompt(null);
-        setWorkspaceTab('bi');
-        setActiveTabId('bi');
-        if (data.standalone && data.document_id) {
-          updateUiState({ preview_open: true, ...(window.innerWidth < 1130 ? { right_open: false } : {}) });
-        }
       }
       did.current = data.document_id || '';
-      if (session === 'new')
-        data.session = { ...data.session, ...draftSession.current, session_id: 'new', document_id: did.current };
+      if (session === 'new') {
+        const cached = composerPrefsRef.current;
+        const resolvedPlanner = draftSession.current.planner ?? data.session.planner ?? cached.default_planner ?? '';
+        const resolvedEffort =
+          draftSession.current.effort ?? data.session.effort ?? cached.default_effort ?? 'default';
+        const resolvedPermission =
+          draftSession.current.permission_mode ??
+          (data.permission_source === 'project'
+            ? data.permission
+            : (cached.default_permission_mode ?? data.permission));
+        data.session = {
+          ...data.session,
+          ...draftSession.current,
+          session_id: 'new',
+          document_id: did.current,
+          planner: resolvedPlanner,
+          effort: resolvedEffort,
+        };
+        if (resolvedPermission) data.permission = resolvedPermission;
+      }
       if (enter) {
         selectionSeq.current++;
         documentsSeq.current++;
@@ -529,13 +611,67 @@ export function StudioApp() {
         treeSeq.current++;
         currentPid.current = projectId;
         setSelectedProjectId(projectId);
-        setDynamicTabs([]);
+        const initialDoc = data.document_id
+          ? data.documents.find((d) => d.document_id === data.document_id)
+          : undefined;
+        if (initialDoc) {
+          const initialTabId = `bihx:${initialDoc.document_id}`;
+          setOpenTabs([
+            {
+              id: initialTabId,
+              kind: 'bihx',
+              documentId: initialDoc.document_id,
+              path: initialDoc.path || undefined,
+              label: initialDoc.title || initialDoc.path?.split(/[/\\]/).pop() || '看板',
+            },
+          ]);
+          setActiveTabId(initialTabId);
+        } else {
+          setOpenTabs([]);
+          setActiveTabId(null);
+        }
         setDirtyFiles({});
         setFileTree([]);
         setFileRoots([]);
         setAgentDraftPrompt(null);
         setExportResult(null);
-        if (!data.standalone) updateUiState({ last_project_id: projectId });
+        updateUiState({ last_project_id: projectId });
+      } else if (data.document_id) {
+        const doc = data.documents.find((d) => d.document_id === data.document_id);
+        if (doc) {
+          const docTabId = `bihx:${doc.document_id}`;
+          setOpenTabs((prev) => {
+            const exists = prev.some((t) => t.id === docTabId);
+            if (exists) {
+              return prev.map((t) =>
+                t.id === docTabId
+                  ? {
+                      ...t,
+                      path: doc.path || undefined,
+                      label: doc.title || doc.path?.split(/[/\\]/).pop() || '看板',
+                    }
+                  : t,
+              );
+            }
+            if (select?.session || select?.document) {
+              return [
+                ...prev,
+                {
+                  id: docTabId,
+                  kind: 'bihx',
+                  documentId: doc.document_id,
+                  path: doc.path || undefined,
+                  label: doc.title || doc.path?.split(/[/\\]/).pop() || '看板',
+                },
+              ];
+            }
+            return prev;
+          });
+          // Switching sessions keeps any open text/file tab untouched; only switch active tab if user is already viewing a .bihx tab (or nothing).
+          if (select?.session) {
+            setActiveTabId((cur) => (!cur || cur.startsWith('bihx:') ? docTabId : cur));
+          }
+        }
       }
       if (data.catalog?.custom_themes) registerCustomThemes(data.catalog.custom_themes);
       if (data.llm_status) setLlmStatus(data.llm_status);
@@ -563,7 +699,7 @@ export function StudioApp() {
             ),
         );
       }
-      return true;
+      return data;
     },
     [updateUiState, showToast],
   );
@@ -664,24 +800,30 @@ export function StudioApp() {
       try {
         await enqueueWrite(async () => {
           if (!valid()) return;
+          let loaded: ProjectOverviewResponse | undefined;
           if (id !== did.current) {
             if (!(await settleCanvas()) || !valid()) throw Error('请先处理未同步的看板修改。');
             if (session !== 'new') await request(`${path(pid)}/sessions/${session}`, 'PATCH', { document_id: id });
-            if (!valid() || !(await loadProjectOverview(pid, true, false, nav, false, { document: id }))) return;
+            loaded = await loadProjectOverview(pid, true, false, nav, false, { document: id });
+            if (!valid() || !loaded) return;
             if (session === 'new') draftSession.current.document_id = id;
           }
           if (!valid()) return;
           if (reveal) {
-            setActiveTabId('bi');
-            setWorkspaceTab('bi');
-            updateUiState({ preview_open: !!id, ...(window.innerWidth < 1130 ? { right_open: false } : {}) });
+            if (id) {
+              const docs = loaded?.documents || overviewRef.current?.documents || [];
+              const doc = docs.find((d) => d.document_id === id);
+              openBihxTab(doc || { document_id: id, title: '看板', path: '' }, true, true);
+            } else {
+              updateUiState({ preview_open: false });
+            }
           }
         });
       } catch (e) {
         if (valid()) showToast(String(e));
       }
     },
-    [loadProjectOverview, enqueueWrite, showToast, updateUiState],
+    [loadProjectOverview, enqueueWrite, showToast, updateUiState, openBihxTab],
   );
   const creatingDraft = useRef<Promise<string> | null>(null);
   // A job updates its own journal before emitting document_created. Never write a
@@ -694,10 +836,10 @@ export function StudioApp() {
     try {
       await writes.current;
       if (nav !== switching.current || session !== sid.current || pid !== currentPid.current) return;
-      if ((await loadProjectOverview(pid, true, false, nav, false, {})) && did.current === id) {
-        setActiveTabId('bi');
-        setWorkspaceTab('bi');
-        updateUiState({ preview_open: true, ...(window.innerWidth < 1130 ? { right_open: false } : {}) });
+      const loaded = await loadProjectOverview(pid, true, false, nav, false, {});
+      if (loaded && did.current === id) {
+        const doc = loaded.documents.find((d) => d.document_id === id);
+        openBihxTab(doc || { document_id: id, title: '看板', path: '' }, true, true);
       }
     } catch (e) {
       if (nav === switching.current) showToast(String(e));
@@ -711,10 +853,23 @@ export function StudioApp() {
     if (!pid) throw Error('请先打开一个项目');
     if (creatingDraft.current) return creatingDraft.current;
     const task = async () => {
-      const d = await request<Board>(path(pid) + '/documents', 'POST', { title: '未命名看板', datasets: [] });
+      const existing = new Set(
+        (overviewRef.current?.documents || []).map((b) => (b.path || '').split(/[/\\]/).pop()?.toLowerCase()),
+      );
+      let fileName = '分析看板.bihx';
+      let suffix = 2;
+      while (existing.has(fileName.toLowerCase())) {
+        fileName = `分析看板_${suffix++}.bihx`;
+      }
+      const d = await request<Board>(path(pid) + '/documents', 'POST', {
+        title: fileName.replace(/\.bihx$/i, ''),
+        path: fileName,
+        datasets: [],
+      });
       if (nav !== switching.current || pid !== currentPid.current || sid.current !== session || did.current)
         throw Error('会话或看板已切换，请重新选择。');
       await changeDocument(d.document_id, false);
+      void loadFileTree(pid);
       if (did.current !== d.document_id) throw Error('无法绑定看板，请重新选择。');
       return d.document_id;
     };
@@ -723,11 +878,11 @@ export function StudioApp() {
     } finally {
       creatingDraft.current = null;
     }
-  }, [changeDocument]);
+  }, [changeDocument, loadFileTree]);
   const openBoard = useCallback(
     async (file?: string, inProject = false) => {
       if (!file && !getConnectionSync().isTauri) {
-        setProjectAction(inProject ? 'open-board' : 'open-standalone');
+        setProjectAction('open-board');
         return;
       }
       const pid = currentPid.current,
@@ -745,11 +900,13 @@ export function StudioApp() {
             project_id: inProject ? pid : undefined,
           });
           if (currentPid.current !== pid || sid.current !== session) return;
-          // After Save As, the original and the copy can share a standalone
-          // runtime. Opening the other file must not rebind the running chat.
-          const newChat = !inProject && session !== 'new' && did.current !== result.document_id;
-          if (result.project_id !== pid || newChat) await openProjectDirect(result.project_id);
-          if (currentPid.current === result.project_id) await changeDocument(result.document_id);
+          if (result.project_id !== pid) {
+            void loadRecentWorkspaces();
+            await openProjectDirect(result.project_id, 'new', result.document_id);
+          }
+          if (currentPid.current === result.project_id) {
+            await changeDocument(result.document_id, true);
+          }
         } catch (e) {
           if (!currentPid.current) setBootError(String(e));
           else showToast(String(e));
@@ -758,7 +915,7 @@ export function StudioApp() {
       if (!inProject && pid) guardSwitchWorkspace(run);
       else await run();
     },
-    [changeDocument, openProjectDirect, guardSwitchWorkspace, showToast],
+    [changeDocument, openProjectDirect, guardSwitchWorkspace, loadRecentWorkspaces, showToast],
   );
   const readDocuments = useCallback(async (pid: string) => {
     const seq = ++documentsSeq.current;
@@ -800,6 +957,13 @@ export function StudioApp() {
           : prev,
       );
       if (saved) void loadFileTree(project);
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.kind === 'bihx' && t.documentId === result.document_id
+            ? { ...t, label: result.title || t.label, path: result.path || t.path }
+            : t,
+        ),
+      );
       showToast(saved ? `已保存「${result.title}」` : `「${result.title}」快照已更新，请保存文件`);
     },
     [loadFileTree, showToast],
@@ -843,7 +1007,7 @@ export function StudioApp() {
     [selectedProjectId, board, documentAction, dialog, readDocuments, recordDocument, showToast, trackSave],
   );
   useEffect(() => {
-    if (focus || settingsOpen || !uiState.preview_open || activeTabId !== 'bi' || !board) return;
+    if (focus || settingsOpen || !uiState.preview_open || !activeIsBihx || !board) return;
     const save = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 's') return;
       e.preventDefault();
@@ -852,7 +1016,7 @@ export function StudioApp() {
     };
     window.addEventListener('keydown', save);
     return () => window.removeEventListener('keydown', save);
-  }, [activeTabId, board, fileAction, uiState.preview_open, settingsOpen, focus]);
+  }, [activeIsBihx, board, fileAction, uiState.preview_open, settingsOpen, focus]);
   const switchSession = async (session: string, document = '') => {
     const pid = currentPid.current;
     if (!pid || (sid.current === session && session !== 'new')) {
@@ -862,7 +1026,6 @@ export function StudioApp() {
     const nav = ++switching.current;
     try {
       await writes.current.catch(() => {});
-      if (session === 'new') setTemporary((t) => ({ ...t, [pid + ':new']: undefined }));
       await loadProjectOverview(pid, true, false, nav, false, { session, document });
     } catch (e) {
       if (pid === currentPid.current) showToast(String(e));
@@ -875,7 +1038,6 @@ export function StudioApp() {
       setShowNav(false);
       void changeDocument(document);
     } else {
-      // Picking a different local draft must never rebind a historical session.
       void switchSession(s || 'new', document);
     }
   };
@@ -883,7 +1045,13 @@ export function StudioApp() {
     if (s === 'new') {
       draftSession.current = { ...draftSession.current, ...patch };
       setOverview((o) =>
-        o?.project_id === pid && o.session.session_id === s ? { ...o, session: { ...o.session, ...patch } } : o,
+        o?.project_id === pid && o.session.session_id === s
+          ? {
+              ...o,
+              ...(patch.permission_mode ? { permission: patch.permission_mode, permission_source: 'session' } : {}),
+              session: { ...o.session, ...patch },
+            }
+          : o,
       );
       return;
     }
@@ -895,6 +1063,9 @@ export function StudioApp() {
           o?.project_id === pid
             ? {
                 ...o,
+                ...(value.permission_mode
+                  ? { permission: value.permission_mode, permission_source: 'session' }
+                  : {}),
                 session: o.session.session_id === s ? value : o.session,
                 sessions: o.sessions.map((row) => (row.session_id === s ? value : row)),
               }
@@ -909,6 +1080,13 @@ export function StudioApp() {
   };
   const editSession = async (s: string, patch: Partial<Session>) => {
     if (!selectedProjectId) return;
+    const globalPatch: ComposerPrefs = {};
+    if (patch.planner !== undefined) globalPatch.default_planner = patch.planner;
+    if (patch.effort !== undefined) globalPatch.default_effort = patch.effort;
+    if (patch.permission_mode !== undefined && patch.permission_mode) {
+      globalPatch.default_permission_mode = patch.permission_mode;
+    }
+    if (Object.keys(globalPatch).length > 0) persistComposerPrefs(globalPatch);
     try {
       await patchSession(selectedProjectId, s, patch);
     } catch (e) {
@@ -919,20 +1097,38 @@ export function StudioApp() {
     const pid = currentPid.current,
       nav = switching.current;
     if (!pid || sid.current !== 'new') throw Error('当前会话已切换');
+    const curOverview = overviewRef.current;
+    const createPayload: Record<string, unknown> = {
+      ...draftSession.current,
+      document_id: did.current,
+    };
+    if (createPayload.planner === undefined && curOverview?.session.planner) {
+      createPayload.planner = curOverview.session.planner;
+    }
+    if (createPayload.effort === undefined && curOverview?.session.effort) {
+      createPayload.effort = curOverview.session.effort;
+    }
+    if (createPayload.permission_mode === undefined && curOverview?.permission) {
+      createPayload.permission_mode = curOverview.permission;
+    }
     const session = await trackSave(
       '新建会话',
-      request<Session>(path(pid) + '/sessions', 'POST', {
-        ...draftSession.current,
-        document_id: did.current,
-      }),
+      request<Session>(path(pid) + '/sessions', 'POST', createPayload),
     );
     if (nav !== switching.current || pid !== currentPid.current || sid.current !== 'new') throw Error('当前会话已切换');
     overviewSeq.current++;
     selectionSeq.current++;
     sid.current = session.session_id;
     draftSession.current = {};
-    setTemporary((t) => ({ ...t, [pid + ':' + session.session_id]: t[pid + ':new'], [pid + ':new']: undefined }));
-    setOverview((o) => (o?.project_id === pid ? { ...o, session } : o));
+    setOverview((o) =>
+      o?.project_id === pid
+        ? {
+            ...o,
+            ...(session.permission_mode ? { permission: session.permission_mode, permission_source: 'session' } : {}),
+            session,
+          }
+        : o,
+    );
     return session.session_id;
   };
   const bootstrap = useCallback(async () => {
@@ -1040,10 +1236,9 @@ export function StudioApp() {
         window.clearTimeout(closeTimer);
         const unsaved = [...unsavedContent(), ...files];
         const curOv = overviewRef.current;
-        const dirtyBihx =
-          quit || curOv?.standalone
-            ? (curOv?.documents || []).filter((d) => d.dirty && d.path).map((d) => d.title)
-            : [];
+        const dirtyBihx = quit
+          ? (curOv?.documents || []).filter((d) => d.dirty && d.path).map((d) => d.title)
+          : [];
         if (quit && !running) parts.push('无法确认后台任务状态，退出可能中断正在运行的任务。');
         if (running?.length)
           parts.push(
@@ -1051,9 +1246,7 @@ export function StudioApp() {
           );
         if (unsaved.length) parts.push(`尚未保存的内容（${unsaved.length} 个）：${unsaved.join('、')}`);
         if (dirtyBihx.length)
-          parts.push(
-            `尚未写回 .bihx 文件的看板草稿（本地草稿已保留，不会丢失）：${dirtyBihx.join('、')}`,
-          );
+          parts.push(`尚未保存到 .bihx 文件的看板修改：${dirtyBihx.join('、')}`);
         if (!parts.length) {
           void confirmAppExitNative(quit, files);
           return;
@@ -1062,7 +1255,7 @@ export function StudioApp() {
         setGuardDialog({
           title: quit ? '确认退出 BI Harness Studio？' : '关闭这个窗口？',
           body: onlyBihxNotice
-            ? `提示：\n${parts.join('\n')}\n下次打开时仍可继续编辑本地草稿。`
+            ? `提示：\n${parts.join('\n')}\n请先保存 .bihx 文件，或直接关闭。`
             : `检测到以下未完成状态：\n${parts.join('\n')}\n${quit ? '退出将停止后台任务并放弃未保存更改。' : '关闭将放弃本窗口未保存的更改。'}`,
           confirmLabel: onlyBihxNotice ? (quit ? '仍要退出' : '仍要关闭') : quit ? '放弃并退出' : '放弃并关闭',
           onConfirm: () => {
@@ -1179,7 +1372,10 @@ export function StudioApp() {
         )
           return;
         if (ev.payload?.document_id && ev.payload.document_id !== did.current) return;
-        if (ev.type === 'workspace_opened') void loadRecentWorkspaces();
+        if (ev.type === 'workspace_opened' || ev.type === 'project_removed') {
+          void loadRecentWorkspaces();
+          void loadProjects();
+        }
         if (ev.type.startsWith('proposal_')) void loadProposals();
         if (ev.type === 'project_created') void loadProjects();
         if (selectedProjectId && (!ev.payload?.project_id || ev.payload.project_id === selectedProjectId)) {
@@ -1246,35 +1442,68 @@ export function StudioApp() {
     window.addEventListener('pointercancel', onUp);
   };
 
-  const showPreview = (tab: string) => {
-    if (tab === 'bi' || tab === 'explore' || tab === 'memory') setWorkspaceTab(tab);
-    setActiveTabId(tab);
+  const openToolTab = (kind: 'explore' | 'memory') => {
+    upsertWorkbenchTab(
+      {
+        id: kind,
+        kind,
+        label: kind === 'explore' ? '数据探查' : '记忆与口径',
+      },
+      true,
+      true,
+    );
+  };
+  const showPreview = (tab?: string | null) => {
+    if (tab === 'explore' || tab === 'memory') {
+      openToolTab(tab);
+      return;
+    }
+    if (tab === 'bi') {
+      if (board) {
+        openBihxTab(board, true, true);
+        return;
+      }
+      updateUiState({ preview_open: true, ...(window.innerWidth < 1130 ? { right_open: false } : {}) });
+      setShowNav(false);
+      return;
+    }
+    if (tab && openTabs.some((t) => t.id === tab)) {
+      const target = openTabs.find((t) => t.id === tab)!;
+      setActiveTabId(tab);
+      if (target.kind === 'bihx' && target.documentId && target.documentId !== did.current) {
+        void changeDocument(target.documentId, false);
+      }
+    } else if (!activeTabId && openTabs.length > 0) {
+      setActiveTabId(openTabs[0].id);
+    } else if (!activeTabId && board) {
+      openBihxTab(board, true, true);
+      return;
+    }
     updateUiState({ preview_open: true, ...(window.innerWidth < 1130 ? { right_open: false } : {}) });
     setShowNav(false);
   };
   const explore = async () => {
     try {
       await ensureDraft();
-      showPreview('explore');
+      openToolTab('explore');
     } catch (e) {
       showToast(String(e));
     }
   };
-  // Smart File Opening (routes .duckdb & .html cleanly instead of raw binary/14MB editor!)
+  // Smart File Opening (routes .bihx, .duckdb, .html, data & text files into unified workbench tabs)
   const handleOpenFileNode = (node: FileTreeNode) => {
     const ext = (node.ext || `.${node.name.split('.').pop() || ''}`).toLowerCase();
-    let tabKind: OpenDynamicTab['kind'] = 'code';
+    if (node.kind === 'bihx' || ext === '.bihx') {
+      void openBoard(node.path, true);
+      return;
+    }
+    let tabKind: 'data' | 'code' | 'db' | 'html' = 'code';
     if (node.kind === 'data') tabKind = 'data';
     else if (node.kind === 'db' || ext === '.duckdb' || ext === '.db' || ext === '.sqlite') tabKind = 'db';
     else if (node.kind === 'html' || ext === '.html' || ext === '.htm') tabKind = 'html';
 
     const tabId = `${tabKind}:${node.path}`;
-    setDynamicTabs((prev) =>
-      prev.some((t) => t.id === tabId)
-        ? prev
-        : [...prev, { id: tabId, kind: tabKind, path: node.path, label: node.name }],
-    );
-    showPreview(tabId);
+    upsertWorkbenchTab({ id: tabId, kind: tabKind, path: node.path, label: node.name }, true, true);
   };
 
   const handleCreateNewFile = async (relPath: string) => {
@@ -1299,12 +1528,7 @@ export function StudioApp() {
     if (selectedProjectId === currentPid.current) {
       await loadFileTree(selectedProjectId);
       const tabId = `code:${clean}`;
-      setDynamicTabs((prev) =>
-        prev.some((t) => t.id === tabId)
-          ? prev
-          : [...prev, { id: tabId, kind: 'code', path: clean, label: clean.split('/').pop() || clean }],
-      );
-      showPreview(tabId);
+      upsertWorkbenchTab({ id: tabId, kind: 'code', path: clean, label: clean.split('/').pop() || clean }, true, true);
     }
   };
 
@@ -1335,76 +1559,118 @@ export function StudioApp() {
   };
 
   const handleOpenSqlTabWithContent = (sql: string, suggestedName: string, filePreview = false) => {
-    const path = `scripts/${suggestedName}`;
-    const tabId = `code:${path}`;
-    if (dynamicTabs.some((t) => t.id === tabId)) {
+    const filePath = `scripts/${suggestedName}`;
+    const tabId = `code:${filePath}`;
+    if (openTabs.some((t) => t.id === tabId)) {
       showPreview(tabId);
       return;
     }
-    setDynamicTabs((prev) => [
-      ...prev,
-      { id: tabId, kind: 'code', path, label: suggestedName, draftContent: sql, isNewUnsaved: true, filePreview },
-    ]);
-    showPreview(tabId);
+    upsertWorkbenchTab(
+      { id: tabId, kind: 'code', path: filePath, label: suggestedName, draftContent: sql, isNewUnsaved: true, filePreview },
+      true,
+      true,
+    );
   };
 
-  const handleDirtyChange = useCallback((path: string, isDirty: boolean) => {
-    if (dirtyFilesRef.current[path] === isDirty) return;
-    dirtyFilesRef.current = { ...dirtyFilesRef.current, [path]: isDirty };
-    setDirtyFiles((prev) => (prev[path] === isDirty ? prev : { ...prev, [path]: isDirty }));
+  const handleDirtyChange = useCallback((filePath: string, isDirty: boolean) => {
+    if (dirtyFilesRef.current[filePath] === isDirty) return;
+    dirtyFilesRef.current = { ...dirtyFilesRef.current, [filePath]: isDirty };
+    setDirtyFiles((prev) => (prev[filePath] === isDirty ? prev : { ...prev, [filePath]: isDirty }));
   }, []);
 
-  const closeTabConfirmed = (tabId: string, path: string) => {
-    setDirtyFiles((prev) => {
-      const next = { ...prev };
-      delete next[path];
+  const closeTabConfirmed = (tab: WorkbenchTab) => {
+    if (tab.path) {
+      setDirtyFiles((prev) => {
+        const next = { ...prev };
+        delete next[tab.path!];
+        return next;
+      });
+    }
+    setOpenTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tab.id);
+      const next = prev.filter((t) => t.id !== tab.id);
+      if (activeTabId === tab.id) {
+        const fallback = next[Math.max(0, idx - 1)] || next[0] || null;
+        setActiveTabId(fallback ? fallback.id : null);
+        if (!fallback) {
+          setCanvas({ focus: false });
+          updateUiState({ preview_open: false });
+        } else if (fallback.kind === 'bihx' && fallback.documentId && fallback.documentId !== did.current) {
+          void changeDocument(fallback.documentId, false);
+        }
+      }
       return next;
     });
-    setDynamicTabs((prev) => prev.filter((t) => t.id !== tabId));
-    if (activeTabId === tabId) setActiveTabId(workspaceTab);
   };
 
-  const handleCloseDynamicTab = (tab: OpenDynamicTab) => {
-    if (dirtyFiles[tab.path]) {
+  const handleCloseWorkbenchTab = (tab: WorkbenchTab) => {
+    if (tab.kind === 'code' && tab.path && dirtyFiles[tab.path]) {
       setGuardDialog({
         title: '文件尚未保存',
         body: `「${tab.path}」存在未保存的修改。确认放弃修改并关闭标签页吗？`,
         confirmLabel: '放弃修改并关闭',
         onConfirm: () => {
           setGuardDialog(null);
-          closeTabConfirmed(tab.id, tab.path);
+          closeTabConfirmed(tab);
         },
       });
       return;
     }
-    closeTabConfirmed(tab.id, tab.path);
+    if (tab.kind === 'bihx' && tab.documentId) {
+      const doc = overview?.documents.find((d) => d.document_id === tab.documentId);
+      if (doc?.dirty) {
+        setGuardDialog({
+          title: '看板修改尚未保存到 .bihx',
+          body: `「${tab.label}」有未写回 .bihx 文件的更改。确认关闭标签页吗？`,
+          confirmLabel: '仍要关闭',
+          onConfirm: () => {
+            setGuardDialog(null);
+            closeTabConfirmed(tab);
+          },
+        });
+        return;
+      }
+    }
+    closeTabConfirmed(tab);
   };
 
   const handleCloseOtherTabs = () => {
-    setDynamicTabs((prev) => prev.filter((t) => t.id === activeTabId || dirtyFiles[t.path]));
+    setOpenTabs((prev) => prev.filter((t) => t.id === activeTabId || (t.path && dirtyFiles[t.path])));
   };
 
-  const handleCloseAllFileTabs = () => {
-    const hasDirty = dynamicTabs.some((t) => dirtyFiles[t.path]);
+  const handleCloseAllTabs = () => {
+    const hasDirty = openTabs.some((t) => t.path && dirtyFiles[t.path]);
+    const finish = () => {
+      setOpenTabs([]);
+      setActiveTabId(null);
+      setDirtyFiles((prev) =>
+        Object.fromEntries(Object.entries(prev).filter(([key]) => !openTabs.some((t) => t.path === key))),
+      );
+      setCanvas({ focus: false });
+      updateUiState({ preview_open: false });
+    };
     if (hasDirty) {
       setGuardDialog({
-        title: '关闭所有文件标签',
-        body: '部分打开的代码文件尚未保存，确认放弃修改并关闭所有文件标签吗？',
+        title: '关闭全部标签页',
+        body: '部分打开的代码文件尚未保存，确认放弃修改并关闭全部标签页吗？',
         confirmLabel: '全部关闭',
         onConfirm: () => {
           setGuardDialog(null);
-          setDynamicTabs([]);
-          setDirtyFiles((prev) =>
-            Object.fromEntries(Object.entries(prev).filter(([key]) => !dynamicTabs.some((t) => t.path === key))),
-          );
-          setActiveTabId(workspaceTab);
+          finish();
         },
       });
       return;
     }
-    setDynamicTabs([]);
-    if (!['explore', 'bi', 'memory'].includes(activeTabId)) setActiveTabId(workspaceTab);
+    finish();
   };
+
+  const handleReferenceFile = useCallback(
+    (filePath: string) => {
+      setPendingFileRef({ path: filePath, seq: ++fileRefSeq.current });
+      if (window.innerWidth < 810) updateUiState({ preview_open: false, right_open: false });
+    },
+    [updateUiState],
+  );
 
   const handleUpdateFolderSettings = async (patch: {
     inherit_global_calibers?: boolean;
@@ -1437,7 +1703,9 @@ export function StudioApp() {
   const reference = (w: WidgetSpec) => {
     setCanvas({ target: w.id, targetSubcard: null, selected: w.id, focus: false });
     if (window.innerWidth < 810) updateUiState({ preview_open: false, right_open: false });
-    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.cdx-composer-input')?.focus());
+    requestAnimationFrame(() =>
+      document.querySelector<HTMLElement>('.bih-md-composer .cm-content, .cdx-composer-input')?.focus(),
+    );
   };
   const openMaterializeWizard = () => {
     if (!overview) return;
@@ -1505,9 +1773,8 @@ export function StudioApp() {
       setMaterializeModalOpen(false);
       await loadProjects();
       await loadProjectOverview(selectedProjectId, true, false);
-      if (unlockPhase2) {
-        setWorkspaceTab('bi');
-        setActiveTabId('bi');
+      if (unlockPhase2 && board) {
+        openBihxTab(board, true, true);
       }
     } catch (e) {
       setMatError(String(e));
@@ -1582,32 +1849,69 @@ export function StudioApp() {
     [allJobs],
   );
   const job = allJobs.find((j) => j.project_id === selectedProjectId && j.session_id === overview?.session.session_id);
-  const sessionKey = selectedProjectId + ':' + overview?.session.session_id;
-  const currentMode = temporary[sessionKey] || overview?.permission || 'strict';
+  const currentMode: Mode = overview?.session.permission_mode || overview?.permission || 'strict';
   const navProjects = useMemo(() => {
     const list = new Map<string, NavProject>();
     for (const w of recentWorkspaces)
       if (w.exists !== false) list.set(w.folder_id, { id: w.folder_id, title: w.name, folder: w.path });
     for (const p of projects) if (!list.has(p.project_id)) list.set(p.project_id, { id: p.project_id, title: p.title });
-    for (const file of standaloneFiles) {
-      const group = list.get(file.project_id);
-      if (group?.standalone) group.standalone.push(file);
-      else list.set(file.project_id, { id: file.project_id, title: file.title, folder: file.path, standalone: [file] });
-    }
-    if (overview && !list.get(overview.project_id)?.standalone)
+    if (overview)
       list.set(overview.project_id, {
         id: overview.project_id,
         title: overview.state.title || overview.project_id,
         folder: overview.folder_path,
       });
     return Array.from(list.values());
-  }, [projects, recentWorkspaces, standaloneFiles, overview?.project_id, overview?.state.title, overview?.folder_path]);
+  }, [projects, recentWorkspaces, overview?.project_id, overview?.state.title, overview?.folder_path]);
+  const handleRemoveProject = useCallback(
+    (project: NavProject) => {
+      setGuardDialog({
+        title: '从侧边栏移除项目？',
+        body: `确认从左侧项目列表中移除「${project.title}」吗？\n\n仅移除侧边栏记录，不会删除您电脑上的本地文件夹及任何文件。`,
+        confirmLabel: '移除项目',
+        onConfirm: () => {
+          setGuardDialog(null);
+          void (async () => {
+            try {
+              await request(`/api/projects/${encodeURIComponent(project.id)}`, 'DELETE');
+              const remaining = navProjects.filter((p) => p.id !== project.id);
+              setRecentWorkspaces((prev) => prev.filter((w) => w.folder_id !== project.id));
+              setProjects((prev) => prev.filter((p) => p.project_id !== project.id));
+              showToast(`已从侧边栏移除「${project.title}」（本地文件未受影响）`);
+              if (currentPid.current === project.id) {
+                if (remaining.length > 0) {
+                  await openProjectDirect(remaining[0].id);
+                } else {
+                  currentPid.current = null;
+                  did.current = '';
+                  sid.current = 'new';
+                  setSelectedProjectId(null);
+                  setOverview(null);
+                  setOpenTabs([]);
+                  setActiveTabId(null);
+                  setFileTree([]);
+                  setFileRoots([]);
+                  setBootError('');
+                }
+              }
+              void loadRecentWorkspaces();
+              void loadProjects();
+            } catch (e) {
+              showToast(`移除失败：${String(e)}`);
+            }
+          })();
+        },
+      });
+    },
+    [navProjects, openProjectDirect, loadRecentWorkspaces, loadProjects, showToast],
+  );
   const navActions = {
     projects: navProjects,
     current: selectedProjectId || '',
     onManage: () => setProjectAction('manage'),
     onNewProject: () => guardSwitchWorkspace(() => setProjectAction('create')),
     onOpenFolder: () => void handleTriggerOpenFolder(),
+    onRemoveProject: handleRemoveProject,
     select: selectSession,
   };
   const settings = () => {
@@ -1616,7 +1920,10 @@ export function StudioApp() {
   };
   const newBoard = () => boardDialog('create');
   const pickBoard = () => void openBoard(undefined, true);
-  const rightPanel = uiState.right_panel === 'agent' || uiState.right_panel === 'patch' ? 'files' : uiState.right_panel;
+  const rightPanel =
+    uiState.right_panel === 'agent' || uiState.right_panel === 'patch' || uiState.right_panel === 'boards'
+      ? 'files'
+      : uiState.right_panel;
   const showPanel = (right_panel: UIStateConfig['right_panel']) => {
     setShowNav(false);
     setCanvas({ focus: false });
@@ -1655,7 +1962,7 @@ export function StudioApp() {
       showToast(`无法打开独立看板：${e instanceof Error ? e.message : String(e)}`);
     }
   };
-  const activeFile = dynamicTabs.find((t) => t.id === activeTabId);
+  const activeFilePath = activeTab?.path || null;
   const split = (side: 'left' | 'right' | 'preview', label: string) => (
     <div
       className="hs-splitter"
@@ -1673,7 +1980,6 @@ export function StudioApp() {
     setExportModalOpen(true);
   };
   const tools = [
-    ['boards', '看板', IconLayoutGrid],
     ['files', '文件', IconFolder],
     ['data', '数据与视图', IconDatabase],
     ['properties', '组件属性', IconSettings],
@@ -1696,7 +2002,7 @@ export function StudioApp() {
           {notice || bgToast}
         </Toast>
       )}
-      {focus && preview && !settingsOpen && activeTabId === 'bi' && (
+      {focus && preview && !settingsOpen && activeIsBihx && (
         <div
           style={{
             position: 'fixed',
@@ -1766,7 +2072,7 @@ export function StudioApp() {
         {left && !compact && split('left', '拖动调节项目栏宽度')}
         {!selectedProjectId || !overview ? (
           <div className="hs-loading">
-            {bootError && (
+            {bootError ? (
               <div role="alert">
                 <h3>无法打开项目</h3>
                 <p>{bootError}</p>
@@ -1779,13 +2085,22 @@ export function StudioApp() {
                 <button className="cdx-btn" onClick={navActions.onManage}>
                   更改默认项目
                 </button>
-                {!left && standaloneFiles.length > 0 && (
-                  <button className="cdx-btn" onClick={toggleNav}>
-                    查看本地看板草稿
-                  </button>
-                )}
               </div>
-            )}
+            ) : !opening ? (
+              <div className="hs-blank">
+                <IconFolder size={28} />
+                <h3>尚未打开项目</h3>
+                <p>选择一个本地项目文件夹，或新建项目开始分析与制作看板。</p>
+                <div>
+                  <button className="cdx-btn cdx-btn-dark" onClick={navActions.onOpenFolder}>
+                    打开文件夹
+                  </button>
+                  <button className="cdx-btn" onClick={navActions.onNewProject}>
+                    新建项目
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
         ) : (
           <>
@@ -1845,15 +2160,7 @@ export function StudioApp() {
                   </button>
                   <button onClick={pickBoard}>
                     <IconFolder />
-                    打开看板…
-                  </button>
-                  <button onClick={() => void openBoard()}>
-                    <IconFile />
-                    独立打开 .bihx…
-                  </button>
-                  <button onClick={() => showPanel('boards')}>
-                    <IconLayoutGrid />
-                    项目看板
+                    打开 .bihx…
                   </button>
                   <button onClick={() => showPanel('files')}>
                     <IconFolder />
@@ -1867,14 +2174,14 @@ export function StudioApp() {
                     <IconDatabase />
                     数据探查
                   </button>
-                  <button onClick={() => showPreview('memory')}>
+                  <button onClick={() => openToolTab('memory')}>
                     <IconBrain />
                     记忆与口径
                   </button>
                   <button onClick={() => showPanel('proposals')}>共享审批 · {pendingProposals.length}</button>
                   <button onClick={() => showPanel('catalog')}>主题与组件库</button>
                   <button onClick={navActions.onManage}>管理项目目录</button>
-                  {overview.folder_path && !overview.standalone && (
+                  {overview.folder_path && (
                     <button onClick={() => void openFolderInNewWindow(overview.folder_path!)}>在新窗口打开</button>
                   )}
                   <button onClick={settings}>
@@ -1885,7 +2192,7 @@ export function StudioApp() {
               </header>
               <div className="agent-host">
                 <StreamingChatPanel
-                  key={selectedProjectId + ':' + chatEpoch}
+                  key={selectedProjectId}
                   skills={overview.skills}
                   onFirstSend={firstSend}
                   onBeforeSend={() => writes.current}
@@ -1910,7 +2217,7 @@ export function StudioApp() {
                   defaultSendMode={overview.default_send_mode}
                   documentId={overview.document_id}
                   onBoard={revealAgentDocument}
-                  onRevealPreview={preview && activeTabId === 'bi' ? undefined : () => showPreview('bi')}
+                  onRevealPreview={preview && activeIsBihx ? undefined : () => showPreview('bi')}
                   onShowApproval={() => {
                     if (focus) {
                       setFocusApprovalPending(true);
@@ -1924,10 +2231,20 @@ export function StudioApp() {
                   }}
                   onSession={(patch) => void editSession(overview.session.session_id, patch)}
                   sourceLabel={
-                    temporary[sessionKey] ? '会话' : overview.permission_source === 'project' ? '项目' : '全局'
+                    overview.session.permission_mode || overview.permission_source === 'session'
+                      ? '会话'
+                      : overview.permission_source === 'project'
+                        ? '项目'
+                        : '全局'
                   }
                   onProjectMode={(mode) => {
-                    setTemporary((prev) => ({ ...prev, [sessionKey]: undefined }));
+                    if (overview.session.session_id === 'new') {
+                      draftSession.current = { ...draftSession.current, permission_mode: undefined };
+                    } else if (overview.session.permission_mode) {
+                      void patchSession(overview.project_id, overview.session.session_id, {
+                        permission_mode: null as unknown as Mode,
+                      });
+                    }
                     void handleUpdateFolderSettings({ permission_mode: mode });
                   }}
                   projectId={overview.project_id}
@@ -1939,8 +2256,10 @@ export function StudioApp() {
                   availableModels={quickModelOptions}
                   draftPrompt={agentDraftPrompt}
                   onConsumeDraftPrompt={() => setAgentDraftPrompt(null)}
+                  pendingFileRef={pendingFileRef}
+                  onConsumeFileRef={() => setPendingFileRef(null)}
                   onChangePermissionMode={(mode) => {
-                    setTemporary((prev) => ({ ...prev, [sessionKey]: mode }));
+                    void editSession(overview.session.session_id, { permission_mode: mode });
                     if (mode === 'strict' && overview) {
                       void request(
                         `${path(overview.project_id)}/sessions/${encodeURIComponent(overview.session.session_id)}/approvals/clear`,
@@ -1965,155 +2284,164 @@ export function StudioApp() {
             {preview && !stacked && !focus && split('preview', '拖动调节预览宽度')}
             <section
               className="cdx-center-col hs-preview"
-              aria-label="预览"
+              aria-label="工作区"
               hidden={!preview}
               style={{ width: previewWidth }}
             >
-              {(!focus || activeTabId !== 'bi') && (
+              {(!focus || !activeIsBihx) && (
                 <header className="hs-pane-head hs-preview-head">
-                  <Dropdown
-                    className="hs-preview-name"
-                    title="切换预览内容"
-                    align="start"
-                    label={
-                      <>
-                        <span>
-                          {activeFile?.label ||
-                            (activeTabId === 'bi'
-                              ? board?.title || '看板'
-                              : activeTabId === 'memory'
-                                ? '记忆与口径'
-                                : '数据探查')}
-                        </span>
-                        <Glyph name="down" />
-                      </>
-                    }
-                  >
-                    <button onClick={() => showPreview('bi')}>
-                      <IconLayoutGrid />
-                      当前看板
-                    </button>
-                    <button onClick={() => showPanel('boards')}>选择看板…</button>
-                    <button onClick={() => void explore()}>数据探查</button>
-                    <button onClick={() => showPreview('memory')}>记忆与口径</button>
-                    <button onClick={() => showPanel('files')}>文件</button>
-                    <button onClick={() => showPanel('data')}>数据与视图</button>
-                  </Dropdown>
-                  <span className="hs-spacer" />
-                  {activeTabId === 'bi' && canvasPage && (
-                    <>
-                      {!focus && (
-                        <>
-                          <button
-                            className="hs-icon hs-history"
-                            title="撤销 ⌘Z"
-                            disabled={!history.undo || !!busy}
-                            onClick={() => void restore()}
+                  <div className="hs-unified-tabs" role="tablist" aria-label="已打开的标签页">
+                    {openTabs.length === 0 ? (
+                      <span className="hs-tabs-empty">工作区</span>
+                    ) : (
+                      openTabs.map((t) => {
+                        const selected = activeTabId === t.id;
+                        const isDirty =
+                          t.kind === 'bihx'
+                            ? Boolean(overview.documents.find((d) => d.document_id === t.documentId)?.dirty)
+                            : Boolean(t.path && dirtyFiles[t.path]);
+                        const TabIcon =
+                          t.kind === 'bihx'
+                            ? IconLayoutGrid
+                            : t.kind === 'explore' || t.kind === 'db'
+                              ? IconDatabase
+                              : t.kind === 'memory'
+                                ? IconBrain
+                                : IconFile;
+                        return (
+                          <div
+                            key={t.id}
+                            className={`hs-utab ${t.kind === 'bihx' ? 'is-bihx' : ''}`}
+                            data-selected={selected}
                           >
-                            ↶
-                          </button>
-                          <button
-                            className="hs-icon hs-history"
-                            title="重做 ⇧⌘Z"
-                            disabled={!history.redo || !!busy}
-                            onClick={() => void restore(true)}
-                          >
-                            ↷
-                          </button>
-                        </>
-                      )}
-                      {board && (
-                        <button
-                          className="hs-save"
-                          title="保存看板 (Ctrl/⌘+S)"
-                          disabled={!!documentAction}
-                          onClick={() => void fileAction('save')}
-                        >
-                          <Glyph name="save" />
-                          {documentAction === 'save' ? '保存中' : board.dirty ? '保存 •' : '保存'}
-                        </button>
-                      )}
-                    </>
-                  )}
-                  <Dropdown title="预览操作" className="hs-icon" label={<IconMore />}>
-                    {board && (
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={selected}
+                              title={t.path || t.label}
+                              onClick={() => showPreview(t.id)}
+                            >
+                              <TabIcon size={13} />
+                              <span className="hs-utab-label">{t.label}</span>
+                              {isDirty && <span className="hs-utab-dirty" aria-label="未保存">•</span>}
+                            </button>
+                            <button
+                              type="button"
+                              className="hs-utab-close"
+                              title={`关闭 ${t.label}`}
+                              aria-label={`关闭 ${t.label}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleCloseWorkbenchTab(t);
+                              }}
+                            >
+                              <IconClose size={11} />
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                  <div className="hs-preview-actions">
+                    {activeIsBihx && canvasPage && (
                       <>
-                        <button
-                          title="Ctrl/⌘+Shift+S"
-                          disabled={!!documentAction}
-                          onClick={() => void fileAction('saveAs')}
-                        >
-                          看板另存为…
-                        </button>
-                        <button onClick={() => manageData(board.document_id)}>管理外部数据…</button>
-                        {board.can_refresh && (
-                          <button disabled={!!documentAction} onClick={() => void fileAction('refresh')}>
-                            <IconRefresh />
-                            刷新数据
+                        {!focus && (
+                          <>
+                            <button
+                              className="hs-icon hs-history"
+                              title="撤销 ⌘Z"
+                              disabled={!history.undo || !!busy}
+                              onClick={() => void restore()}
+                            >
+                              ↶
+                            </button>
+                            <button
+                              className="hs-icon hs-history"
+                              title="重做 ⇧⌘Z"
+                              disabled={!history.redo || !!busy}
+                              onClick={() => void restore(true)}
+                            >
+                              ↷
+                            </button>
+                          </>
+                        )}
+                        {board && (
+                          <button
+                            className="hs-save"
+                            title="保存看板 (Ctrl/⌘+S)"
+                            disabled={!!documentAction}
+                            onClick={() => void fileAction('save')}
+                          >
+                            <Glyph name="save" />
+                            {documentAction === 'save' ? '保存中' : board.dirty ? '保存 •' : '保存'}
                           </button>
                         )}
-                        <button onClick={() => showPanel('data')}>数据与视图</button>
-                        <button onClick={openMaterializeWizard}>导入数据</button>
                       </>
                     )}
-                    {canvasPage && <button onClick={openExport}>导出 HTML</button>}
-                    <button onClick={newBoard}>新建看板</button>
-                    <button onClick={pickBoard}>打开看板…</button>
-                    {board && <button onClick={() => void changeDocument('')}>解除看板绑定</button>}
-                    {dynamicTabs.length > 0 && (
-                      <>
-                        <button onClick={handleCloseOtherTabs}>关闭其他已保存标签</button>
-                        <button onClick={handleCloseAllFileTabs}>关闭全部文件标签</button>
-                      </>
+                    <Dropdown title="工作区操作" className="hs-icon" label={<IconMore />}>
+                      {activeIsBihx && board && (
+                        <>
+                          <button
+                            title="Ctrl/⌘+Shift+S"
+                            disabled={!!documentAction}
+                            onClick={() => void fileAction('saveAs')}
+                          >
+                            看板另存为…
+                          </button>
+                          <button onClick={() => manageData(board.document_id)}>管理外部数据…</button>
+                          {board.can_refresh && (
+                            <button disabled={!!documentAction} onClick={() => void fileAction('refresh')}>
+                              <IconRefresh />
+                              刷新数据
+                            </button>
+                          )}
+                          <button onClick={() => showPanel('data')}>数据与视图</button>
+                          <button onClick={openMaterializeWizard}>导入数据</button>
+                          {canvasPage && <button onClick={openExport}>导出 HTML</button>}
+                          <button onClick={() => void changeDocument('')}>解除看板绑定</button>
+                        </>
+                      )}
+                      <button onClick={newBoard}>新建看板 (.bihx)</button>
+                      <button onClick={pickBoard}>打开 .bihx…</button>
+                      <button onClick={() => void explore()}>数据探查</button>
+                      <button onClick={() => openToolTab('memory')}>记忆与口径</button>
+                      <button onClick={() => showPanel('files')}>展开文件树</button>
+                      {openTabs.length > 0 && (
+                        <>
+                          <button onClick={handleCloseOtherTabs}>关闭其他已保存标签</button>
+                          <button onClick={handleCloseAllTabs}>关闭全部标签</button>
+                        </>
+                      )}
+                    </Dropdown>
+                    {activeIsBihx && canvasPage && overview.document_id && (
+                      <button
+                        className="hs-icon"
+                        title="在独立窗口打开看板"
+                        aria-label="在独立窗口打开看板"
+                        onClick={() => void detachBoard()}
+                      >
+                        <Glyph name="detach" />
+                      </button>
                     )}
-                  </Dropdown>
-                  {activeTabId === 'bi' && canvasPage && overview.document_id && (
                     <button
                       className="hs-icon"
-                      title="在独立窗口打开看板"
-                      aria-label="在独立窗口打开看板"
-                      onClick={() => void detachBoard()}
+                      title={focus ? '退出全屏 · Esc' : activeIsBihx ? '原始看板 · Esc 退出' : '全屏预览'}
+                      onClick={() => setCanvas({ focus: !focus, selected: null, editing: false })}
                     >
-                      <Glyph name="detach" />
+                      <Glyph name={focus ? 'restore' : 'expand'} />
                     </button>
-                  )}
-                  <button
-                    className="hs-icon"
-                    title={focus ? '退出全屏 · Esc' : activeTabId === 'bi' ? '原始看板 · Esc 退出' : '全屏预览'}
-                    onClick={() => setCanvas({ focus: !focus, selected: null, editing: false })}
-                  >
-                    <Glyph name={focus ? 'restore' : 'expand'} />
-                  </button>
-                  <button className="hs-icon" title="关闭预览" onClick={hidePreview}>
-                    <IconClose size={18} />
-                  </button>
+                    <button className="hs-icon" title="关闭工作区" onClick={hidePreview}>
+                      <IconClose size={18} />
+                    </button>
+                  </div>
                 </header>
               )}
-              {!focus && dynamicTabs.length > 0 && (
-                <div className="hs-file-tabs" role="tablist" aria-label="已打开的文件">
-                  <button role="tab" aria-selected={activeTabId === 'bi'} onClick={() => showPreview('bi')}>
-                    {board?.title || '看板'}
-                  </button>
-                  {dynamicTabs.map((t) => (
-                    <div key={t.id} data-selected={activeTabId === t.id}>
-                      <button
-                        role="tab"
-                        aria-selected={activeTabId === t.id}
-                        title={t.path}
-                        onClick={() => showPreview(t.id)}
-                      >
-                        {t.label}
-                        {dirtyFiles[t.path] ? ' •' : ''}
-                      </button>
-                      <button title={`关闭 ${t.label}`} onClick={() => handleCloseDynamicTab(t)}>
-                        <IconClose size={12} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
               <main className="cdx-center-scroll">
-                {activeTabId === 'explore' && (
+                {openTabs.length === 0 && (
+                  <BlankBoard create={newBoard} open={pickBoard} />
+                )}
+
+                {activeTab?.kind === 'explore' && (
                   <div role="tabpanel" aria-label="数据探查">
                     <ExploreWorkbench
                       key={overview.document_id}
@@ -2133,7 +2461,7 @@ export function StudioApp() {
                   </div>
                 )}
 
-                {activeTabId === 'bi' && (
+                {activeIsBihx && (
                   <div role="tabpanel" aria-label="看板预览">
                     {preview && !settingsOpen && <PreviewBridge />}
                     {overview.patch_lock && !focus && (
@@ -2159,15 +2487,13 @@ export function StudioApp() {
                         />
                       </StudioHtml>
                     ) : (
-                      <BlankBoard
-                        create={newBoard}
-                        open={overview.documents.length > 0 ? () => showPanel('boards') : pickBoard}
-                      />
+                      <BlankBoard create={newBoard} open={pickBoard} />
                     )}
                   </div>
                 )}
-                {overview.memory && (
-                  <div role="tabpanel" hidden={activeTabId !== 'memory'} aria-label="记忆与口径">
+
+                {overview.memory && openTabs.some((t) => t.kind === 'memory') && (
+                  <div role="tabpanel" hidden={activeTab?.kind !== 'memory'} aria-label="记忆与口径">
                     <MemoryWorkspace
                       key={overview.project_id}
                       projectId={overview.project_id}
@@ -2181,7 +2507,8 @@ export function StudioApp() {
                   </div>
                 )}
 
-                {dynamicTabs.map((tab) => {
+                {openTabs.map((tab) => {
+                  if (tab.kind === 'bihx' || tab.kind === 'explore' || tab.kind === 'memory' || !tab.path) return null;
                   if (tab.kind !== 'code' && activeTabId !== tab.id) return null;
                   if (tab.kind === 'data') {
                     return (
@@ -2222,7 +2549,7 @@ export function StudioApp() {
                           onDirtyChange={handleDirtyChange}
                           onSaving={trackSave}
                           onSaved={(savedPath) => {
-                            setDynamicTabs((prev) =>
+                            setOpenTabs((prev) =>
                               prev.map((x) => (x.id === tab.id ? { ...x, isNewUnsaved: false, path: savedPath } : x)),
                             );
                             void loadFileTree(overview.project_id);
@@ -2232,6 +2559,7 @@ export function StudioApp() {
                             refreshViews();
                             void loadProjectOverview(overview.project_id, true, false);
                           }}
+                          onReferenceFile={handleReferenceFile}
                         />
                       </Suspense>
                     </div>
@@ -2281,28 +2609,19 @@ export function StudioApp() {
                     fileRoots={fileRoots}
                     fileTree={fileTree}
                     dataDocs={overview.data_docs}
-                    activeFilePath={activeFile?.path || null}
+                    activeFilePath={activeFilePath}
                     onRefreshTree={() => {
                       void loadFileTree(selectedProjectId);
                       void loadProjectOverview(selectedProjectId);
                     }}
-                    onOpenFile={(node) => {
-                      if (node.path.toLowerCase().endsWith('.bihx')) void openBoard(node.path, true);
-                      else handleOpenFileNode(node);
-                    }}
+                    onOpenFile={handleOpenFileNode}
                     onCreateNewFile={handleCreateNewFile}
                     onCreateNewFolder={handleCreateNewFolder}
                     onAddExtraDir={handleAddExtraDir}
+                    onNewBoard={newBoard}
+                    onOpenBoard={pickBoard}
+                    onReferenceFile={handleReferenceFile}
                     onError={showToast}
-                  />
-                )}
-                {rightPanel === 'boards' && (
-                  <BoardPanel
-                    boards={overview.documents}
-                    current={board}
-                    create={newBoard}
-                    open={pickBoard}
-                    change={changeDocument}
                   />
                 )}
                 {rightPanel === 'data' && (
@@ -2310,7 +2629,7 @@ export function StudioApp() {
                     key={overview.document_id}
                     pid={selectedProjectId}
                     board={board}
-                    openBoards={() => showPanel('boards')}
+                    openBoards={() => showPanel('files')}
                     files={() => showPanel('files')}
                     explore={() => void explore()}
                     onQuery={handleOpenSqlTabWithContent}
@@ -2398,7 +2717,7 @@ export function StudioApp() {
                       setAgentDraftPrompt(prompt);
                       if (overlayTools) updateUiState({ right_open: false });
                       requestAnimationFrame(() =>
-                        document.querySelector<HTMLTextAreaElement>('.cdx-composer-input')?.focus(),
+                        document.querySelector<HTMLElement>('.bih-md-composer .cm-content, .cdx-composer-input')?.focus(),
                       );
                     }}
                   />
@@ -2427,6 +2746,16 @@ export function StudioApp() {
             } else void bootstrap();
           }}
           opened={(file, inside) => void openBoard(file, inside)}
+          onRemoveProject={
+            overview
+              ? () =>
+                  handleRemoveProject({
+                    id: overview.project_id,
+                    title: overview.state.title || overview.project_id,
+                    folder: overview.folder_path,
+                  })
+              : undefined
+          }
         />
       )}
       {board && externalBoard === board.document_id && selectedProjectId && (
@@ -2448,8 +2777,10 @@ export function StudioApp() {
           onComplete={(result) => {
             if (currentPid.current !== selectedProjectId) return;
             boardDialog(undefined);
-            if (dialog === 'create') void changeDocument(result.document_id);
-            else recordDocument(selectedProjectId, result, true);
+            if (dialog === 'create') {
+              void loadFileTree(selectedProjectId);
+              void changeDocument(result.document_id, true);
+            } else recordDocument(selectedProjectId, result, true);
           }}
         />
       )}

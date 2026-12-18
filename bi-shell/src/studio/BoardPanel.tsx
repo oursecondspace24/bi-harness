@@ -33,7 +33,7 @@ export function BoardPanel({ boards, current, create, open, change }: BoardActio
           return (
             <div key={d.document_id} className="hs-line hs-board-row" data-selected={selected}>
               <button
-                title={d.path || '草稿'}
+                title={d.path || d.title}
                 className="hs-row-main"
                 onClick={() => change(d.document_id)}
                 aria-pressed={selected}
@@ -43,7 +43,7 @@ export function BoardPanel({ boards, current, create, open, change }: BoardActio
                   {d.title}
                   {d.dirty ? ' •' : ''}
                   <small>
-                    {d.path?.split(/[/\\]/).pop() || '本地草稿'} · {d.datasets.length} 个数据集
+                    {d.path?.split(/[/\\]/).pop() || `${d.title}.bihx`} · {d.datasets.length} 个数据集
                   </small>
                 </span>
               </button>
@@ -66,14 +66,14 @@ export function BlankBoard({ create, open }: Pick<BoardActions, 'create' | 'open
   return (
     <div className="hs-blank">
       <IconLayoutGrid size={27} />
-      <h3>没有绑定看板</h3>
-      <p>创建空白看板，或打开已有的 .bihx 文件。</p>
+      <h3>未打开文件或看板</h3>
+      <p>在右侧文件树点击 .bihx / Markdown / SQL / CSV 文件，或新建一个 .bihx 看板。</p>
       <div>
         <button className="cdx-btn cdx-btn-dark" onClick={create}>
           新建看板
         </button>
         <button className="cdx-btn" onClick={open}>
-          打开看板…
+          打开 .bihx…
         </button>
       </div>
     </div>

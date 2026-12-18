@@ -121,41 +121,186 @@ html[data-ui-theme='dark'] .cdx-goal-row.done > span {
   color: var(--ui-fg);
 }
 .bih-composer .cdx-composer-input {
-  field-sizing: content;
   min-height: 58px;
-  max-height: min(28vh, 220px);
+  max-height: min(30vh, 230px);
   overflow: auto;
 }
-.bih-command-tokens {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  padding: 6px 10px 0;
+/* Live Preview CodeMirror 6 Rich Markdown Composer */
+.bih-md-composer {
+  padding: 2px 4px;
+  cursor: text;
 }
-.bih-command-token {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 22px;
-  padding: 2px 7px;
-  color: var(--ui-primary);
-  background: color-mix(in srgb, var(--ui-primary) 9%, var(--ui-bg));
-  border: 1px solid color-mix(in srgb, var(--ui-primary) 24%, var(--ui-border));
-  border-radius: 7px;
-  cursor: pointer;
+.bih-md-composer .cm-editor {
+  background: transparent;
+  color: var(--ui-fg);
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  outline: none;
 }
-.bih-command-token small {
+.bih-md-composer .cm-editor.cm-focused,
+.bih-md-composer .cm-editor:focus,
+.bih-md-composer .cm-editor:focus-visible,
+.bih-md-composer .cm-content:focus,
+.bih-md-composer .cm-content:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+}
+.bih-md-composer .cm-scroller {
+  font-family: inherit;
+  line-height: inherit;
+  overflow: visible;
+}
+.bih-md-composer .cm-content {
+  min-height: 54px;
+  padding: 2px 0;
+  outline: none;
+  caret-color: var(--ui-primary);
+}
+.bih-md-composer .cm-line {
+  padding: 0 1px;
+}
+.bih-md-composer .cm-placeholder {
   color: var(--ui-muted);
-  font-size: 10px;
+  opacity: 0.78;
 }
-.bih-command-token code {
-  color: inherit;
-  font-size: 11px;
+/* Live Preview Markdown Typography */
+.bih-md-composer .cm-md-h1 {
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+.bih-md-composer .cm-md-h2 {
+  font-size: 15.5px;
+  font-weight: 700;
+  line-height: 1.45;
+}
+.bih-md-composer .cm-md-h3 {
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.45;
+}
+.bih-md-composer .cm-md-bold {
+  font-weight: 700;
+}
+.bih-md-composer .cm-md-italic {
+  font-style: italic;
+}
+.bih-md-composer .cm-md-strike {
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+.bih-md-composer .cm-md-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  background: color-mix(in srgb, var(--ui-fg) 7%, transparent);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.bih-md-composer .cm-md-codeblock {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  background: color-mix(in srgb, var(--ui-fg) 5%, transparent);
+  padding-left: 8px;
+  border-radius: 3px;
+}
+.bih-md-composer .cm-md-quote {
+  border-left: 3px solid color-mix(in srgb, var(--ui-primary) 50%, var(--ui-border));
+  padding-left: 10px;
+  color: var(--ui-muted);
+}
+.bih-md-composer .cm-md-listmark {
+  color: var(--ui-primary);
   font-weight: 600;
 }
-.bih-command-token:hover {
-  background: color-mix(in srgb, var(--ui-primary) 15%, var(--ui-bg));
+.bih-md-composer .cm-md-link {
+  color: var(--ui-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+/* In-flow /command, @file, and @card special pill tokens (stay in exact document flow) */
+.bih-md-composer .cm-tok-slash {
+  display: inline;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ui-primary);
+  background: color-mix(in srgb, var(--ui-primary) 12%, var(--ui-bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ui-primary) 28%, var(--ui-border));
+}
+.bih-md-composer .cm-tok-file,
+.bih-md-composer .cm-tok-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: baseline;
+  padding: 0 6px;
+  margin: 0 1px;
+  height: 21px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 20px;
+  user-select: none;
+}
+.bih-md-composer .cm-tok-file {
+  color: #1d4ed8;
+  background: color-mix(in srgb, #2563eb 11%, var(--ui-bg));
+  border: 1px solid color-mix(in srgb, #2563eb 28%, var(--ui-border));
+}
+html[data-ui-theme='dark'] .bih-md-composer .cm-tok-file {
+  color: #93c5fd;
+  background: rgba(37, 99, 235, 0.22);
+  border-color: rgba(147, 197, 253, 0.35);
+}
+.bih-md-composer .cm-tok-card {
+  color: #047857;
+  background: color-mix(in srgb, #10b981 12%, var(--ui-bg));
+  border: 1px solid color-mix(in srgb, #10b981 30%, var(--ui-border));
+}
+html[data-ui-theme='dark'] .bih-md-composer .cm-tok-card {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(110, 231, 183, 0.35);
+}
+.bih-md-composer .cm-tok-prefix {
+  opacity: 0.72;
+  font-weight: 700;
+}
+.bih-md-composer .cm-tok-label {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bih-md-composer .cm-tok-shot {
+  border: 0;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  color: inherit;
+  border-radius: 4px;
+  padding: 0 5px;
+  height: 16px;
+  font-size: 10.5px;
+  line-height: 16px;
+  cursor: pointer;
+}
+.bih-md-composer .cm-tok-shot:hover {
+  background: color-mix(in srgb, currentColor 22%, transparent);
+}
+.bih-md-composer .cm-tok-x {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.bih-md-composer .cm-tok-x:hover {
+  opacity: 1;
 }
 .bih-composer .cdx-composer-left {
   flex: none;

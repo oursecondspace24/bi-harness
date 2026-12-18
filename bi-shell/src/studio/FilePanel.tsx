@@ -10,6 +10,7 @@ import {
   IconFolderPlus,
   IconGlobe,
   IconImage,
+  IconLayoutGrid,
   IconRefresh,
   IconTable,
 } from '../components/Icons';
@@ -17,7 +18,7 @@ import {
 export interface FileTreeNode {
   name: string;
   path: string;
-  kind: 'dir' | 'data' | 'sql' | 'python' | 'markdown' | 'json' | 'image' | 'db' | 'html' | 'other';
+  kind: 'dir' | 'bihx' | 'data' | 'sql' | 'python' | 'markdown' | 'json' | 'image' | 'db' | 'html' | 'other';
   ext?: string;
   size?: number;
   children?: FileTreeNode[];
@@ -69,9 +70,15 @@ interface FilePanelProps {
   onCreateNewFile: (relPath: string) => Promise<void> | void;
   onCreateNewFolder: (relPath: string) => Promise<void> | void;
   onAddExtraDir: (dirPath: string) => Promise<void> | void;
+  onNewBoard?: () => void;
+  onOpenBoard?: () => void;
+  onReferenceFile?: (path: string) => void;
 }
 
-function renderFileIcon(kind: string) {
+function renderFileIcon(kind: string, name?: string) {
+  if (kind === 'bihx' || name?.toLowerCase().endsWith('.bihx')) {
+    return <IconLayoutGrid size={14} />;
+  }
   switch (kind) {
     case 'dir':
       return <IconFolder size={14} />;
@@ -114,6 +121,9 @@ export function FilePanel({
   onCreateNewFile,
   onCreateNewFolder,
   onAddExtraDir,
+  onNewBoard,
+  onOpenBoard,
+  onReferenceFile,
   onError,
 }: FilePanelProps) {
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
@@ -253,19 +263,35 @@ export function FilePanel({
       );
     }
     const isActive = activeFilePath === node.path;
+    const isBihx = node.kind === 'bihx' || node.name.toLowerCase().endsWith('.bihx');
     return (
-      <button
-        key={node.path}
-        type="button"
-        className={`cdx-tree-row ${isActive ? 'active' : ''}`}
-        style={{ paddingLeft: `${20 + depth * 14}px` }}
-        title={node.path}
-        onClick={() => onOpenFile(node)}
-      >
-        <span className="cdx-tree-icon">{renderFileIcon(node.kind)}</span>
-        <span className="cdx-tree-name">{node.name}</span>
-        <span className="cdx-tree-size tabular">{formatBytes(node.size)}</span>
-      </button>
+      <div key={node.path} className={`cdx-tree-item ${isActive ? 'active' : ''}`}>
+        <button
+          type="button"
+          className={`cdx-tree-row ${isActive ? 'active' : ''} ${isBihx ? 'is-bihx' : ''}`}
+          style={{ paddingLeft: `${20 + depth * 14}px` }}
+          title={node.path}
+          onClick={() => onOpenFile(node)}
+        >
+          <span className="cdx-tree-icon">{renderFileIcon(node.kind, node.name)}</span>
+          <span className="cdx-tree-name">{node.name}</span>
+          <span className="cdx-tree-size tabular">{formatBytes(node.size)}</span>
+        </button>
+        {onReferenceFile && (
+          <button
+            type="button"
+            className="cdx-tree-ref-btn"
+            title={`在对话中引用 @${node.path}`}
+            aria-label={`引用 ${node.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onReferenceFile(node.path);
+            }}
+          >
+            @
+          </button>
+        )}
+      </div>
     );
   };
 
@@ -371,6 +397,16 @@ export function FilePanel({
         </div>
       )}
       <div className="cdx-side-actions">
+        {onNewBoard && (
+          <button type="button" className="cdx-mini-btn" onClick={onNewBoard} title="新建 .bihx 看板文件">
+            + 新建看板
+          </button>
+        )}
+        {onOpenBoard && (
+          <button type="button" className="cdx-mini-btn" onClick={onOpenBoard} title="打开已有 .bihx 看板">
+            打开 .bihx…
+          </button>
+        )}
         <label className="cdx-mini-btn" style={{ cursor: 'pointer' }}>
           {uploading ? '上传中...' : '上传'}
           <input

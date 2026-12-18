@@ -40,6 +40,15 @@ import type { HtmlSubcardInfo } from '../blocks/HtmlCard';
 import { draftRefs, Message, useMentions } from './AgentExtras';
 import { modes, type Mode, type Session, type HarnessOverview } from './Harness';
 import { path, request, restore, setCanvas, useCanvas } from './canvasStore';
+import {
+  MarkdownComposer,
+  findCardTokens,
+  findSlashTokens,
+  formatFileMention,
+  serializeComposerMessage,
+  upsertCardMentionInText,
+  type CardMentionInfo,
+} from './MarkdownComposer';
 interface ApprovalRequestView {
   approval_id: string;
   tool_name: string;
@@ -242,6 +251,8 @@ interface StreamingChatPanelProps {
   availableModels: ComposerModel[];
   draftPrompt?: string | null;
   onConsumeDraftPrompt?: () => void;
+  pendingFileRef?: { path: string; seq: number } | null;
+  onConsumeFileRef?: () => void;
   onChangePermissionMode: (mode: Mode) => void;
   onQuickSwitchModel: (modelId: string) => void;
   onOpenLlmSettings: () => void;
@@ -305,6 +316,8 @@ export function StreamingChatPanel({
   availableModels,
   draftPrompt,
   onConsumeDraftPrompt,
+  pendingFileRef,
+  onConsumeFileRef,
   onChangePermissionMode,
   onQuickSwitchModel,
   onOpenLlmSettings,
@@ -365,15 +378,24 @@ export function StreamingChatPanel({
   const requestSession = session && { ...session, effort: effectiveEffort(selectedModel, session.effort) };
   const live = useRef({ session: requestSession, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished });
   live.current = { session: requestSession, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished };
-  const { target, editor, cursor, moveCursor, key, popup, fileRefs, setFileRefs, mentionActive } = useMentions(
-    projectId,
-    input,
-    setInput,
-    draftKey,
-  );
+  const {
+    target,
+    editor,
+    cursor,
+    moveCursor,
+    key,
+    popup,
+    fileRefs,
+    knownFileSet,
+    setFileRefs,
+    insertFileRef,
+    mentionActive,
+  } = useMentions(projectId, input, setInput, draftKey);
   const targetSubcard = useCanvas((s) => (s.target && s.target === target?.id ? s.targetSubcard : null));
   const [capturingRefShot, setCapturingRefShot] = useState(false);
   const widgets = useCanvas((state) => state.page?.widgets);
+  const prevSidRef = useRef(sid);
+  const promotingNewSessionRef = useRef(false);
   const alive = useRef(false);
   const ended = useRef<string | null>(null);
   const seq = useRef(0);
@@ -500,7 +522,12 @@ export function StreamingChatPanel({
         'DELETE',
       );
       const { file_refs, message, ...context } = result;
-      const text = [sessionStorage.getItem(draftKey), message || q.message].filter(Boolean).join('\n');
+      const baseMsg = message || q.message;
+      const missingInlineRefs = (file_refs || []).filter((r) => !baseMsg.includes(formatFileMention(r)));
+      const rebuilt = missingInlineRefs.length
+        ? `${missingInlineRefs.map(formatFileMention).join(' ')} ${baseMsg}`
+        : baseMsg;
+      const text = [sessionStorage.getItem(draftKey), rebuilt].filter(Boolean).join('\n');
       const refs = [...new Set([...draftRefs(draftKey), ...(file_refs || [])])];
       sessionStorage.setItem(draftKey, text);
       sessionStorage.setItem(draftKey + ':refs', JSON.stringify(refs));
@@ -591,6 +618,76 @@ export function StreamingChatPanel({
       el.scrollTop = el.scrollHeight;
     }
   }, [chatHistory, liveAssistantText, reasoning, liveTools, choice, goalItems, btwCards]);
+
+  // Sync state smoothly on session switch WITHOUT remounting the panel (zero flicker!)
+  useEffect(() => {
+    if (prevSidRef.current === sid) return;
+    const wasNewPromotion = prevSidRef.current === 'new' && promotingNewSessionRef.current;
+    prevSidRef.current = sid;
+    if (wasNewPromotion) {
+      promotingNewSessionRef.current = false;
+      return;
+    }
+    abortRef.current?.abort();
+    abortRef.current = null;
+    attachedJobIdRef.current = null;
+    clearTimeout(retry.current);
+    ended.current = null;
+    lastJob.current = '';
+    seq.current = 0;
+    streamFailures.current = 0;
+    setStreaming(false);
+    setStarting(false);
+    setPhase(null);
+    setLiveAssistantText('');
+    setLiveTools([]);
+    setReasoning('');
+    setChoice(null);
+    setGoalItems([]);
+    setBtwCards([]);
+    setRemoved([]);
+    setCompactNotice(null);
+    setLiveCanvasBadge(null);
+    setSlashDismissed(false);
+    setSlashIdx(0);
+    setInput(sessionStorage.getItem(draftKey) || '');
+    setWithdrawn(priorContexts(draftKey));
+    setLiveUsage(contextUsage);
+  }, [projectId, sid, draftKey]);
+
+  // Keep inline @[卡片:...] token synchronized with canvasStore right-click card reference
+  const cardInfo: CardMentionInfo | null = useMemo(
+    () => (target ? { widgetId: target.id, title: target.title, subcardTitle: targetSubcard?.title || null } : null),
+    [target, targetSubcard],
+  );
+  const cardSyncKey = cardInfo ? `${cardInfo.widgetId}::${cardInfo.title}::${cardInfo.subcardTitle || ''}` : '';
+  const lastCardSyncKey = useRef('');
+  useEffect(() => {
+    if (lastCardSyncKey.current === cardSyncKey) return;
+    lastCardSyncKey.current = cardSyncKey;
+    const curVal = editor.current?.getValue() ?? input;
+    const sel = editor.current?.getSelection();
+    const { text: next, caret } = upsertCardMentionInText(curVal, cardInfo, sel?.start);
+    if (next !== curVal) {
+      setInput(next);
+      moveCursor(caret);
+      if (cardInfo) {
+        requestAnimationFrame(() => {
+          editor.current?.setSelection(caret, caret);
+          editor.current?.focus();
+        });
+      }
+    }
+  }, [cardSyncKey, cardInfo, editor, input, moveCursor]);
+
+  // Insert file reference requested from right-pane file viewer ("引用到对话")
+  const lastFileRefSeq = useRef<number | null>(null);
+  useEffect(() => {
+    if (!pendingFileRef || pendingFileRef.seq === lastFileRefSeq.current) return;
+    lastFileRefSeq.current = pendingFileRef.seq;
+    insertFileRef(pendingFileRef.path);
+    onConsumeFileRef?.();
+  }, [pendingFileRef, insertFileRef, onConsumeFileRef]);
 
   // Detach cleanly when switching workbenches (NEVER cancels backend job!)
   useEffect(() => {
@@ -919,19 +1016,14 @@ export function StreamingChatPanel({
     () => new Set(slashChoices.map((choice) => choice.cmd.toLowerCase())),
     [slashChoices],
   );
-  const commandTokens = useMemo(() => {
-    const tokens: Array<{ cmd: string; start: number }> = [];
-    const pattern = /(^|[\s([{,，:：;；!?！？。]|\p{Script=Han})(\/[\p{L}\p{N}_.-]+)(?<!\.)(?=$|[\s)\]},!?:;，：；！？。]|\.(?![\p{L}\p{N}_.-]))/gu;
-    for (const match of prose.matchAll(pattern)) {
-      const cmd = match[2].toLowerCase();
-      if (!knownSlashCommands.has(cmd)) continue;
-      const start = match.index! + match[1].length;
-      const prefix = prose.slice(0, start);
-      if (slashInPath(prefix) || (LEADING_ONLY.has(cmd) && prefix.trim())) continue;
-      tokens.push({ cmd: match[2], start });
-    }
-    return tokens;
-  }, [prose, knownSlashCommands]);
+  const commandTokens = useMemo(
+    () =>
+      findSlashTokens(input, knownSlashCommands, LEADING_ONLY).map((t) => ({
+        cmd: t.value,
+        start: t.from,
+      })),
+    [input, knownSlashCommands],
+  );
   const activeSlash = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (slashMenuOpen) activeSlash.current?.scrollIntoView?.({ block: 'nearest' });
@@ -940,36 +1032,16 @@ export function StreamingChatPanel({
     if (!slashRange) return;
     const punctuation = /[)\]},.!?:;，：；！？。]/.test(input.charAt(slashRange.end));
     const insertion = (slashRange.needsSpace ? ' ' : '') + cmd + (punctuation ? '' : ' ');
-    const next = input.slice(0, slashRange.start) + insertion + input.slice(slashRange.end);
     const caret = slashRange.start + insertion.length;
-    setInput(next);
+    if (editor.current) {
+      editor.current.replaceRange(slashRange.start, slashRange.end, insertion, caret);
+    } else {
+      setInput(input.slice(0, slashRange.start) + insertion + input.slice(slashRange.end));
+    }
     moveCursor(caret);
     setSlashIdx(0);
     setSlashDismissed(true);
     editor.current?.focus();
-    requestAnimationFrame(() => {
-      // Don't rewind the caret and cancel a file mention typed immediately after the command.
-      if (editor.current?.value === next) editor.current.setSelectionRange(caret, caret);
-    });
-  }
-
-  function deleteSlashCommandAtCaret(textarea: HTMLTextAreaElement) {
-    const caret = textarea.selectionStart;
-    if (caret !== textarea.selectionEnd) return false;
-    const hasTrailingSpace = input[caret - 1] === ' ';
-    const tokenEnd = hasTrailingSpace ? caret - 1 : caret;
-    const token = commandTokens.find(({ cmd, start }) => start + cmd.length === tokenEnd);
-    if (!token) return false;
-    const { start } = token;
-    const next = input.slice(0, start) + input.slice(caret);
-    setInput(next);
-    moveCursor(start);
-    setSlashDismissed(false);
-    requestAnimationFrame(() => {
-      textarea.focus();
-      if (textarea.value === next) textarea.setSelectionRange(start, start);
-    });
-    return true;
   }
 
   const handleUploadImageFile = async (file: File) => {
@@ -989,7 +1061,7 @@ export function StreamingChatPanel({
     }
   };
 
-  const handlePasteImage = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+  const handlePasteImage = async (e: React.ClipboardEvent<HTMLElement>) => {
     const items = Array.from(e.clipboardData?.items || []);
     const imgItem = items.find((i) => i.type.startsWith('image/'));
     if (!imgItem) return;
@@ -1064,7 +1136,8 @@ export function StreamingChatPanel({
 
   const waitingForSettings = useRef(false);
   const handleSend = async (requestedMode: SendMode = sendMode) => {
-    const text = input.trim();
+    const rawTrimmed = input.trim();
+    const text = serializeComposerMessage(rawTrimmed);
     if (!text || starting || waitingForSettings.current) return;
     const lowerCmd = text.toLowerCase();
     if (!['/models', '/skills', '/tasks'].includes(lowerCmd) && requireModel()) return;
@@ -1162,21 +1235,27 @@ export function StreamingChatPanel({
         waitingForSettings.current = false;
       }
     }
-    const activeSubcard = target && useCanvas.getState().target === target.id ? useCanvas.getState().targetSubcard : null;
+    const hasInlineCard = findCardTokens(rawTrimmed).length > 0;
+    const activeTarget = hasInlineCard ? target : undefined;
+    const activeSubcard =
+      activeTarget && useCanvas.getState().target === activeTarget.id ? useCanvas.getState().targetSubcard : null;
     const context = {
       message: text,
       permission_mode: latest.permissionMode,
       file_refs: fileRefs,
-      target_widget_id: target?.id,
+      target_widget_id: activeTarget?.id,
       ...(activeSubcard ? { target_subcard: activeSubcard } : {}),
-      revision: target ? useCanvas.getState().revisions[target.id] : undefined,
+      revision: activeTarget ? useCanvas.getState().revisions[activeTarget.id] : undefined,
       effort: latest.session?.effort,
     };
     const clearSent = () => {
       if (withdrawn.length) clearWithdrawal();
-      setInput((prev) => (prev.trim() === text ? '' : prev));
+      setInput((prev) => (prev.trim() === rawTrimmed ? '' : prev));
       setFileRefs((prev) => prev.filter((item) => !fileRefs.includes(item)));
-      if (target && useCanvas.getState().target === target.id) setCanvas({ target: null, targetSubcard: null });
+      if (activeTarget && useCanvas.getState().target === activeTarget.id) {
+        lastCardSyncKey.current = '';
+        setCanvas({ target: null, targetSubcard: null });
+      }
     };
     if (streaming && !starting) {
       if (requestedMode === 'steer' && attachedImageIds.length) {
@@ -1234,8 +1313,12 @@ export function StreamingChatPanel({
     const imgIds = [...attachedImageIds];
 
     try {
+      if (sid === 'new') promotingNewSessionRef.current = true;
       const actualSid = sid === 'new' && latest.onFirstSend ? await latest.onFirstSend() : sid;
-      if (!actualSid || actualSid === 'new') throw Error('未能创建会话，请重试。');
+      if (!actualSid || actualSid === 'new') {
+        promotingNewSessionRef.current = false;
+        throw Error('未能创建会话，请重试。');
+      }
       if (!alive.current) return;
       const resp = await apiFetch(`${path(projectId, latest.documentId)}/agent/start`, {
         method: 'POST',
@@ -1649,127 +1732,62 @@ export function StreamingChatPanel({
             />
           ) : (
             <>
-              {!!fileRefs.length && (
-                <div className="bih-ref-chips">
-                  {fileRefs.map((ref) => (
-                    <button
-                      type="button"
-                      title={ref}
-                      aria-label={'移除引用 ' + ref}
-                      className="mention-tag"
-                      key={ref}
-                      onClick={() => {
-                        setFileRefs((prev) => prev.filter((r) => r !== ref));
-                        editor.current?.focus();
-                      }}
-                    >
-                      <IconFile />
-                      <span>{ref}</span>
-                      <IconClose size={12} />
-                    </button>
-                  ))}
-                </div>
-              )}
-              {!!commandTokens.length && (
-                <div className="bih-command-tokens" aria-label="已识别的快捷指令">
-                  {commandTokens.map(({ cmd, start }) => (
-                    <button
-                      type="button"
-                      className="bih-command-token"
-                      key={`${start}:${cmd}`}
-                      title={`已插入快捷指令 ${cmd}；将光标放在其后并按 Backspace 可整段删除`}
-                      onClick={() => {
-                        const end = start + cmd.length;
-                        const nextEnd = input[end] === ' ' ? end + 1 : end;
-                        setInput(input.slice(0, start) + input.slice(nextEnd));
-                        moveCursor(start);
-                        editor.current?.focus();
-                      }}
-                    >
-                      <small>指令</small>
-                      <code>{cmd}</code>
-                      <IconClose size={12} />
-                    </button>
-                  ))}
-                </div>
-              )}
-              {target && (
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="mention-tag"
-                    onClick={() => setCanvas({ target: null, targetSubcard: null })}
-                    title="解除引用"
-                  >
-                    @ {target.title}
-                    {targetSubcard ? ` › ${targetSubcard.title}` : ''}　×
-                  </button>
-                  <button
-                    type="button"
-                    className="mention-tag"
-                    disabled={capturingRefShot}
-                    title={
-                      targetSubcard
-                        ? `截取子卡片「${targetSubcard.title}」的 PNG 附图`
-                        : `截取卡片「${target.title}」的 PNG 附图`
-                    }
-                    onClick={() => {
-                      if (capturingRefShot) return;
-                      setCapturingRefShot(true);
-                      void attachCardScreenshot(target, targetSubcard).finally(() => setCapturingRefShot(false));
-                    }}
-                  >
-                    {capturingRefShot ? '截图中…' : '附带截图'}
-                  </button>
-                </div>
-              )}
-              <textarea
+              <MarkdownComposer
                 ref={editor}
-                onSelect={(e) => moveCursor(e.currentTarget.selectionStart)}
-                className="cdx-composer-input"
-                rows={2}
-                placeholder="和BI Harness一起工作"
                 value={input}
-                onChange={(e) => {
-                  moveCursor(e.target.selectionStart);
-                  setInput(e.target.value);
+                placeholder="和BI Harness一起工作"
+                ariaLabel="和BI Harness一起工作"
+                darkTheme={document.documentElement.dataset.uiTheme === 'dark'}
+                knownCommands={knownSlashCommands}
+                leadingOnlyCommands={LEADING_ONLY}
+                knownFiles={knownFileSet}
+                card={cardInfo}
+                capturingShot={capturingRefShot}
+                onChange={(nextVal, nextCursor) => {
+                  moveCursor(nextCursor);
+                  setInput(nextVal);
                   setSlashDismissed(false);
-                  if (!e.target.value && withdrawn.length) clearWithdrawal();
+                  if (!nextVal && withdrawn.length) clearWithdrawal();
                   setSlashIdx(0);
                 }}
-                onPaste={(e) => void handlePasteImage(e)}
+                onCursorChange={(pos) => moveCursor(pos)}
+                onPasteImage={(e) => void handlePasteImage(e)}
+                onCaptureShot={() => {
+                  if (!target || capturingRefShot) return;
+                  setCapturingRefShot(true);
+                  void attachCardScreenshot(target, targetSubcard).finally(() => setCapturingRefShot(false));
+                }}
+                onRemoveCard={() => {
+                  lastCardSyncKey.current = '';
+                  setCanvas({ target: null, targetSubcard: null });
+                }}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229 || key(e)) return;
-                  if (e.key === 'Backspace' && deleteSlashCommandAtCaret(e.currentTarget)) {
-                    e.preventDefault();
-                    return;
-                  }
+                  if (e.isComposing || e.keyCode === 229) return false;
+                  if (key(e)) return true;
                   if (slashMenuOpen) {
                     if (e.key === 'ArrowDown') {
-                      e.preventDefault();
                       setSlashIdx((i) => (i + 1) % slashSuggestions.length);
-                      return;
+                      return true;
                     }
                     if (e.key === 'ArrowUp') {
-                      e.preventDefault();
                       setSlashIdx((i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length);
-                      return;
+                      return true;
                     }
                     if (
                       e.key === 'Tab' ||
                       (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.altKey && !e.ctrlKey)
                     ) {
-                      e.preventDefault();
                       chooseSlashCommand((slashSuggestions[slashIdx] || slashSuggestions[0]).cmd);
-                      return;
+                      return true;
                     }
                   }
                   if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
                     const modified = e.metaKey || e.altKey || e.ctrlKey;
                     const mode = modified && streaming ? (sendMode === 'steer' ? 'queue' : 'steer') : sendMode;
                     void handleSend(mode);
+                    return true;
                   }
+                  return false;
                 }}
               />
 
@@ -1788,14 +1806,18 @@ export function StreamingChatPanel({
                     <button
                       type="button"
                       onClick={() => {
-                        const inputEl = editor.current;
-                        const at = inputEl?.selectionStart ?? input.length;
-                        const prefix = at && !/\s/.test(input[at - 1]) ? ' @' : '@';
+                        const sel = editor.current?.getSelection();
+                        const cur = editor.current?.getValue() ?? input;
+                        const at = sel?.start ?? cur.length;
+                        const prefix = at && !/\s/.test(cur[at - 1]) ? ' @' : '@';
                         const pos = at + prefix.length;
-                        setInput(input.slice(0, at) + prefix + input.slice(inputEl?.selectionEnd ?? at));
+                        if (editor.current) {
+                          editor.current.replaceRange(at, sel?.end ?? at, prefix, pos);
+                        } else {
+                          setInput(cur.slice(0, at) + prefix + cur.slice(sel?.end ?? at));
+                        }
                         moveCursor(pos);
-                        inputEl?.focus();
-                        requestAnimationFrame(() => inputEl?.setSelectionRange(pos, pos));
+                        editor.current?.focus();
                       }}
                     >
                       <IconFile />
@@ -1864,7 +1886,7 @@ export function StreamingChatPanel({
                       </>
                     }
                   >
-                    <small className="bih-perm-section">本次会话 · 当前来自{sourceLabel || '全局'}</small>
+                    <small className="bih-perm-section">审批规则（自动记住） · 当前来自{sourceLabel || '全局'}</small>
                     {modes.map(([k, name]) => (
                       <button type="button" key={k} onClick={() => onChangePermissionMode(k as Mode)}>
                         <div className="bih-perm-copy">
