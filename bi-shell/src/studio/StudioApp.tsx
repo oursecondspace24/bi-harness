@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Button, Checkbox } from '@crackrammer/prism-design-react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { registerCustomThemes } from '../themes/tokens';
 import type {
   AgentJobSummary,
@@ -29,11 +30,7 @@ import {
   type Session,
   type HarnessOverview,
 } from './Harness';
-import { StudioHtml } from './StudioHtml';
-import { ExternalDataDialog } from './ExternalDataDialog';
-import { StudioCanvas } from './StudioCanvas';
 import { PreviewBridge } from './PreviewBridge';
-import { WidgetInspector } from './WidgetInspector';
 import {
   checkDisk,
   initCanvas,
@@ -77,7 +74,6 @@ import {
 } from '../components/Icons';
 import { CatalogSidePanel } from './CatalogSidePanel';
 import { DataFilePreviewTab } from './DataFilePreviewTab';
-import { ExploreWorkbench } from './ExploreWorkbench';
 import { FolderPickerModal } from './FolderPickerModal';
 import {
   FilePanel,
@@ -86,29 +82,36 @@ import {
   type FileTreeNode,
   type RecentWorkspaceEntry,
 } from './FilePanel';
-import { MemoryWorkspace } from './MemoryWorkspace';
 import { NativeDialog } from './NativeDialog';
+import { LocalPreview } from './LocalPreview';
+import { MemoryWorkspace } from './MemoryWorkspace';
 import { SmartFilePreviewTab } from './SmartFilePreviewTab';
+import { focusMarkdownComposer } from './MarkdownComposer';
 import { StreamingChatPanel, type ChatMsg } from './StreamingChatPanel';
-import { UnifiedSettingsModal } from './UnifiedSettingsModal';
 
 import { ContextBar, Glyph, ProjectNav, type NavProject } from './ProjectNav';
 import { ProjectDialogs, type ProjectAction } from './ProjectDialogs';
-import { DataPanel, BlankBoard } from './BoardPanel';
-import { Dropdown, Select, Checkbox, Toast } from '../components/ui';
+import { BoardPanel, DataPanel, BlankBoard } from './BoardPanel';
+import { Dropdown, Select, Toast } from '../components/ui';
 import './shell.css';
 
+const BoardPreview = lazy(() => import('./BoardPreview'));
+const WidgetInspector = lazy(() => import('./WidgetInspector').then((m) => ({ default: m.WidgetInspector })));
+const ExploreWorkbench = lazy(() => import('./ExploreWorkbench').then((m) => ({ default: m.ExploreWorkbench })));
+const UnifiedSettingsModal = lazy(() => import('./UnifiedSettingsModal').then((m) => ({ default: m.UnifiedSettingsModal })));
+const ExternalDataDialog = lazy(() => import('./ExternalDataDialog').then((m) => ({ default: m.ExternalDataDialog })));
 const CodeEditorTab = lazy(() => import('./CodeEditorTab').then((m) => ({ default: m.CodeEditorTab })));
 
 interface WorkbenchTab {
   id: string;
-  kind: 'bihx' | 'code' | 'data' | 'db' | 'html' | 'explore' | 'memory';
+  kind: 'bihx' | 'code' | 'data' | 'db' | 'html' | 'preview' | 'explore' | 'memory';
   path?: string;
   documentId?: string;
   label: string;
   draftContent?: string;
   isNewUnsaved?: boolean;
   filePreview?: boolean;
+  size?: number;
 }
 
 interface ComposerPrefs {
@@ -551,6 +554,7 @@ export function StudioApp() {
       if (!enter && currentPid.current !== projectId) return;
       // Background refreshes still read the visible document until navigation commits.
       // A late response must not overwrite a newer explicit selection (or vice versa).
+      const previousOverviewSeq = overviewSeq.current;
       const seq = select ? ++selectionSeq.current : ++overviewSeq.current;
       const docSeq = documentsSeq.current;
       const session = select?.session ?? (enter ? 'new' : sid.current);
@@ -565,6 +569,7 @@ export function StudioApp() {
       )
         return;
       const navigating = enter || !!select?.session;
+      const refreshAfterSelection = select && !navigating && previousOverviewSeq !== overviewSeq.current;
       if (enter || select) overviewSeq.current++;
       // Sync latest persisted global defaults when backend reports them.
       if (data.default_planner || data.default_effort) {
@@ -698,6 +703,11 @@ export function StudioApp() {
               showToast(String(e)),
             ),
         );
+      }
+      // A document selection invalidates reads of the previous board. Replay a
+      // concurrent refresh on the selected board so we don't lose queue updates.
+      if (refreshAfterSelection) {
+        void loadProjectOverview(projectId, true, false, nav).catch((e) => showToast(String(e)));
       }
       return data;
     },
@@ -1006,7 +1016,7 @@ export function StudioApp() {
     },
     [selectedProjectId, board, documentAction, dialog, readDocuments, recordDocument, showToast, trackSave],
   );
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (focus || settingsOpen || !uiState.preview_open || !activeIsBihx || !board) return;
     const save = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 's') return;
@@ -1063,7 +1073,7 @@ export function StudioApp() {
           o?.project_id === pid
             ? {
                 ...o,
-                ...(value.permission_mode
+                ...(o.session.session_id === s && value.permission_mode
                   ? { permission: value.permission_mode, permission_source: 'session' }
                   : {}),
                 session: o.session.session_id === s ? value : o.session,
@@ -1093,7 +1103,7 @@ export function StudioApp() {
       showToast(String(e));
     }
   };
-  const firstSend = async () => {
+  const firstSend = async (promote: (sid: string) => void) => {
     const pid = currentPid.current,
       nav = switching.current;
     if (!pid || sid.current !== 'new') throw Error('当前会话已切换');
@@ -1118,6 +1128,7 @@ export function StudioApp() {
     if (nav !== switching.current || pid !== currentPid.current || sid.current !== 'new') throw Error('当前会话已切换');
     overviewSeq.current++;
     selectionSeq.current++;
+    promote(session.session_id);
     sid.current = session.session_id;
     draftSession.current = {};
     setOverview((o) =>
@@ -1497,13 +1508,14 @@ export function StudioApp() {
       void openBoard(node.path, true);
       return;
     }
-    let tabKind: 'data' | 'code' | 'db' | 'html' = 'code';
+    let tabKind: WorkbenchTab['kind'] = 'code';
     if (node.kind === 'data') tabKind = 'data';
-    else if (node.kind === 'db' || ext === '.duckdb' || ext === '.db' || ext === '.sqlite') tabKind = 'db';
+    else if (node.kind === 'image' || /\.(png|jpe?g|webp|gif|svg|pdf)$/i.test(node.name)) tabKind = 'preview';
+    else if (node.kind === 'db' || ext === '.duckdb' || ext === '.db' || ext === '.sqlite' || ext === '.sqlite3') tabKind = 'db';
     else if (node.kind === 'html' || ext === '.html' || ext === '.htm') tabKind = 'html';
 
     const tabId = `${tabKind}:${node.path}`;
-    upsertWorkbenchTab({ id: tabId, kind: tabKind, path: node.path, label: node.name }, true, true);
+    upsertWorkbenchTab({ id: tabId, kind: tabKind, path: node.path, label: node.name, size: node.size }, true, true);
   };
 
   const handleCreateNewFile = async (relPath: string) => {
@@ -1512,7 +1524,7 @@ export function StudioApp() {
     const ext = clean.split('.').pop()?.toLowerCase() || '';
     const starter =
       ext === 'sql'
-        ? '-- 使用 DuckDB 查询当前看板或本地文件（Ctrl/⌘ + Enter 运行，Ctrl/⌘ + S 保存）\nSHOW TABLES;\n'
+        ? '-- 使用 DuckDB 查询当前看板或本地文件（Ctrl/⌘ + Enter 运行，Ctrl/⌘ + S 保存）\nSELECT table_name FROM information_schema.tables ORDER BY table_name;\n'
         : ext === 'py'
           ? '# 在当前项目执行 Python（Ctrl/⌘ + Enter 运行，支持 bih_show 和 matplotlib）\nimport duckdb\nprint("DB:", BIH_DB_PATH)\n'
           : '';
@@ -1559,14 +1571,14 @@ export function StudioApp() {
   };
 
   const handleOpenSqlTabWithContent = (sql: string, suggestedName: string, filePreview = false) => {
-    const filePath = `scripts/${suggestedName}`;
-    const tabId = `code:${filePath}`;
-    if (openTabs.some((t) => t.id === tabId)) {
-      showPreview(tabId);
-      return;
-    }
+    const base = suggestedName.replace(/\.sql$/i,'');
+    let label = suggestedName;
+    let suffix = 2;
+    while (openTabs.some(t => t.path === 'scripts/' + label)) label = base + '_' + suffix++ + '.sql';
+    const filePath = 'scripts/' + label;
+    const tabId = 'code:' + filePath;
     upsertWorkbenchTab(
-      { id: tabId, kind: 'code', path: filePath, label: suggestedName, draftContent: sql, isNewUnsaved: true, filePreview },
+      { id: tabId, kind: 'code', path: filePath, label, draftContent: sql, isNewUnsaved: true, filePreview },
       true,
       true,
     );
@@ -1703,9 +1715,7 @@ export function StudioApp() {
   const reference = (w: WidgetSpec) => {
     setCanvas({ target: w.id, targetSubcard: null, selected: w.id, focus: false });
     if (window.innerWidth < 810) updateUiState({ preview_open: false, right_open: false });
-    requestAnimationFrame(() =>
-      document.querySelector<HTMLElement>('.bih-md-composer .cm-content, .cdx-composer-input')?.focus(),
-    );
+    focusMarkdownComposer();
   };
   const openMaterializeWizard = () => {
     if (!overview) return;
@@ -1921,9 +1931,7 @@ export function StudioApp() {
   const newBoard = () => boardDialog('create');
   const pickBoard = () => void openBoard(undefined, true);
   const rightPanel =
-    uiState.right_panel === 'agent' || uiState.right_panel === 'patch' || uiState.right_panel === 'boards'
-      ? 'files'
-      : uiState.right_panel;
+    uiState.right_panel === 'agent' || uiState.right_panel === 'patch' ? 'files' : uiState.right_panel;
   const showPanel = (right_panel: UIStateConfig['right_panel']) => {
     setShowNav(false);
     setCanvas({ focus: false });
@@ -1981,6 +1989,7 @@ export function StudioApp() {
   };
   const tools = [
     ['files', '文件', IconFolder],
+    ['boards', '项目看板', IconLayoutGrid],
     ['data', '数据与视图', IconDatabase],
     ['properties', '组件属性', IconSettings],
     ['catalog', '组件库', IconLayers],
@@ -2066,6 +2075,12 @@ export function StudioApp() {
             edit={patchSession}
             onError={showToast}
             onSettings={settings}
+            visible={left}
+            activePanel={right ? rightPanel : undefined}
+            onPanel={(key) => {
+              if (right && rightPanel === key) updateUiState({ right_open: false });
+              else showPanel(key);
+            }}
             onClose={toggleNav}
           />
         </aside>
@@ -2079,12 +2094,12 @@ export function StudioApp() {
                 <button className="cdx-btn" onClick={() => void bootstrap()}>
                   重试
                 </button>
-                <button className="cdx-btn" onClick={navActions.onOpenFolder}>
+                <Button preset="secondary" onClick={navActions.onOpenFolder}>
                   打开文件夹
-                </button>
-                <button className="cdx-btn" onClick={navActions.onManage}>
+                </Button>
+                <Button preset="secondary" onClick={navActions.onManage}>
                   更改默认项目
-                </button>
+                </Button>
               </div>
             ) : !opening ? (
               <div className="hs-blank">
@@ -2092,12 +2107,12 @@ export function StudioApp() {
                 <h3>尚未打开项目</h3>
                 <p>选择一个本地项目文件夹，或新建项目开始分析与制作看板。</p>
                 <div>
-                  <button className="cdx-btn cdx-btn-dark" onClick={navActions.onOpenFolder}>
+                  <Button preset="primary" onClick={navActions.onOpenFolder}>
                     打开文件夹
-                  </button>
-                  <button className="cdx-btn" onClick={navActions.onNewProject}>
+                  </Button>
+                  <Button preset="secondary" onClick={navActions.onNewProject}>
                     新建项目
-                  </button>
+                  </Button>
                 </div>
               </div>
             ) : null}
@@ -2111,6 +2126,9 @@ export function StudioApp() {
                     <IconPanelLeft size={18} />
                   </button>
                 )}
+                <svg className="hs-chat-symbol" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round">
+                  <path d="M21 11.5a9 9 0 0 1-12.5 8.3L3 21l1.3-5.2A9 9 0 1 1 21 11.5Z" />
+                </svg>
                 <span className="hs-chat-title" title={overview.session.title}>
                   {overview.session.session_id === 'new' ? '新聊天' : overview.session.title}
                 </span>
@@ -2138,20 +2156,24 @@ export function StudioApp() {
                   </Dropdown>
                 )}
                 <button
-                  className="hs-icon"
+                  className="hs-icon hs-tool-toggle"
                   aria-pressed={preview}
+                  aria-label={preview ? '收起预览' : '展开预览'}
                   title={preview ? '收起预览' : '展开预览'}
                   onClick={() => (preview ? hidePreview() : showPreview(activeTabId))}
                 >
-                  <IconLayoutGrid size={18} />
+                  <IconLayoutGrid size={17} />
+                  <span>预览</span>
                 </button>
                 <button
-                  className="hs-icon"
+                  className="hs-icon hs-tool-toggle"
+                  aria-label={right ? '收起资源栏' : '展开资源栏'}
                   title={right ? '收起资源栏' : '展开资源栏'}
                   aria-pressed={right}
                   onClick={() => updateUiState({ right_open: !right })}
                 >
-                  <IconPanelRight size={18} />
+                  <IconPanelRight size={17} />
+                  <span>资源</span>
                 </button>
                 <Dropdown title="更多操作" className="hs-icon" label={<IconMore size={18} />}>
                   <button onClick={newBoard}>
@@ -2161,6 +2183,10 @@ export function StudioApp() {
                   <button onClick={pickBoard}>
                     <IconFolder />
                     打开 .bihx…
+                  </button>
+                  <button onClick={() => showPanel('boards')}>
+                    <IconLayoutGrid />
+                    项目看板
                   </button>
                   <button onClick={() => showPanel('files')}>
                     <IconFolder />
@@ -2438,26 +2464,28 @@ export function StudioApp() {
               )}
               <main className="cdx-center-scroll">
                 {openTabs.length === 0 && (
-                  <BlankBoard create={newBoard} open={pickBoard} />
+                  <BlankBoard create={newBoard} open={pickBoard} files={() => showPanel('files')} />
                 )}
 
                 {activeTab?.kind === 'explore' && (
                   <div role="tabpanel" aria-label="数据探查">
-                    <ExploreWorkbench
-                      key={overview.document_id}
-                      documentId={overview.document_id}
-                      projectId={overview.project_id}
-                      phase={overview.state.phase}
-                      themeId={(canvasPage?.theme || 'exec_brief') as ThemeId}
-                      sources={overview.sources || []}
-                      assets={overview.assets || []}
-                      imageTags={overview.image_tags || {}}
-                      cards={overview.explore_cards || []}
-                      onRefresh={async () => {
-                        await loadProjectOverview(overview.project_id);
-                      }}
-                      onOpenMaterializeWizard={openMaterializeWizard}
-                    />
+                    <Suspense fallback={<div className="st-empty" role="status">正在加载数据探查…</div>}>
+                      <ExploreWorkbench
+                        key={overview.document_id}
+                        documentId={overview.document_id}
+                        projectId={overview.project_id}
+                        phase={overview.state.phase}
+                        themeId={(canvasPage?.theme || 'exec_brief') as ThemeId}
+                        sources={overview.sources || []}
+                        assets={overview.assets || []}
+                        imageTags={overview.image_tags || {}}
+                        cards={overview.explore_cards || []}
+                        onRefresh={async () => {
+                          await loadProjectOverview(overview.project_id);
+                        }}
+                        onOpenMaterializeWizard={openMaterializeWizard}
+                      />
+                    </Suspense>
                   </div>
                 )}
 
@@ -2468,15 +2496,16 @@ export function StudioApp() {
                       <div className="st-lock">
                         旧版编辑锁 · {overview.patch_lock.target_widget_id}
                         {!runningGlobalJobs.some((j) => j.project_id === selectedProjectId) && (
-                          <button className="cdx-btn" onClick={() => void handleReleasePatch()}>
+                          <Button preset="secondary" onClick={() => void handleReleasePatch()}>
                             解除旧版编辑锁
-                          </button>
+                          </Button>
                         )}
                       </div>
                     )}
                     {canvasPage ? (
-                      <StudioHtml visible={preview && !settingsOpen}>
-                        <StudioCanvas
+                      <Suspense fallback={<div className="st-empty" role="status">正在加载看板…</div>}>
+                        <BoardPreview
+                          visible={preview && !settingsOpen}
                           key={overview.document_id}
                           inspect={inspect}
                           reference={reference}
@@ -2485,31 +2514,36 @@ export function StudioApp() {
                           custom={customComponentsMap}
                           lock={overview.patch_lock?.target_widget_id}
                         />
-                      </StudioHtml>
+                      </Suspense>
                     ) : (
-                      <BlankBoard create={newBoard} open={pickBoard} />
+                      <BlankBoard create={newBoard} open={pickBoard} files={() => showPanel('files')} />
                     )}
                   </div>
                 )}
 
                 {overview.memory && openTabs.some((t) => t.kind === 'memory') && (
                   <div role="tabpanel" hidden={activeTab?.kind !== 'memory'} aria-label="记忆与口径">
-                    <MemoryWorkspace
-                      key={overview.project_id}
-                      projectId={overview.project_id}
-                      memory={overview.memory}
-                      onDirtyChange={handleDirtyChange}
-                      onSaving={trackSave}
-                      onRefresh={async () => {
-                        await loadProjectOverview(overview.project_id);
-                      }}
-                    />
+                    <Suspense fallback={<div className="st-empty" role="status">正在加载记忆与口径…</div>}>
+                      <MemoryWorkspace
+                        key={overview.project_id}
+                        projectId={overview.project_id}
+                        memory={overview.memory}
+                        onDirtyChange={handleDirtyChange}
+                        onSaving={trackSave}
+                        onRefresh={async () => {
+                          await loadProjectOverview(overview.project_id);
+                        }}
+                      />
+                    </Suspense>
                   </div>
                 )}
 
                 {openTabs.map((tab) => {
                   if (tab.kind === 'bihx' || tab.kind === 'explore' || tab.kind === 'memory' || !tab.path) return null;
                   if (tab.kind !== 'code' && activeTabId !== tab.id) return null;
+                  if (tab.kind === 'preview') {
+                    return <LocalPreview key={tab.id} projectId={overview.project_id} filePath={tab.path} size={tab.size} />;
+                  }
                   if (tab.kind === 'data') {
                     return (
                       <DataFilePreviewTab
@@ -2591,6 +2625,7 @@ export function StudioApp() {
                       onClick={() => showPanel(key)}
                     >
                       <Icon size={17} />
+                      {rightPanel === key && <span>{label}</span>}
                     </button>
                   ))}
                   <span className="hs-spacer" />
@@ -2624,12 +2659,21 @@ export function StudioApp() {
                     onError={showToast}
                   />
                 )}
+                {rightPanel === 'boards' && (
+                  <BoardPanel
+                    boards={overview.documents}
+                    current={board}
+                    change={(id) => void changeDocument(id)}
+                    create={newBoard}
+                    open={pickBoard}
+                  />
+                )}
                 {rightPanel === 'data' && (
                   <DataPanel
                     key={overview.document_id}
                     pid={selectedProjectId}
                     board={board}
-                    openBoards={() => showPanel('files')}
+                    openBoards={() => showPanel('boards')}
                     files={() => showPanel('files')}
                     explore={() => void explore()}
                     onQuery={handleOpenSqlTabWithContent}
@@ -2637,12 +2681,14 @@ export function StudioApp() {
                   />
                 )}
                 {rightPanel === 'properties' && (
-                  <WidgetInspector
-                    key={overview.document_id}
-                    componentIds={Object.keys(customComponentsMap)}
-                    reference={reference}
-                    relations={overview.relations.map((r) => r.name)}
-                  />
+                  <Suspense fallback={<div className="st-empty" role="status">正在加载属性…</div>}>
+                    <WidgetInspector
+                      key={overview.document_id}
+                      componentIds={Object.keys(customComponentsMap)}
+                      reference={reference}
+                      relations={overview.relations.map((r) => r.name)}
+                    />
+                  </Suspense>
                 )}
                 {uiState.right_panel === 'proposals' && (
                   <div className="cdx-sidepanel-inner">
@@ -2716,9 +2762,7 @@ export function StudioApp() {
                     onAskAgentPrompt={(prompt) => {
                       setAgentDraftPrompt(prompt);
                       if (overlayTools) updateUiState({ right_open: false });
-                      requestAnimationFrame(() =>
-                        document.querySelector<HTMLElement>('.bih-md-composer .cm-content, .cdx-composer-input')?.focus(),
-                      );
+                      focusMarkdownComposer();
                     }}
                   />
                 )}
@@ -2759,12 +2803,14 @@ export function StudioApp() {
         />
       )}
       {board && externalBoard === board.document_id && selectedProjectId && (
-        <ExternalDataDialog
-          pid={selectedProjectId}
-          board={board}
-          close={() => manageData(undefined)}
-          onUpdated={() => void loadProjectOverview(selectedProjectId)}
-        />
+        <Suspense fallback={<div className="st-empty" role="status">正在加载外部数据…</div>}>
+          <ExternalDataDialog
+            pid={selectedProjectId}
+            board={board}
+            close={() => manageData(undefined)}
+            onUpdated={() => void loadProjectOverview(selectedProjectId)}
+          />
+        </Suspense>
       )}
       {dialog && selectedProjectId && (
         <BoardDialog
@@ -2784,24 +2830,28 @@ export function StudioApp() {
           }}
         />
       )}
-      <UnifiedSettingsModal
-        open={settingsOpen}
-        initialSection={settingsSection}
-        projectId={selectedProjectId || undefined}
-        onManageProject={navActions.onManage}
-        layout={uiState}
-        updateLayout={updateUiState}
-        llmStatus={llmStatus}
-        onClose={() => {
-          setSettingsOpen(false);
-          if (selectedProjectId) void loadProjectOverview(selectedProjectId);
-        }}
-        onLlmSaved={(next) => setLlmStatus(next)}
-        onProvidersLoaded={providers}
-        onGlobalSaved={() => {
-          if (selectedProjectId) void loadProjectOverview(selectedProjectId, true, false);
-        }}
-      />
+      {settingsOpen && (
+        <Suspense fallback={<div className="st-empty" role="status">正在加载设置…</div>}>
+          <UnifiedSettingsModal
+            open
+            initialSection={settingsSection}
+            projectId={selectedProjectId || undefined}
+            onManageProject={navActions.onManage}
+            layout={uiState}
+            updateLayout={updateUiState}
+            llmStatus={llmStatus}
+            onClose={() => {
+              setSettingsOpen(false);
+              if (selectedProjectId) void loadProjectOverview(selectedProjectId);
+            }}
+            onLlmSaved={(next) => setLlmStatus(next)}
+            onProvidersLoaded={providers}
+            onGlobalSaved={() => {
+              if (selectedProjectId) void loadProjectOverview(selectedProjectId, true, false);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* BI Stage Materialize & Gate Wizard Modal */}
       <NativeDialog
@@ -2811,26 +2861,26 @@ export function StudioApp() {
         onClose={() => setMaterializeModalOpen(false)}
         footer={
           <>
-            <button type="button" className="cdx-btn" onClick={() => setMaterializeModalOpen(false)}>
+            <Button type="button" preset="secondary" onClick={() => setMaterializeModalOpen(false)}>
               取消
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="cdx-btn"
+              preset="secondary"
               disabled={matBusy || !matRows.some((row) => row.checked)}
               onClick={() => void handleExecuteMaterialize(false)}
             >
               {matBusy ? '正在处理…' : board ? '导入看板' : '仅建表'}
-            </button>
+            </Button>
             {!board && (
-              <button
+              <Button
                 type="button"
-                className="cdx-btn cdx-btn-dark"
+                preset="primary"
                 disabled={matBusy}
                 onClick={() => void handleExecuteMaterialize(true)}
               >
                 {matBusy ? '建表中...' : '物理建表并解锁 BI'}
-              </button>
+              </Button>
             )}
           </>
         }
@@ -2859,6 +2909,7 @@ export function StudioApp() {
                 }}
               >
                 <Checkbox
+                  wrapLabel={false}
                   checked={row.checked}
                   onChange={(e) =>
                     setMatRows((prev) => prev.map((r, i) => (i === idx ? { ...r, checked: e.target.checked } : r)))
@@ -2920,17 +2971,17 @@ export function StudioApp() {
         onClose={() => setExportModalOpen(false)}
         footer={
           <>
-            <button type="button" className="cdx-btn" onClick={() => setExportModalOpen(false)}>
+            <Button type="button" preset="secondary" onClick={() => setExportModalOpen(false)}>
               关闭
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="cdx-btn cdx-btn-dark"
+              preset="primary"
               disabled={exportBusy}
               onClick={() => void handleExport()}
             >
               {exportBusy ? '打包中...' : '立即导出'}
-            </button>
+            </Button>
           </>
         }
       >
@@ -2976,6 +3027,7 @@ export function StudioApp() {
         )}
         <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px' }}>
           <Checkbox
+            wrapLabel={false}
             disabled={exportBusy}
             checked={exportWithLineage}
             onChange={(e) => setExportWithLineage(e.target.checked)}
@@ -3001,6 +3053,7 @@ export function StudioApp() {
                     }}
                   >
                     <Checkbox
+                      wrapLabel={false}
                       disabled={exportBusy}
                       checked={exportAllowPii}
                       onChange={(e) => setExportAllowPii(e.target.checked)}
@@ -3059,8 +3112,8 @@ export function StudioApp() {
                           新标签页预览 ↗
                         </button>
                         {getConnectionSync().isTauri && (
-                          <button
-                            className="cdx-btn"
+                          <Button
+                            preset="secondary"
                             onClick={() =>
                               void request(path(selectedProjectId) + '/files/reveal', 'POST', {
                                 path: relativePath,
@@ -3068,7 +3121,7 @@ export function StudioApp() {
                             }
                           >
                             在文件管理器中显示
-                          </button>
+                          </Button>
                         )}
                       </div>
                     );
@@ -3096,12 +3149,12 @@ export function StudioApp() {
         onClose={() => setGuardDialog(null)}
         footer={
           <>
-            <button type="button" className="cdx-btn" onClick={() => setGuardDialog(null)}>
+            <Button type="button" preset="secondary" onClick={() => setGuardDialog(null)}>
               取消
-            </button>
-            <button type="button" className="cdx-btn cdx-btn-dark" onClick={() => guardDialog?.onConfirm()}>
+            </Button>
+            <Button type="button" preset="primary" onClick={() => guardDialog?.onConfirm()}>
               {guardDialog?.confirmLabel || '确认'}
-            </button>
+            </Button>
           </>
         }
       >

@@ -1,5 +1,6 @@
+import { Checkbox, Radio } from '@crackrammer/prism-design-react';
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { Checkbox, Radio } from '../components/ui';
+
 import './inline-choice.css';
 
 export interface GrillPromptView {
@@ -111,6 +112,7 @@ export function InlineChoice({ prompt, approval, busy, onAnswer, onCancel }: Pro
                     {hint && <small id={`${questionId}-${i}`}>{hint}</small>}
                   </span>
                   <Mark
+                    wrapLabel={false}
                     name={questionId}
                     aria-label={label}
                     aria-describedby={hint ? `${questionId}-${i}` : undefined}

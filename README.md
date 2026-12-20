@@ -15,6 +15,14 @@
 cargo run --manifest-path rust/Cargo.toml --release --bin bih-server -- serve --port 8765
 ```
 
+Studio 使用 [Prism Design 1.1.0 正式归档](https://github.com/CRACKRAMMER/PrismDesign/releases/tag/v1.1.0) 中的 React、网格、Markdown、代码、图片和 PDF 组件。原始包与授权文件保存在 `bi-shell/vendor/prism-design-1.1.0`，构建前由 `npm run design:check` 核验 GitHub 校验清单、组件哈希与锁文件。执行 `npm ci` 即可安装，无需在旁边克隆 PrismDesign。主题入口在 `bi-shell/src/studio/StudioDesign.tsx`，沿用 Studio 已保存的界面偏好。看板和导出模板继续使用独立主题。
+
+PDF 预览保持 PrismDesign 原包不变。通过 npm overrides 统一 PDF.js 版本，Worker 取自同一版本的本地 `pdfjs-dist`，生产构建排除组件自带的旧 Worker。前端依赖需要 Node.js 22.13+ 或 24+。
+
+单独更新导出模板或 DuckDB 依赖时，在 `bi-shell` 目录执行 `npm run build:export`，同时生成 `dist/export/shell.html` 和三份预压缩的离线运行时资源。
+
+本地开发桌面端先运行 `cargo build --locked --manifest-path rust/Cargo.toml --bin bih-server`，再启动 Tauri。开发版优先使用 `rust/target/debug/bih-server`，找不到时使用 release 版本。自定义构建路径可用 `BIH_SERVER_BIN` 指向可执行文件。发行包固定使用随应用提供的 Rust 服务。
+
 如需开发对照旧 Python 后端，也可按原有方式启动：
 
 ```sh
@@ -63,7 +71,7 @@ Agent loop 每轮向模型发送一次请求；一次模型响应可以包含多
 
 ### 会话、撤回与权限
 
-同一项目可有多个并行会话，每个会话内串行执行。会话日志 `sessions/<session_id>/events.jsonl` 只追加事件，SQLite 用作索引。普通项目的运行数据在 `.bih/` 下；旧版 `chat_history.json` 可读入默认会话，原文件保留。
+同一项目可有多个并行会话，每个会话内串行执行。会话日志 `sessions/<session_id>/events.jsonl` 只追加事件。Rust 可以读取旧 Python 事件和新格式的混合日志，旧版 Python 无法回放新格式，切回旧版前请保留项目备份。普通项目的运行数据在 `.bih/` 下；旧版 `chat_history.json` 可读入默认会话，原文件保留。
 
 - **引导或排队**：在「设置 → 权限与执行 → 助手工作时如何处理新消息」选择默认方式。任务进行中，`Enter` 按默认方式发送，`⌘ + Enter` 或 `Alt + Enter` 只对本条反转。引导在当前任务下一次调用模型时生效；排队会开启独立任务。带卡片、路径引用、技能或模式指令的消息会排队，运行中暂不支持追加图片。
 - **直接发送**：空闲时立即启动选中的消息；忙时把它调到队首，当前任务完成后优先执行，不打断当前任务，也不恢复其他已暂停的消息。
@@ -87,7 +95,7 @@ Agent loop 每轮向模型发送一次请求；一次模型响应可以包含多
    ```
 
 3. 分享前在「管理外部数据」逐个或批量决定打包范围：**仅引用**（默认，不附源表或相关派生结果）、**表快照**（附已引用表的全部行列）或**完整原文件**（另附整个源文件，可能包含未使用的表和隐藏工作表）。收件人可在同一入口重连缺失数据。文字、图片和手工写入的静态内容不会因为设为「仅引用」而被移除。
-4. 核对数据与口径后显式保存（`Ctrl/⌘ + S`）或另存为（`Ctrl/⌘ + Shift + S`）。手动刷新仅重读本机绑定、重算视图、更新草稿，不写回源文件。若只需展示，可以改导出静态 HTML；交互式 HTML 可用 WASM 导出。导出或分享前请另行检查其中的数据。
+4. 核对数据与口径后显式保存（`Ctrl/⌘ + S`）或另存为（`Ctrl/⌘ + Shift + S`）。手动刷新仅重读本机绑定、重算视图、更新草稿，不写回源文件。若只需展示，可以改导出静态 HTML；交互式 HTML 可用 WASM 导出。内嵌模式将运行时打包到同一文件中，含数据的报告会额外增加约 14 MB（不含数据本身）。通过本机 HTTP 服务打开可离线交互，直接双击打开时使用静态快照。CDN 模式体积较小，加载运行时需要联网。导出或分享前请另行检查其中的数据。
 
 [BIHX v3](docs/BIHX.md) 是 ZIP 格式，包含看板定义、HTML/CSS/JS/WASM 运行时、所需图片和用户选择打包的数据，不打包会话或本机来源绑定。v1/v2 文件可继续打开，下次显式保存写为 v3。旧项目的 `page.json` 可复制为草稿，保留原页面与数据库。
 

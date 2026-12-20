@@ -55,3 +55,22 @@ rust/target/
 /src-tauri/runtime/
 /src-tauri/binaries/
 /releases/
+
+# Local test suites, reports and assistant workspace metadata
+/tests/
+*.test.ts
+*.test.tsx
+*.spec.ts
+*.spec.tsx
+/test-results/
+/playwright-report/
+coverage/
+.coverage
+htmlcov/
+.codex/
+.claude/
+.agents/
+.agent/
+AGENTS.md
+CLAUDE.md
+/rust/crates/bih-page/src/export/regression.rs

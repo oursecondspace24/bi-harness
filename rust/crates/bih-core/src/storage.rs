@@ -20,10 +20,8 @@ pub fn fingerprint_bytes(bytes: &[u8]) -> String {
 fn sort_json(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
-            let sorted: BTreeMap<String, Value> = map
-                .iter()
-                .map(|(k, v)| (k.clone(), sort_json(v)))
-                .collect();
+            let sorted: BTreeMap<String, Value> =
+                map.iter().map(|(k, v)| (k.clone(), sort_json(v))).collect();
             let mut out = serde_json::Map::new();
             for (k, v) in sorted {
                 out.insert(k, v);
@@ -46,6 +44,17 @@ pub fn fingerprint_json<T: Serialize>(value: &T) -> HarnessResult<String> {
 
 /// Atomically replace a UTF-8 text file via temp file in the same directory.
 pub fn replace_text(path: &Path, text: &str) -> HarnessResult<()> {
+    replace_with(path, |file| {
+        file.write_all(text.as_bytes())?;
+        Ok(())
+    })
+}
+
+/// Publish a streamed file only after the writer has completed successfully.
+pub fn replace_with<T>(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> HarnessResult<T>,
+) -> HarnessResult<T> {
     let parent = path
         .parent()
         .ok_or_else(|| HarnessError::new(format!("路径缺少父目录: {}", path.display())))?;
@@ -54,14 +63,13 @@ pub fn replace_text(path: &Path, text: &str) -> HarnessResult<()> {
     let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
 
     let mut tmp = Builder::new().prefix(".bih-tmp-").tempfile_in(parent)?;
-    tmp.write_all(text.as_bytes())?;
+    let result = write(tmp.as_file_mut())?;
     tmp.flush()?;
     if let Some(perms) = existing_perms {
         let _ = fs::set_permissions(tmp.path(), perms);
     }
-    tmp.persist(path)
-        .map_err(|e| HarnessError::from(e.error))?;
-    Ok(())
+    tmp.persist(path).map_err(|e| HarnessError::from(e.error))?;
+    Ok(result)
 }
 
 /// Atomically write pretty-printed JSON (matching Python `indent=2, ensure_ascii=False`).

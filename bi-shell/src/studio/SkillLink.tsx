@@ -1,3 +1,4 @@
+import { Button } from '@crackrammer/prism-design-react';
 import { useEffect, useState } from 'react';
 import { Select } from '../components/ui';
 import { request } from './canvasStore';
@@ -117,9 +118,9 @@ export function SkillLink({ projectId }: { projectId?: string }) {
               </option>
             ))}
           </Select>
-          <button className="cdx-btn" disabled={!skillId || busy} onClick={() => void issueLink()}>
+          <Button preset="secondary" disabled={!skillId || busy} onClick={() => void issueLink()}>
             {link ? '重新生成' : '生成安装文本'}
-          </button>
+          </Button>
         </div>
       ) : (
         <small>{message || '当前没有可分享的已启用 Skill。'}</small>
@@ -135,11 +136,11 @@ export function SkillLink({ projectId }: { projectId?: string }) {
             rows={3}
           />
           <div className="pref-actions">
-            <button className="cdx-btn" disabled={busy} onClick={() => void revokeLink()}>
+            <Button preset="secondary" disabled={busy} onClick={() => void revokeLink()}>
               撤销链接
-            </button>
-            <button
-              className="cdx-btn cdx-btn-dark"
+            </Button>
+            <Button
+              preset="primary"
               disabled={busy}
               onClick={async () => {
                 try {
@@ -151,7 +152,7 @@ export function SkillLink({ projectId }: { projectId?: string }) {
               }}
             >
               复制安装文本
-            </button>
+            </Button>
           </div>
         </>
       )}

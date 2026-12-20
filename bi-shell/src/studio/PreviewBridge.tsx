@@ -168,34 +168,10 @@ function resolveCropWindow(node: HTMLElement, fullHeight: number): { cropTop: nu
 function decodeSvgMarkup(svgMarkup: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const picture = new Image();
-    let blobUrl = '';
-    const cleanup = () => {
-      if (blobUrl) {
-        try {
-          URL.revokeObjectURL(blobUrl);
-        } catch {
-          /* ignore */
-        }
-        blobUrl = '';
-      }
-    };
-    picture.onload = () => {
-      cleanup();
-      resolve(picture);
-    };
-    picture.onerror = (err) => {
-      cleanup();
-      reject(err instanceof Error ? err : new Error('无法解码卡片图像。'));
-    };
-    try {
-      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-        blobUrl = URL.createObjectURL(new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' }));
-        picture.src = blobUrl;
-        return;
-      }
-    } catch {
-      /* fall back to data URI */
-    }
+    picture.onload = () => resolve(picture);
+    picture.onerror = () => reject(new Error('无法解码卡片图像。'));
+    // Chromium taints a canvas drawn from blob-backed SVG with foreignObject.
+    // Keep the sanitized card and its inline images in a single data URL.
     picture.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgMarkup);
   });
 }

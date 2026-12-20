@@ -78,15 +78,11 @@ export function useMentions(
   const [loading, setLoading] = useState(false);
   const [knownFiles, setKnownFiles] = useState<string[]>(() => draftRefs(draftKey));
 
-  // Sync knownFiles when switching sessions (draftKey changes) without remounting
-  const lastDraftKey = useRef(draftKey);
+  // The owner restores file tokens together with the text before the next commit.
   useEffect(() => {
-    if (lastDraftKey.current !== draftKey) {
-      lastDraftKey.current = draftKey;
-      setKnownFiles(draftRefs(draftKey));
-      setDismissedAt(null);
-      setIndex(0);
-    }
+    setDismissedAt(null);
+    setIndex(0);
+    moveCursor(editor.current?.getSelection().end ?? 0);
   }, [draftKey]);
 
   const knownFileSet = useMemo(() => new Set(knownFiles), [knownFiles]);

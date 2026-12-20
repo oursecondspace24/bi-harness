@@ -1,6 +1,7 @@
+import { Button, Switch } from '@crackrammer/prism-design-react';
 import { useState } from 'react';
 import { IconClose, IconFolder } from '../components/Icons';
-import { Dialog, Switch, Select } from '../components/ui';
+import { Dialog, Select } from '../components/ui';
 import { openFolderDialogNative } from '../platform/bridge';
 import { request, path } from './canvasStore';
 import { modes, type Mode } from './Harness';
@@ -59,10 +60,10 @@ function FolderField({
         value={value}
         onChange={(e) => onChange(e.target.value)}
       />
-      <button className="cdx-btn" onClick={() => void browse()} title={`浏览${title}`}>
+      <Button preset="secondary" onClick={() => void browse()} title={`浏览${title}`}>
         <IconFolder />
         选择
-      </button>
+      </Button>
       {picker && (
         <FolderPickerModal open recent={recent} onClose={() => show(false)} onSelectPath={async (p) => onChange(p)} />
       )}
@@ -142,16 +143,16 @@ export function ProjectDialogs({
       busy={busy}
       footer={
         <>
-          <button className="cdx-btn" onClick={close} disabled={busy}>
+          <Button preset="secondary" onClick={close} disabled={busy}>
             取消
-          </button>
-          <button
-            className="cdx-btn cdx-btn-dark"
+          </Button>
+          <Button
+            preset="primary"
             onClick={() => void submit()}
             disabled={busy || (!manage && !name.trim())}
           >
             {busy ? '正在处理…' : manage ? '保存' : create ? '创建并打开' : '打开'}
-          </button>
+          </Button>
         </>
       }
     >
@@ -204,8 +205,8 @@ export function ProjectDialogs({
                   placeholder="选择或输入附加目录路径"
                   onChange={setOther}
                 />
-                <button
-                  className="cdx-btn"
+                <Button
+                  preset="secondary"
                   disabled={!other.trim()}
                   onClick={() => {
                     setExtra([...new Set([...extra, other.trim()])]);
@@ -213,10 +214,10 @@ export function ProjectDialogs({
                   }}
                 >
                   ＋ 继续添加
-                </button>
+                </Button>
                 <label className="hs-setting-row">
                   沿用全局指标口径
-                  <Switch checked={inherit} onChange={(e) => setInherit(e.target.checked)} />
+                  <Switch wrapLabel={false} checked={inherit} onChange={(e) => setInherit(e.target.checked)} />
                 </label>
                 <label className="hs-setting-row">
                   项目权限
@@ -233,9 +234,9 @@ export function ProjectDialogs({
             )}
             <div className="hs-setting-row">
               <strong>默认项目目录</strong>
-              <button className="cdx-btn" onClick={() => change('')}>
+              <Button preset="secondary" onClick={() => change('')}>
                 恢复默认
-              </button>
+              </Button>
             </div>
             <FolderField
               title="默认项目目录"
@@ -251,9 +252,10 @@ export function ProjectDialogs({
                   <strong>从侧边栏移除此项目</strong>
                   <small>仅从侧边栏与最近记录中移除，不会删除您电脑上的本地文件夹与文件。</small>
                 </div>
-                <button
+                <Button
                   type="button"
-                  className="cdx-btn hs-btn-danger"
+                  color="danger"
+                  variant="outlined"
                   disabled={busy}
                   onClick={() => {
                     close();
@@ -261,7 +263,7 @@ export function ProjectDialogs({
                   }}
                 >
                   移除项目
-                </button>
+                </Button>
               </div>
             )}
           </>

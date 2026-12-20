@@ -22,7 +22,7 @@ use bih_domains::{
     SkillManager, SourceManager,
 };
 use bih_page::{
-    changes, documents, export_page, external, get_block_schema, list_all_schemas, models,
+    changes, documents, export::{export_with_options, ExportOptions}, external, get_block_schema, list_all_schemas, models,
     CatalogManager, PageManager,
 };
 use futures_util::StreamExt;
@@ -331,11 +331,16 @@ pub fn dispatch_tool_sync(
                 let script = DirectorySandbox::new(ws, project.clone()).resolve_safe_path(s("script_path"), false)?;
                 run_python_sandbox(ws, project, &script, s("hypothesis"))
             }
-            "page_export" => export_page(
+            "page_export" => export_with_options(
                 ws,
                 project,
-                opt_s("mode").unwrap_or("snapshot"),
                 None,
+                &ExportOptions {
+                    mode: opt_s("mode").unwrap_or("snapshot").into(),
+                    wasm_runtime: opt_s("wasm_runtime").unwrap_or("inline").into(),
+                    with_lineage: args["with_lineage"].as_bool().unwrap_or(false),
+                    ..Default::default()
+                },
             ),
             "source_list" => Ok(json!({"sources": SourceManager::new(ws, project.clone()).list_sources()})),
             "source_preview" => SourceManager::new(ws, project.clone()).preview_source(
@@ -546,8 +551,23 @@ pub async fn run_agent_turn_stream(
 
     let context_ref = context_window_ref(Some(&cfg));
     let mut turn_instructions = String::new();
+    if params.user_message.contains('/') {
+        let manager = SkillManager::new(&ws, Some(&project));
+        for name in crate::slash::selected_skills(&params.user_message, &manager.list_skills()) {
+            if let Ok(skill) = manager.load_skill(name) {
+                if let Some(markdown) = skill["skill_md"].as_str() {
+                    turn_instructions.push('\n');
+                    turn_instructions.push_str(markdown);
+                }
+            }
+        }
+    }
     if let Some(ref scope) = params.turn_scope {
-        turn_instructions.push_str("\n只可修改引用卡片及其子项，不能移动到范围外。定向修改上下文：");
+        if scope["target_widget_id"].is_string() {
+            turn_instructions.push_str("\n只可修改引用卡片及其子项，不能移动到范围外。定向修改上下文：");
+        } else {
+            turn_instructions.push_str("\n当前看板筛选条件：");
+        }
         turn_instructions.push_str(&scope.to_string());
     }
 
@@ -605,6 +625,7 @@ pub async fn run_agent_turn_stream(
             "自动上下文压缩",
             4,
             &system_prompt,
+            true,
             true,
             &params.session_id,
             context_ref.as_deref(),

@@ -33,7 +33,7 @@ use bih_domains::{
     ExploreManager, ProjectMemoryManager, SkillManager, SourceManager, VALID_IMAGE_TAGS,
 };
 use bih_page::{
-    changes, documents, export_page, get_block_schema, list_all_schemas, models, CatalogManager,
+    changes, documents, export::{export_with_options, ExportOptions}, get_block_schema, list_all_schemas, models, CatalogManager,
     PageManager,
 };
 use futures_util::stream::Stream;
@@ -704,9 +704,9 @@ async fn project_overview(
         let mut snapshot = Value::Null;
         for _ in 0..2 {
             let mut view = journal.snapshot();
-            if !view["unfinished"].is_null() && global_job_manager().get_job(&pid_c, &sid).is_none()
+            if !view["unfinished"].is_null() && !global_job_manager().get_job(&pid_c, &sid).is_some_and(|job| job.is_running())
             {
-                let _ = journal.interrupt_unfinished(&view["unfinished"]);
+                global_job_manager().recover_if_idle(&journal, &view["unfinished"])?;
                 view = journal.snapshot();
             }
             snapshot = build_project_snapshot(&ws, p.clone(), &journal, &view, &sid)?;
@@ -1439,27 +1439,18 @@ async fn context_reject(
 
 // --- Export & Preview Tickets ---
 
-#[derive(Deserialize, Default)]
-struct ExportBody {
-    #[serde(default = "default_snapshot_mode")]
-    mode: String,
-}
-fn default_snapshot_mode() -> String {
-    "snapshot".into()
-}
-
 async fn api_export(
     State(state): State<AppState>,
     AxumPath(project_id): AxumPath<String>,
     scoped: Option<Extension<ScopedDocument>>,
-    body: Option<Json<ExportBody>>,
+    body: Option<Json<ExportOptions>>,
 ) -> ApiResult<Value> {
     let ws = state.workspace.clone();
     let sc = scoped.map(|e| e.0);
-    let mode = body.map(|b| b.0.mode).unwrap_or_else(default_snapshot_mode);
+    let options = body.map(|b| b.0).unwrap_or_default();
     let out = run_blocking(move || {
         let p = resolve_scoped_project(&ws, &project_id, sc.as_ref())?;
-        export_page(&ws, &p, &mode, None)
+        export_with_options(&ws, &p, None, &options)
     })
     .await?;
     Ok(Json(out))
@@ -2736,90 +2727,38 @@ fn job_sse_stream(
     after_seq: usize,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = job.subscribe();
-    let (backlog, _) = job.events_slice(after_seq, 4096);
-    let last_sent = if backlog.is_empty() {
-        after_seq
-    } else {
-        after_seq + backlog.len()
-    };
-    let backlog_iter = std::collections::VecDeque::from(backlog);
-
+    // Broadcast is only a wake-up signal. Always replay contiguous batches from
+    // the same one-based cursor as /agent/events, including after receiver lag.
     let stream = futures_util::stream::unfold(
-        (job, rx, backlog_iter, last_sent),
-        |(job, mut rx, mut backlog, mut next_seq)| async move {
-            if let Some(ev) = backlog.pop_front() {
-                let is_end = matches!(
-                    ev.get("type").and_then(Value::as_str),
-                    Some("done" | "error" | "cancelled")
-                );
-                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                if is_end && backlog.is_empty() && !job.is_running() {
-                    // Emit final event then let next tick close cleanly
-                }
-                return Some((
-                    Ok(Event::default().data(data)),
-                    (job, rx, backlog, next_seq),
-                ));
-            }
-            if !job.is_running() {
-                let (tail, _) = job.events_slice(next_seq, 128);
-                if tail.is_empty() {
-                    return None;
-                }
-                next_seq += tail.len();
-                backlog.extend(tail);
+        (job, rx, std::collections::VecDeque::<Value>::new(), after_seq),
+        |(job, mut rx, mut backlog, mut cursor)| async move {
+            loop {
                 if let Some(ev) = backlog.pop_front() {
-                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                    cursor += 1;
                     return Some((
-                        Ok(Event::default().data(data)),
-                        (job, rx, backlog, next_seq),
+                        Ok(Event::default().data(ev.to_string())),
+                        (job, rx, backlog, cursor),
                     ));
                 }
-                return None;
-            }
-            loop {
-                match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
-                    Ok(Ok((seq, ev))) => {
-                        if seq < next_seq {
-                            continue;
-                        }
-                        next_seq = seq + 1;
-                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                        return Some((
-                            Ok(Event::default().data(data)),
-                            (job, rx, backlog, next_seq),
-                        ));
-                    }
-                    Ok(Err(RecvError::Lagged(_))) => {
-                        let (catchup, _) = job.events_slice(next_seq, 256);
-                        if !catchup.is_empty() {
-                            next_seq += catchup.len();
-                            backlog.extend(catchup);
-                            if let Some(ev) = backlog.pop_front() {
-                                let data =
-                                    serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                                return Some((
-                                    Ok(Event::default().data(data)),
-                                    (job, rx, backlog, next_seq),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(Err(RecvError::Closed)) => return None,
-                    Err(_) => {
-                        if !job.is_running() {
-                            return None;
-                        }
-                        return Some((
-                            Ok(Event::default().comment("keepalive")),
-                            (job, rx, backlog, next_seq),
-                        ));
+                let running = job.is_running();
+                let (batch, _) = job.events_slice(cursor, 128);
+                if !batch.is_empty() {
+                    backlog.extend(batch);
+                    continue;
+                }
+                if !running {
+                    return None;
+                }
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                        Ok(Ok((seq, _))) if seq <= cursor => continue,
+                        Ok(Ok(_)) | Ok(Err(RecvError::Lagged(_))) | Err(_) => break,
+                        Ok(Err(RecvError::Closed)) => return None,
                     }
                 }
             }
         },
     );
-
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
@@ -2928,8 +2867,7 @@ async fn chat_sync(
     while job.is_running() {
         let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
     }
-    let (all, _) = job.events_slice(0, 10000);
-    Ok(Json(all.into_iter().last().unwrap_or_else(|| json!({}))))
+    Ok(Json(job.last_event().unwrap_or_else(|| json!({}))))
 }
 
 #[derive(Deserialize)]
@@ -3093,6 +3031,7 @@ async fn chat_compact(
         body.keep_recent,
         &sys_prompt,
         true,
+        false,
         &q.session_id,
         mref.as_deref(),
     )

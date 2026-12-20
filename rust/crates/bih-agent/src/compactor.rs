@@ -117,6 +117,7 @@ pub async fn compact_chat_history(
     keep_recent: usize,
     system_prompt: &str,
     persist: bool,
+    allow_appended: bool,
     session_id: &str,
     model_ref: Option<&str>,
 ) -> HarnessResult<Value> {
@@ -208,8 +209,8 @@ pub async fn compact_chat_history(
     compacted.extend(recent.iter().cloned());
 
     if persist {
-        let _ = crate::sessions::Journal::new(project.clone(), session_id)
-            .checkpoint(summary_msg, archived.len(), history, false);
+        crate::sessions::Journal::new(project.clone(), session_id)
+            .checkpoint(summary_msg, archived.len(), history, allow_appended)?;
     }
 
     let after_tokens = estimate_text_tokens(system_prompt) + estimate_history_tokens(&compacted);

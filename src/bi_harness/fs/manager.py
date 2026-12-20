@@ -32,6 +32,7 @@ from bi_harness.core.workspace import (
     ensure_project_runtime_initialized,
     utc_now_iso,
 )
+from bi_harness.data.external import SQLITE, inspect_sqlite
 from bi_harness.data.duckdb_conn import load_all_macros, open_project_db, quote_ident
 from bi_harness.page.changes import database
 
@@ -320,6 +321,8 @@ class DirectorySandbox:
         target = self.resolve_safe_path(rel_path)
         if not target.exists() or not target.is_file():
             raise NotFoundError(f"Database file not found: {rel_path}")
+        if target.suffix.lower() in SQLITE:
+            return {"path": self.rel_posix(target), **_json_safe(inspect_sqlite(target, table))}
         con = duckdb.connect(str(target), read_only=True, config={"enable_external_access": "false"})
         try:
             rels = con.execute(
@@ -363,7 +366,8 @@ class DirectorySandbox:
         size = target.stat().st_size
         with target.open("rb") as f:
             raw = f.read(max_bytes)
-        editable = size <= max_bytes and b"\x00" not in raw and classify_file(target) != "image"
+        editable = size <= max_bytes and b"\x00" not in raw and classify_file(target) not in {"image", "db", "bihx"}
+        editable = editable and target.suffix.lower() != ".pdf"
         try:
             content = raw.decode("utf-8")
         except UnicodeDecodeError:

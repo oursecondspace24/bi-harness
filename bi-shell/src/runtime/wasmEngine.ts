@@ -12,6 +12,16 @@ function b64ToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+// Older exports and BIHX archives supply some or all assets uncompressed.
+async function decodeAsset(gzip?: string, raw?: string) {
+  if (gzip) {
+    const source = new Blob([b64ToUint8Array(gzip)]);
+    return new Response(source.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  }
+  if (!raw) throw new Error('内嵌运行时资源缺失');
+  return b64ToUint8Array(raw).buffer;
+}
+
 export class OfflineWasmEngine {
   private db: unknown = null;
   private conn: unknown = null;
@@ -29,27 +39,17 @@ export class OfflineWasmEngine {
     }
     const duckdb = await import('@duckdb/duckdb-wasm');
 
-    let worker: Worker;
+    let workerUrl: string;
     let wasmUrl: string;
 
-    if (payload.wasm_assets?.worker_b64 && (payload.wasm_assets.wasm_gzip_b64 || payload.wasm_assets.wasm_b64)) {
-      const workerBlob = new Blob([b64ToUint8Array(payload.wasm_assets.worker_b64)], {
-        type: 'text/javascript',
-      });
-      let wasmBlob: Blob;
-      if (payload.wasm_assets.wasm_gzip_b64) {
-        const gzBlob = new Blob([b64ToUint8Array(payload.wasm_assets.wasm_gzip_b64)]);
-        const decompressed = await new Response(
-          gzBlob.stream().pipeThrough(new DecompressionStream('gzip')),
-        ).arrayBuffer();
-        wasmBlob = new Blob([decompressed], { type: 'application/wasm' });
-      } else {
-        wasmBlob = new Blob([b64ToUint8Array(payload.wasm_assets.wasm_b64!)], {
-          type: 'application/wasm',
-        });
-      }
-      worker = new Worker(URL.createObjectURL(workerBlob));
-      wasmUrl = URL.createObjectURL(wasmBlob);
+    const assets = payload.wasm_assets;
+    if (assets && (assets.worker_b64 || assets.worker_gzip_b64) && (assets.wasm_gzip_b64 || assets.wasm_b64)) {
+      const [script, wasm] = await Promise.all([
+        decodeAsset(assets.worker_gzip_b64, assets.worker_b64),
+        decodeAsset(assets.wasm_gzip_b64, assets.wasm_b64),
+      ]);
+      workerUrl = URL.createObjectURL(new Blob([script], { type: 'text/javascript' }));
+      wasmUrl = URL.createObjectURL(new Blob([wasm], { type: 'application/wasm' }));
     } else if (payload.wasm_runtime === 'inline') {
       throw new Error('内联 DuckDB-WASM 运行时资源缺失（已禁用外部 CDN 回退）');
     } else {
@@ -57,20 +57,33 @@ export class OfflineWasmEngine {
       const bundle = await duckdb.selectBundle(bundles);
       const workerResp = await fetch(bundle.mainWorker!);
       const workerText = await workerResp.text();
-      worker = new Worker(URL.createObjectURL(new Blob([workerText], { type: 'text/javascript' })));
+      workerUrl = URL.createObjectURL(new Blob([workerText], { type: 'text/javascript' }));
       wasmUrl = bundle.mainModule;
     }
 
     const logger = new duckdb.ConsoleLogger(duckdb.LogLevel.WARNING);
-    const db = new duckdb.AsyncDuckDB(logger, worker);
-    await db.instantiate(wasmUrl);
+    let db: InstanceType<typeof duckdb.AsyncDuckDB>;
+    let worker: Worker | undefined;
+    try {
+      worker = new Worker(workerUrl);
+      db = new duckdb.AsyncDuckDB(logger, worker);
+      await db.instantiate(wasmUrl);
+    } catch (err) {
+      worker?.terminate();
+      throw err;
+    } finally {
+      // The worker has loaded its script and compiled the module by this point.
+      URL.revokeObjectURL(workerUrl);
+      if (wasmUrl.startsWith('blob:')) URL.revokeObjectURL(wasmUrl);
+    }
     const conn = await db.connect();
 
     // DuckDB's MVP build dynamically downloads its parquet extension on first
     // read_parquet. Inline reports must also work on an uncached, offline host.
-    const decoder = payload.wasm_assets?.parquet_b64;
+    const decoder = assets?.parquet_gzip_b64 || assets?.parquet_b64;
     if (decoder) {
-      initParquet({ module: await WebAssembly.compile(b64ToUint8Array(decoder)) });
+      const data = await decodeAsset(assets?.parquet_gzip_b64, assets?.parquet_b64);
+      initParquet({ module: await WebAssembly.compile(data) });
     }
     const identRe = /^[A-Za-z_][A-Za-z0-9_]*$/;
     for (const [viewName, info] of Object.entries(payload.wasm_parquets)) {

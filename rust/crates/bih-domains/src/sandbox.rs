@@ -6,17 +6,82 @@ use bih_core::env::sanitized_subprocess_env;
 use bih_core::{utc_now_iso, HarnessError, HarnessResult, ProjectPaths, Workspace};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const BLOCKED_PATTERNS: &[&str] = &[
-    "os.system(",
-    "subprocess.",
-    "shutil.rmtree(",
-    "socket.",
-];
+const BLOCKED_PATTERNS: &[&str] = &["os.system(", "subprocess.", "shutil.rmtree(", "socket."];
+
+pub(crate) struct ScriptOutput {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stdout_truncated: bool,
+    pub stderr: String,
+}
+
+// Read at most four UTF-8 bytes per character plus a truncation sentinel.
+// Keep draining excess output so Python cannot block writing to a full pipe.
+fn drain(mut pipe: impl Read, limit: usize) -> io::Result<(String, bool)> {
+    let mut bytes = Vec::new();
+    pipe.by_ref()
+        .take((limit * 4 + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    io::copy(&mut pipe, &mut io::sink())?;
+    let decoded = String::from_utf8_lossy(&bytes);
+    let mut chars = decoded.chars();
+    let text = chars.by_ref().take(limit).collect();
+    Ok((text, chars.next().is_some()))
+}
+
+pub(crate) fn capture_python(
+    cmd: &mut Command,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> HarnessResult<ScriptOutput> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| HarnessError::new(format!("启动 Python 失败: {e}")))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let out = std::thread::spawn(move || drain(stdout, stdout_limit));
+    let err = std::thread::spawn(move || drain(stderr, stderr_limit));
+    let deadline = Instant::now() + timeout;
+    let (status, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status, false),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                break (child.wait()?, true);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        }
+    };
+    let read_error = |_| HarnessError::new("读取 Python 输出失败");
+    let (stdout, stdout_truncated) = out.join().map_err(read_error)??;
+    let (stderr, _) = err.join().map_err(read_error)??;
+    Ok(ScriptOutput {
+        exit_code: if timed_out {
+            124
+        } else {
+            status.code().unwrap_or(-1)
+        },
+        timed_out,
+        stdout,
+        stdout_truncated,
+        stderr,
+    })
+}
 
 pub fn run_python_sandbox(
     _workspace: &Workspace,
@@ -38,8 +103,8 @@ pub fn run_python_sandbox(
             )));
         }
     }
-    let python = find_host_python()
-        .ok_or_else(|| HarnessError::new("未在本机找到可用的 python3 解释器"))?;
+    let python =
+        find_host_python().ok_or_else(|| HarnessError::new("未在本机找到可用的 python3 解释器"))?;
 
     let mut cmd = Command::new(&python);
     cmd.arg("-u")
@@ -47,41 +112,24 @@ pub fn run_python_sandbox(
         .current_dir(&project.root)
         .env_clear()
         .envs(sanitized_subprocess_env(None))
-        .env("BIH_DUCKDB_PATH", project.duckdb_path().to_string_lossy().as_ref())
-        .env("BIH_SCRATCH_DB_PATH", project.scratch_duckdb_path().to_string_lossy().as_ref())
+        .env(
+            "BIH_DUCKDB_PATH",
+            project.duckdb_path().to_string_lossy().as_ref(),
+        )
+        .env(
+            "BIH_SCRATCH_DB_PATH",
+            project.scratch_duckdb_path().to_string_lossy().as_ref(),
+        )
         .env("BIH_READ_ONLY", "1")
-        .env("MPLBACKEND", "Agg")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("MPLBACKEND", "Agg");
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| HarnessError::new(format!("启动 Python 沙箱失败: {e}")))?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut timed_out = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    timed_out = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => return Err(HarnessError::new(e.to_string())),
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| HarnessError::new(e.to_string()))?;
-    let raw_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let truncated = raw_stdout.len() > 24_000;
-    let stdout: String = raw_stdout.chars().take(24_000).collect();
-    let exit_code = output.status.code().unwrap_or(if timed_out { 124 } else { -1 });
+    let ScriptOutput {
+        stdout,
+        stderr,
+        stdout_truncated,
+        exit_code,
+        timed_out,
+    } = capture_python(&mut cmd, Duration::from_secs(60), 24_000, 12_000)?;
 
     // Append run record to runs.jsonl
     let record = json!({
@@ -108,7 +156,7 @@ pub fn run_python_sandbox(
         "exit_code": exit_code,
         "timed_out": timed_out,
         "stdout": stdout,
-        "stdout_truncated": truncated,
-        "stderr": stderr.chars().take(12_000).collect::<String>(),
+        "stdout_truncated": stdout_truncated,
+        "stderr": stderr,
     }))
 }

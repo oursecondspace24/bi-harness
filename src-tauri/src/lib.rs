@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 static WIN_COUNTER: AtomicUsize = AtomicUsize::new(1);
 static CLOSE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -82,7 +82,7 @@ fn resolve_workspace_root() -> PathBuf {
     if let Ok(env_ws) = std::env::var("BIH_WORKSPACE") {
         let p = PathBuf::from(env_ws);
         if p.is_dir() {
-            return p;
+            return std::path::absolute(&p).unwrap_or(p);
         }
     }
     // Compile-time project root fallback (ideal for local dev & self-use .app)
@@ -90,53 +90,49 @@ fn resolve_workspace_root() -> PathBuf {
         .parent()
         .map(Path::to_path_buf);
     if let Some(ref p) = manifest_parent {
-        if p.join("src").join("bi_harness").is_dir() {
+        if p.join("rust/Cargo.toml").is_file() {
             return p.clone();
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn find_python_executable(ws_root: &Path) -> PathBuf {
-    if let Ok(custom) = std::env::var("BIH_PYTHON") {
-        let p = PathBuf::from(custom);
-        if p.exists() {
-            return p;
-        }
-    }
-    let venv_unix = ws_root.join(".venv").join("bin").join("python");
-    if venv_unix.exists() {
-        return venv_unix;
-    }
-    let venv_win = ws_root.join(".venv").join("Scripts").join("python.exe");
-    if venv_win.exists() {
-        return venv_win;
-    }
-    PathBuf::from("python3")
-}
-
-fn spawn_python_sidecar(
+fn spawn_sidecar(
     ws_root: &Path,
     token: &str,
     bundled: bool,
     data: &Path,
 ) -> Result<(String, Child), String> {
-    let python = if bundled {
+    let executable = format!("bih-server{}", std::env::consts::EXE_SUFFIX);
+    let server = if bundled {
         std::env::current_exe()
             .map_err(|e| e.to_string())?
-            .with_file_name(if cfg!(windows) {
-                "bih-server.exe"
-            } else {
-                "bih-server"
-            })
+            .with_file_name(executable)
+    } else if let Some(path) = std::env::var_os("BIH_SERVER_BIN") {
+        PathBuf::from(path)
+            .canonicalize()
+            .map_err(|e| format!("BIH_SERVER_BIN: {e}"))?
     } else {
-        find_python_executable(ws_root)
+        let target = ws_root.join("rust/target");
+        let debug = target.join("debug").join(&executable);
+        if debug.is_file() {
+            debug
+        } else {
+            target.join("release").join(executable)
+        }
     };
-    let mut cmd = Command::new(&python);
+    if !server.is_file() && !bundled {
+        return Err("请先执行 cargo build --locked --manifest-path rust/Cargo.toml --bin bih-server，或设置 BIH_SERVER_BIN".into());
+    }
+    let mut cmd = Command::new(&server);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     if bundled {
         cmd.env("BIH_DATA_DIR", data);
-    } else {
-        cmd.args(["-m", "bi_harness.cli.main"]);
     }
     cmd.arg("serve")
         .arg("--host")
@@ -147,14 +143,13 @@ fn spawn_python_sidecar(
         .arg("--sidecar")
         .current_dir(data)
         .env("BIH_WORKSPACE", ws_root)
-        .env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to spawn Python sidecar ({:?}): {}", python, e))?;
+        .map_err(|e| format!("Failed to spawn bih-server ({:?}): {}", server, e))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, "{}", token);
@@ -185,7 +180,7 @@ fn spawn_python_sidecar(
         Err(err) => {
             let _ = child.kill();
             let _ = child.wait();
-            Err(format!("Python sidecar not ready: {}", err))
+            Err(format!("bih-server not ready: {}", err))
         }
     }
 }
@@ -264,7 +259,11 @@ fn clear_close_ack(pending: &Mutex<HashMap<String, u64>>, label: &str) {
     }
 }
 
-fn is_close_ack_still_pending(pending: &Mutex<HashMap<String, u64>>, label: &str, seq: u64) -> bool {
+fn is_close_ack_still_pending(
+    pending: &Mutex<HashMap<String, u64>>,
+    label: &str,
+    seq: u64,
+) -> bool {
     pending
         .lock()
         .map(|map| map.get(label) == Some(&seq))
@@ -294,13 +293,75 @@ fn active_studio(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     Some(win)
 }
 
+// A webview can recover while the native confirmation is visible. A stale
+// dialog must never consume a newer close request or discard the user's work.
+fn take_close_ack(pending: &Mutex<HashMap<String, u64>>, label: &str, seq: u64) -> bool {
+    let Ok(mut map) = pending.lock() else {
+        return false;
+    };
+    if map.get(label) != Some(&seq) {
+        return false;
+    }
+    map.remove(label);
+    true
+}
+
+fn confirm_unresponsive_close(app: AppHandle, label: String, seq: u64, quit: bool) {
+    let Some(state) = app.try_state::<SidecarState>() else {
+        return;
+    };
+    if EXIT_CONFIRMED.load(Ordering::SeqCst)
+        || !is_close_ack_still_pending(&state.pending_close_ack, &label, seq)
+    {
+        return;
+    }
+    let (message, action) = if quit {
+        (
+            "无法确认保存状态。强制退出会停止后台任务，所有窗口未保存的更改可能丢失。",
+            "强制退出",
+        )
+    } else {
+        (
+            "无法确认保存状态。强制关闭可能丢失此窗口未保存的更改。",
+            "强制关闭",
+        )
+    };
+    app.dialog()
+        .message(message)
+        .title("BI Harness Studio 暂无响应")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            action.into(),
+            "取消".into(),
+        ))
+        .show(move |confirmed| {
+            let Some(state) = app.try_state::<SidecarState>() else {
+                return;
+            };
+            if !take_close_ack(&state.pending_close_ack, &label, seq) || !confirmed {
+                return;
+            }
+            match close_action(quit, studios(app.webview_windows()).count()) {
+                CloseAction::Window => {
+                    if let Some(win) = app.get_webview_window(&label) {
+                        let _ = win.destroy();
+                    }
+                }
+                CloseAction::CheckQuit => {
+                    ask_close(&app, &label, true);
+                }
+                CloseAction::Exit => {
+                    EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+                    app.exit(0);
+                }
+            }
+        });
+}
+
 fn ask_close(app: &AppHandle, label: &str, quit: bool) -> bool {
     let Some(state) = app.try_state::<SidecarState>() else {
         return false;
     };
-    if !is_close_ready(&state.close_ready, label) {
-        return false;
-    }
     let seq = CLOSE_SEQ.fetch_add(1, Ordering::SeqCst);
     begin_close_ack(&state.pending_close_ack, label, seq);
     let files = if quit {
@@ -308,35 +369,21 @@ fn ask_close(app: &AppHandle, label: &str, quit: bool) -> bool {
     } else {
         Vec::new()
     };
-    if app
-        .emit_to(label, "bih-close-requested", CloseRequest { quit, files })
-        .is_err()
+    if !is_close_ready(&state.close_ready, label)
+        || app
+            .emit_to(label, "bih-close-requested", CloseRequest { quit, files })
+            .is_err()
     {
-        clear_close_ack(&state.pending_close_ack, label);
-        return false;
+        confirm_unresponsive_close(app.clone(), label.to_owned(), seq, quit);
+        return true;
     }
-    // If a Studio webview freezes and never acknowledges receipt of the close request,
-    // fall back after a short grace period so Cmd+Q / close can never deadlock the desktop app.
+    // A timeout is not consent to discard edits. Use a native fallback even
+    // when the Studio webview is too busy to present its own confirmation.
     let app_clone = app.clone();
     let label_owned = label.to_owned();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(CLOSE_ACK_TIMEOUT_SECS));
-        if EXIT_CONFIRMED.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some(st) = app_clone.try_state::<SidecarState>() else {
-            return;
-        };
-        if !is_close_ack_still_pending(&st.pending_close_ack, &label_owned, seq) {
-            return;
-        }
-        clear_close_ack(&st.pending_close_ack, &label_owned);
-        if quit {
-            EXIT_CONFIRMED.store(true, Ordering::SeqCst);
-            app_clone.exit(0);
-        } else if let Some(win) = app_clone.get_webview_window(&label_owned) {
-            let _ = win.destroy();
-        }
+        confirm_unresponsive_close(app_clone, label_owned, seq, quit);
     });
     true
 }
@@ -472,18 +519,13 @@ fn get_backend_connection(
     })
 }
 
-fn spawn_folder_window(app: &AppHandle, folder_path: String) -> Result<String, String> {
+fn spawn_studio_window(app: &AppHandle, folder: Option<&str>) -> Result<String, String> {
     let idx = WIN_COUNTER.fetch_add(1, Ordering::SeqCst);
     let label = format!("bih_win_{}", idx);
-    let encoded = url_encode(&folder_path);
-    let rel_url = format!("index.html?folder={}", encoded);
-    let title_suffix = Path::new(&folder_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Workspace");
+    let (rel_url, title) = studio_window_target(folder);
 
     WebviewWindowBuilder::new(app, &label, WebviewUrl::App(PathBuf::from(rel_url)))
-        .title(format!("BI Harness Studio — {}", title_suffix))
+        .title(title)
         .inner_size(1420.0, 900.0)
         .min_inner_size(1024.0, 680.0)
         .disable_drag_drop_handler()
@@ -492,14 +534,30 @@ fn spawn_folder_window(app: &AppHandle, folder_path: String) -> Result<String, S
     Ok(label)
 }
 
+fn studio_window_target(folder: Option<&str>) -> (String, String) {
+    let Some(path) = folder else {
+        return ("index.html".into(), "BI Harness Studio".into());
+    };
+    let suffix = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Workspace");
+    (
+        format!("index.html?folder={}", url_encode(path)),
+        format!("BI Harness Studio — {suffix}"),
+    )
+}
+
+// WebView2 can deadlock if a synchronous IPC or native event handler
+// creates another webview. Keep all three Studio entry points off that thread.
 #[tauri::command]
-fn open_folder_window(
+async fn open_folder_window(
     app: AppHandle,
     window: tauri::Window,
     folder_path: String,
 ) -> Result<String, String> {
     ensure_studio(window.label())?;
-    spawn_folder_window(&app, folder_path)
+    spawn_studio_window(&app, Some(&folder_path))
 }
 
 fn board_window_target(project: &str, document: &str) -> Result<(String, String), String> {
@@ -562,12 +620,18 @@ fn open_pending_windows(app: &AppHandle) {
             return;
         }
     };
-    for target in pending {
-        if let Err(error) = spawn_folder_window(app, target.clone()) {
-            app.dialog()
-                .message(format!("无法打开 {target}：{error}"))
-                .show(|_| {});
-        }
+    if !pending.is_empty() {
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            for target in pending {
+                if let Err(error) = spawn_studio_window(&handle, Some(&target)) {
+                    handle
+                        .dialog()
+                        .message(format!("无法打开 {target}：{error}"))
+                        .show(|_| {});
+                }
+            }
+        });
     }
 }
 
@@ -814,8 +878,8 @@ pub fn run() {
             };
             std::fs::create_dir_all(&data)?;
             let token = generate_session_token();
-            let (base_url, child) = spawn_python_sidecar(&ws_root, &token, bundled, &data)
-                .map_err(std::io::Error::other)?;
+            let (base_url, child) =
+                spawn_sidecar(&ws_root, &token, bundled, &data).map_err(std::io::Error::other)?;
             app.manage(SidecarState {
                 base_url,
                 token,
@@ -877,18 +941,12 @@ pub fn run() {
                     }
                 }
                 "new_window" => {
-                    let idx = WIN_COUNTER.fetch_add(1, Ordering::SeqCst);
-                    let label = format!("bih_win_{}", idx);
-                    let _ = WebviewWindowBuilder::new(
-                        app_handle,
-                        &label,
-                        WebviewUrl::App(PathBuf::from("index.html")),
-                    )
-                    .title("BI Harness Studio")
-                    .inner_size(1420.0, 900.0)
-                    .min_inner_size(1024.0, 680.0)
-                    .disable_drag_drop_handler()
-                    .build();
+                    let handle = app_handle.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(error) = spawn_studio_window(&handle, None) {
+                            handle.dialog().message(error).show(|_| {});
+                        }
+                    });
                 }
                 _ => {}
             });

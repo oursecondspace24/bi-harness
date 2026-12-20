@@ -8,7 +8,8 @@ use bih_core::{set_local_server, HarnessError, StateManager, Workspace};
 use bih_db::{ingest_data, list_views, refresh_all_views, upsert_view};
 use bih_domains::{discover_relationships, reconcile_metrics, SkillManager};
 use bih_mcp::run_stdio_mcp_server;
-use bih_page::{documents, export_page, models, PageManager};
+use bih_page::export::{export_with_options, ExportOptions};
+use bih_page::{documents, models, PageManager};
 use bih_server::build_app;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -191,6 +192,15 @@ enum PageAction {
     Export {
         #[arg(long, default_value = "snapshot")]
         mode: String,
+        #[arg(long, default_value = "inline")]
+        wasm_runtime: String,
+        #[arg(long)]
+        with_lineage: bool,
+        /// Explicitly authorize inclusion of potentially sensitive columns.
+        #[arg(long)]
+        allow_pii: bool,
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
         #[arg(long, short = 'p')]
         project: Option<String>,
         #[arg(long)]
@@ -555,13 +565,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 PageAction::Export {
                     mode,
+                    wasm_runtime,
+                    with_lineage,
+                    allow_pii,
+                    output,
                     project,
                     document_id,
                 } => {
                     let did = document_id.unwrap_or_default();
+                    let options = ExportOptions {
+                        mode,
+                        wasm_runtime,
+                        with_lineage,
+                        allow_pii,
+                        ..Default::default()
+                    };
                     print_guarded(
                         models::scope(&ws, project.as_deref(), &did)
-                            .and_then(|p| export_page(&ws, &p, &mode, None)),
+                            .and_then(|p| export_with_options(&ws, &p, output, &options)),
                     );
                 }
             }

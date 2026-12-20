@@ -1,6 +1,7 @@
+import { Button, Radio } from '@crackrammer/prism-design-react';
 import { useMemo, useState } from 'react';
 import type { LLMModelOption, PublicLLMStatus } from '../types';
-import { Combobox, Select, Radio } from '../components/ui';
+import { Combobox, Select } from '../components/ui';
 import { request } from './canvasStore';
 import { isLocalEndpoint, ModelCenter, type Provider } from './Harness';
 
@@ -170,12 +171,13 @@ export function SettingsModels({
         <div className="pref-choices">
           {profile && (
             <label>
-              <Radio name="model-source" checked={showProfile} disabled={busy} onChange={() => change()} />{' '}
+              <Radio wrapLabel={false} name="model-source" checked={showProfile} disabled={busy} onChange={() => change()} />{' '}
               {profile.label}
             </label>
           )}
           <label>
             <Radio
+              wrapLabel={false}
               name="model-source"
               checked={!showProfile}
               disabled={busy}
@@ -251,9 +253,9 @@ export function SettingsModels({
                   ))}
                 </Combobox>
               </label>
-              <button className="cdx-btn" disabled={busy || !ready} onClick={() => void perform('拉取', refresh)}>
+              <Button preset="secondary" disabled={busy || !ready} onClick={() => void perform('拉取', refresh)}>
                 刷新模型
-              </button>
+              </Button>
             </div>
             <label>
               自定义模型 ID
@@ -267,21 +269,21 @@ export function SettingsModels({
           </>
         )}
         <div className="pref-actions">
-          <button
-            className="cdx-btn"
+          <Button
+            preset="secondary"
             disabled={busy || !ready || (!showProfile && !selectedModel)}
             onClick={() => void perform('连通', test)}
           >
             测试连通
-          </button>
+          </Button>
           {!showProfile && (
-            <button
-              className="cdx-btn cdx-btn-dark"
+            <Button
+              preset="primary"
               disabled={busy || !ready || !selectedModel}
               onClick={() => void perform('保存', save)}
             >
               保存模型配置
-            </button>
+            </Button>
           )}
         </div>
         {msg && <small role="status">{msg}</small>}

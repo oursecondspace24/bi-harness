@@ -1,3 +1,4 @@
+import { Button } from '@crackrammer/prism-design-react';
 import { useEffect, useState } from 'react';
 import { IconClose, IconCode, IconFolder, IconLayoutGrid, IconPlus, IconRefresh, IconTable } from '../components/Icons';
 import { Dialog } from '../components/ui';
@@ -62,20 +63,33 @@ export function BoardPanel({ boards, current, create, open, change }: BoardActio
     </section>
   );
 }
-export function BlankBoard({ create, open }: Pick<BoardActions, 'create' | 'open'>) {
+export function BlankBoard({ create, open, files }: Pick<BoardActions, 'create' | 'open'> & { files?: () => void }) {
   return (
-    <div className="hs-blank">
-      <IconLayoutGrid size={27} />
-      <h3>未打开文件或看板</h3>
-      <p>在右侧文件树点击 .bihx / Markdown / SQL / CSV 文件，或新建一个 .bihx 看板。</p>
+    <div className="hs-blank hs-board-start">
+      <svg viewBox="0 0 192 124" width="182" height="118" aria-hidden="true" fill="none">
+        <rect x="31" y="14" width="136" height="92" rx="10" fill="currentColor" opacity=".1" transform="rotate(7 99 60)" />
+        <rect x="26" y="16" width="136" height="92" rx="10" stroke="currentColor" strokeOpacity=".35" fill="var(--surface)" />
+        <path d="M26 34H162" stroke="currentColor" opacity=".22" />
+        <path d="M36 25h1m6 0h1m6 0h1" stroke="currentColor" opacity=".58" strokeWidth="3" strokeLinecap="round" />
+        <rect x="37" y="45" width="63" height="52" rx="5" fill="currentColor" opacity=".07" />
+        {[14,25,21,36,30].map((height, i) => (
+          <rect key={i} x={45 + 10 * i} y={89 - height} width="7" height={height} rx="2" fill="currentColor" opacity={i === 3 ? 1 : .42} />
+        ))}
+        <circle cx="131" cy="70" r="17" stroke="currentColor" strokeWidth="8" opacity=".17" />
+        <circle cx="131" cy="70" r="17" stroke="currentColor" strokeWidth="8" strokeDasharray="63 50" transform="rotate(-90 131 70)" />
+        <path d="M114 70a17 17 0 0 1 7-14" stroke="#25bca8" strokeWidth="8" />
+      </svg>
+      <h3>开始制作看板</h3>
+      <p>新建空白看板，或打开已有的 .bihx 文件。</p>
       <div>
-        <button className="cdx-btn cdx-btn-dark" onClick={create}>
-          新建看板
-        </button>
-        <button className="cdx-btn" onClick={open}>
-          打开 .bihx…
-        </button>
+        <Button preset="primary" onClick={create}>
+          <IconPlus /> 新建看板
+        </Button>
+        <Button preset="secondary" onClick={open}>
+          <IconFolder /> 打开看板
+        </Button>
       </div>
+      {files && <Button color="primary" variant="link" onClick={files}>浏览项目文件</Button>}
     </div>
   );
 }
@@ -133,16 +147,16 @@ function ViewEditor({
       onClose={close}
       footer={
         <>
-          <button disabled={busy} className="cdx-btn" onClick={close}>
+          <Button disabled={busy} preset="secondary" onClick={close}>
             取消
-          </button>
-          <button
+          </Button>
+          <Button
             disabled={busy || !sql.trim() || !name.trim()}
-            className="cdx-btn cdx-btn-dark"
+            preset="primary"
             onClick={() => void save()}
           >
             {busy ? '验证中…' : '验证并保存'}
-          </button>
+          </Button>
         </>
       }
     >
@@ -203,15 +217,15 @@ export function DataPanel({ pid, board, openBoards, files, explore, onQuery, onU
     return (
       <div className="hs-blank">
         <IconTable size={26} />
-        <h3>数据跟随看板</h3>
-        <p>选择看板查看数据集与 SQL 视图，或导入数据，自动创建一张草稿。</p>
+        <h3>尚未选择看板</h3>
+        <p>打开看板查看数据集和 SQL 视图，或从项目文件中选择数据。</p>
         <div>
-          <button className="cdx-btn" onClick={openBoards}>
+          <Button preset="secondary" onClick={openBoards}>
             选择看板
-          </button>
-          <button className="cdx-btn cdx-btn-dark" onClick={files}>
-            从文件导入
-          </button>
+          </Button>
+          <Button preset="primary" onClick={files}>
+            浏览项目文件
+          </Button>
         </div>
       </div>
     );
@@ -229,17 +243,17 @@ export function DataPanel({ pid, board, openBoards, files, explore, onQuery, onU
         </button>
       </div>
       <div className="hs-data-actions">
-        <button className="cdx-btn" onClick={files}>
+        <Button preset="secondary" onClick={files}>
           从文件导入
-        </button>
-        <button className="cdx-btn" onClick={explore}>
+        </Button>
+        <Button preset="secondary" onClick={explore}>
           数据探查
-        </button>
+        </Button>
       </div>
-      <button className="cdx-btn" onClick={() => manage(true)}>
+      <Button preset="secondary" onClick={() => manage(true)}>
         管理外部数据
         {board.missing?.length ? ` · ${board.missing.length} 张待重连` : ''}
-      </button>
+      </Button>
       {external && (
         <ExternalDataDialog
           key={board.document_id}
@@ -282,12 +296,12 @@ export function DataPanel({ pid, board, openBoards, files, explore, onQuery, onU
                   <small>{c.type}</small>
                 </div>
               ))}
-              <button
-                className="cdx-btn"
+              <Button
+                preset="secondary"
                 onClick={() => onQuery(`SELECT * FROM "${r.name.replaceAll('"', '""')}" LIMIT 100;`, `${r.name}.sql`)}
               >
                 在 SQL 编辑器中查询
-              </button>
+              </Button>
             </details>
           ))}
           <div className="hs-section-head">

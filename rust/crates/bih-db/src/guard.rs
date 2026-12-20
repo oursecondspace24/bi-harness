@@ -154,6 +154,85 @@ pub fn validate_readonly_query(sql: &str) -> HarnessResult<()> {
     Ok(())
 }
 
+/// Resolve literal paths in a single DuckDB SELECT, including CTEs. The caller must
+/// also disable external access and allow only the resolved files on this connection.
+pub fn file_query(
+    sql: &str,
+    resolve: impl FnMut(&str) -> HarnessResult<String>,
+) -> HarnessResult<String> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, Value, VisitMut, VisitorMut};
+    struct Paths<F>(F);
+    impl<F: FnMut(&str) -> HarnessResult<String>> VisitorMut for Paths<F> {
+        type Break = HarnessError;
+        fn pre_visit_table_factor(
+            &mut self,
+            factor: &mut TableFactor,
+        ) -> ControlFlow<HarnessError> {
+            if let TableFactor::Table { name, args, .. } = factor {
+                let reader = name.to_string().to_ascii_lowercase();
+                let literal = if let Some(args) = args {
+                    if !matches!(
+                        reader.as_str(),
+                        "read_csv"
+                            | "read_csv_auto"
+                            | "read_json"
+                            | "read_json_auto"
+                            | "read_ndjson"
+                            | "read_ndjson_auto"
+                            | "read_parquet"
+                            | "parquet_scan"
+                    ) {
+                        if is_forbidden_function(&reader) {
+                            return ControlFlow::Break(HarnessError::sandbox_violation(
+                                "文件直查不支持该表函数",
+                            ));
+                        }
+                        return ControlFlow::Continue(());
+                    }
+                    match args.args.first_mut() {
+                        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))) => {
+                            match &mut v.value {
+                                Value::SingleQuotedString(path) => Some(path),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                } else if let [sqlparser::ast::ObjectNamePart::Identifier(ident)] = &mut name.0[..]
+                {
+                    if ident.quote_style != Some('\'') {
+                        return ControlFlow::Continue(());
+                    }
+                    Some(&mut ident.value)
+                } else {
+                    return ControlFlow::Continue(());
+                };
+                let Some(path) = literal else {
+                    return ControlFlow::Break(HarnessError::sandbox_violation(
+                        "请使用单个文件路径字符串",
+                    ));
+                };
+                match (self.0)(path) {
+                    Ok(abs) => *path = abs,
+                    Err(err) => return ControlFlow::Break(err),
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut statements = Parser::parse_sql(&DuckDbDialect {}, sql)
+        .map_err(|e| HarnessError::new(format!("SQL 语法错误: {e}")))?;
+    let [stmt @ Statement::Query(_)] = &mut statements[..] else {
+        return Err(HarnessError::sandbox_violation(
+            "文件直查仅支持一条 SELECT 查询",
+        ));
+    };
+    if let ControlFlow::Break(err) = VisitMut::visit(stmt, &mut Paths(resolve)) {
+        return Err(err);
+    }
+    Ok(stmt.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

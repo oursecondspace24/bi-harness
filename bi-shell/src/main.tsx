@@ -1,12 +1,14 @@
-import { StrictMode } from 'react';
+import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import './themes/styles.css';
 import './studio/workbench.css';
 import './studio/studio.css';
 import { initializeAppearance } from './components/appearance';
 import { initPlatformConnection } from './platform/bridge';
-import { BoardDisplay } from './studio/BoardDisplay';
-import { StudioApp } from './studio/StudioApp';
+import { StudioDesign } from './studio/StudioDesign';
+
+const StudioApp = lazy(() => import('./studio/StudioApp').then((m) => ({ default: m.StudioApp })));
+const BoardDisplay = lazy(() => import('./studio/BoardDisplay').then((m) => ({ default: m.BoardDisplay })));
 
 async function bootstrap() {
   initializeAppearance();
@@ -29,9 +31,15 @@ async function bootstrap() {
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       {params.get('display') === 'board' ? (
-        <BoardDisplay projectId={params.get('project') || ''} documentId={params.get('document') || ''} />
+        <Suspense fallback={<div role="status">正在加载看板…</div>}>
+          <BoardDisplay projectId={params.get('project') || ''} documentId={params.get('document') || ''} />
+        </Suspense>
       ) : (
-        <StudioApp />
+        <StudioDesign>
+          <Suspense fallback={<div role="status">正在加载工作区…</div>}>
+            <StudioApp />
+          </Suspense>
+        </StudioDesign>
       )}
     </StrictMode>,
   );

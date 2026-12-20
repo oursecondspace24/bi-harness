@@ -378,6 +378,10 @@ async fn session_enqueue(
             target_widget_id,
             target_subcard,
             revision,
+            body.get("active_global_filters")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
         )
     })
     .await?;

@@ -35,9 +35,23 @@ export function readAppearance(): Appearance {
   }
 }
 const systemDark = window.matchMedia?.('(prefers-color-scheme: dark)');
+const listeners = new Set<() => void>();
+function resolveAppearance(look: Appearance) {
+  const dark = look.theme === 'dark' || (look.theme === 'system' && systemDark?.matches);
+  return { look, mode: dark ? 'dark' : 'light' } as const;
+}
+let snapshot = resolveAppearance(readAppearance());
+export const currentAppearance = () => snapshot;
+export function subscribeAppearance(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 function apply(v: Appearance) {
   const root = document.documentElement;
-  const dark = v.theme === 'dark' || (v.theme === 'system' && systemDark?.matches);
+  snapshot = resolveAppearance(v);
+  const dark = snapshot.mode === 'dark';
   root.dataset.uiTheme = dark ? 'dark' : 'light';
   root.dataset.density = v.density;
   root.style.colorScheme = dark ? 'dark' : 'light';
@@ -45,6 +59,7 @@ function apply(v: Appearance) {
   root.style.setProperty('--ui-font-size', `${v.fontSize}px`);
   root.style.setProperty('--ui-code-size', `${v.codeSize}px`);
   root.style.setProperty('--ui-space', v.density === 'compact' ? '6px' : '10px');
+  listeners.forEach((listener) => listener());
 }
 export function saveAppearance(v: Appearance) {
   apply(v);
@@ -56,7 +71,7 @@ export function saveAppearance(v: Appearance) {
 }
 export function initializeAppearance() {
   apply(readAppearance());
-  systemDark?.addEventListener?.('change', () => apply(readAppearance()));
+  systemDark?.addEventListener?.('change', () => apply(snapshot.look));
   window.addEventListener('storage', (e) => {
     if (e.key === key) apply(readAppearance());
   });

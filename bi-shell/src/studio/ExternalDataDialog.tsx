@@ -1,5 +1,6 @@
+import { Button, Checkbox } from '@crackrammer/prism-design-react';
 import { useEffect, useState } from 'react';
-import { Checkbox, Dialog, Select } from '../components/ui';
+import { Dialog, Select } from '../components/ui';
 import { IconFolder, IconPlus, IconRefresh } from '../components/Icons';
 import { confirmAction, isTauriRuntime } from '../platform/bridge';
 import type { Board } from './Harness';
@@ -184,11 +185,11 @@ export function ExternalDataDialog({
         <>
           {picker ? (
             <>
-              <button className="cdx-btn" disabled={busy} onClick={() => choose()}>
+              <Button preset="secondary" disabled={busy} onClick={() => choose()}>
                 返回
-              </button>
-              <button
-                className="cdx-btn cdx-btn-dark"
+              </Button>
+              <Button
+                preset="primary"
                 disabled={
                   busy ||
                   !location.trim() ||
@@ -203,12 +204,12 @@ export function ExternalDataDialog({
                     : tables.length
                       ? `引用 ${selected.length} 张表`
                       : '读取表结构'}
-              </button>
+              </Button>
             </>
           ) : (
-            <button className="cdx-btn cdx-btn-dark" disabled={busy} onClick={close}>
+            <Button preset="primary" disabled={busy} onClick={close}>
               完成
-            </button>
+            </Button>
           )}
         </>
       }
@@ -217,15 +218,15 @@ export function ExternalDataDialog({
         {error && (
           <div role="alert" className="bih-error-box">
             {error}{' '}
-            <button
-              className="cdx-btn"
+            <Button
+              preset="secondary"
               onClick={() => {
                 fail('');
                 reload((v) => v + 1);
               }}
             >
               重新读取
-            </button>
+            </Button>
           </div>
         )}
         {picker ? (
@@ -251,9 +252,9 @@ export function ExternalDataDialog({
                 }}
               />
               {isTauriRuntime() && (
-                <button className="cdx-btn" disabled={busy} onClick={() => void browse()}>
+                <Button preset="secondary" disabled={busy} onClick={() => void browse()}>
                   <IconFolder /> 浏览…
-                </button>
+                </Button>
               )}
             </div>
             {!!tables.length && (
@@ -261,6 +262,7 @@ export function ExternalDataDialog({
                 <div className="hs-external-line">
                   <label>
                     <Checkbox
+                      wrapLabel={false}
                       checked={selected.length === tables.length}
                       onChange={(e) =>
                         list(
@@ -279,6 +281,7 @@ export function ExternalDataDialog({
                   <div key={i} className="hs-external-line">
                     <label>
                       <Checkbox
+                        wrapLabel={false}
                         checked={t.selected}
                         disabled={busy}
                         onChange={(e) =>
@@ -305,13 +308,13 @@ export function ExternalDataDialog({
           <>
             <p>默认只保存引用，本机保留只读快照。分享前可导入表快照（打包所引用表/工作表的全部行列，不做字段裁剪）或完整原文件，再保存看板。</p>
             <div className="hs-external-line">
-              <button className="cdx-btn" disabled={busy} onClick={() => choose({ kind: 'add' })}>
+              <Button preset="secondary" disabled={busy} onClick={() => choose({ kind: 'add' })}>
                 <IconPlus /> 添加数据
-              </button>
+              </Button>
               {!!sources.length && (
-                <button className="cdx-btn" disabled={busy} onClick={() => choose({ kind: 'directory' })}>
+                <Button preset="secondary" disabled={busy} onClick={() => choose({ kind: 'directory' })}>
                   按目录重连
-                </button>
+                </Button>
               )}
             </div>
             {!sources.length && <p className="hs-external-empty">此看板尚未引用外部文件</p>}
@@ -337,24 +340,24 @@ export function ExternalDataDialog({
                   >
                     {options}
                   </Select>
-                  <button
-                    className="cdx-btn"
+                  <Button
+                    preset="secondary"
                     disabled={busy || !s.connected}
                     onClick={() => void run('refresh', { source_ids: [s.source_id] })}
                   >
                     <IconRefresh /> 刷新
-                  </button>
-                  <button className="cdx-btn" disabled={busy} onClick={() => choose({ kind: 'file', source: s })}>
+                  </Button>
+                  <Button preset="secondary" disabled={busy} onClick={() => choose({ kind: 'file', source: s })}>
                     重连
-                  </button>
+                  </Button>
                 </div>
                 {missingOriginal(s) ? (
                   <div className="hs-external-line" role="alert">
                     <span>无法打包完整原文件。请{s.connected ? '刷新或重连' : '重连'}源文件。</span>
                     {s.available && (
-                      <button className="cdx-btn" disabled={busy} onClick={() => void pack('snapshot', s)}>
+                      <Button preset="secondary" disabled={busy} onClick={() => void pack('snapshot', s)}>
                         改用表快照
-                      </button>
+                      </Button>
                     )}
                   </div>
                 ) : (
@@ -379,9 +382,9 @@ export function ExternalDataDialog({
                 >
                   {options}
                 </Select>
-                <button className="cdx-btn" disabled={busy} onClick={() => void pack(batch)}>
+                <Button preset="secondary" disabled={busy} onClick={() => void pack(batch)}>
                   {batch === 'reference' ? '全部改为仅引用' : '全部导入看板'}
-                </button>
+                </Button>
               </div>
             )}
             <div className="hs-external-line">

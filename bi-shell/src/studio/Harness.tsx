@@ -1,4 +1,5 @@
-import { Combobox, Select, Checkbox, Tooltip } from '../components/ui';
+import { Button, Checkbox } from '@crackrammer/prism-design-react';
+import { Combobox, Select, Tooltip } from '../components/ui';
 import { useState, useEffect, useRef } from 'react';
 import type { LLMModelOption } from '../types';
 import { NativeDialog } from './NativeDialog';
@@ -180,9 +181,9 @@ export function BoardDialog({
           />
         </label>
         {action === 'save' && isTauriRuntime() && (
-          <button
+          <Button
             type="button"
-            className="cdx-btn"
+            preset="secondary"
             disabled={busy}
             onClick={async () => {
               const { save } = await import('@tauri-apps/plugin-dialog');
@@ -194,11 +195,11 @@ export function BoardDialog({
             }}
           >
             选择位置…
-          </button>
+          </Button>
         )}
         {action === 'create' && legacy && (
           <label>
-            <Checkbox checked={copy} onChange={(e) => setCopy(e.target.checked)} /> 从原 page.json 复制（保留原文件）
+            <Checkbox wrapLabel={false} checked={copy} onChange={(e) => setCopy(e.target.checked)} /> 从原 page.json 复制（保留原文件）
           </label>
         )}
         {action === 'save' && board?.format_version === 3 && (
@@ -214,6 +215,7 @@ export function BoardDialog({
               {tables.map((t) => (
                 <label key={t}>
                   <Checkbox
+                    wrapLabel={false}
                     disabled={busy}
                     checked={selected.includes(t)}
                     onChange={(e) => setSelected(e.target.checked ? [...selected, t] : selected.filter((n) => n !== t))}
@@ -233,9 +235,9 @@ export function BoardDialog({
           </>
         )}
         {error && <span role="alert">{error}</span>}
-        <button className="cdx-btn cdx-btn-dark" disabled={busy || (action === 'save' && !name.trim())}>
+        <Button type="submit" preset="primary" disabled={busy || (action === 'save' && !name.trim())}>
           {busy ? '处理中…' : action === 'create' ? '创建并打开' : '保存文件'}
-        </button>
+        </Button>
       </form>
     </NativeDialog>
   );
@@ -411,14 +413,14 @@ function ProviderEditor({
               ))}
             </Combobox>
           )}
-          <button
+          <Button
             type="button"
-            className="cdx-btn"
+            preset="secondary"
             disabled={!!busy || !/^https?:\/\/\S+$/.test(url) || (!sameConnection && !key.trim() && !localEndpoint)}
             onClick={() => void refresh()}
           >
             {busy === 'refresh' ? '正在刷新…' : '刷新模型'}
-          </button>
+          </Button>
         </div>
         {discovered && <small role="status">已获取 {discovered.length} 个模型，可选择或手动填写默认模型 ID。</small>}
         <label>
@@ -427,12 +429,12 @@ function ProviderEditor({
         </label>
         {error && <small role="alert">{error}</small>}
         <div className="pref-actions">
-          <button type="button" className="cdx-btn" disabled={!!busy} onClick={close}>
+          <Button type="button" preset="secondary" disabled={!!busy} onClick={close}>
             取消
-          </button>
-          <button className="cdx-btn cdx-btn-dark" disabled={!!busy}>
+          </Button>
+          <Button type="submit" preset="primary" disabled={!!busy}>
             {busy === 'save' ? '保存中…' : '保存服务商'}
-          </button>
+          </Button>
         </div>
       </form>
     </NativeDialog>
@@ -567,9 +569,9 @@ export function ModelCenter({
       <h3>服务商与可用模型 · {models(providers).length} 个模型</h3>
       <small>在此添加其他 API 服务商、刷新模型、配置思考强度并测速。</small>
       <div className="hs-stack">
-        <button type="button" className="cdx-btn" disabled={busy || changingProvider} onClick={() => editProvider('new')}>
+        <Button type="button" preset="secondary" disabled={busy || changingProvider} onClick={() => editProvider('new')}>
           添加服务商
-        </button>
+        </Button>
         {providerEditor && (
           <ProviderEditor
             provider={providerEditor === 'new' ? undefined : providerEditor}
@@ -586,27 +588,27 @@ export function ModelCenter({
               {p.name} · {p.models.length}
             </b>
             {p.id !== activeProvider && (p.id === 'manual' || p.id.length === 32) && (
-              <button
+              <Button
                 type="button"
-                className="cdx-btn"
+                preset="secondary"
                 disabled={busy || changingProvider}
                 onClick={() => void setDefault(p)}
               >
                 设为默认
-              </button>
+              </Button>
             )}
             {p.id.length === 32 && (
-              <button
+              <Button
                 type="button"
-                className="cdx-btn"
+                preset="secondary"
                 disabled={busy || changingProvider}
                 onClick={() => editProvider(p)}
               >
                 编辑
-              </button>
+              </Button>
             )}
-            <button
-              className="cdx-btn"
+            <Button
+              preset="secondary"
               disabled={busy || changingProvider}
               onClick={async () => {
                 try {
@@ -622,10 +624,10 @@ export function ModelCenter({
               }}
             >
               刷新
-            </button>
+            </Button>
             {p.id.length === 32 && (
-              <button
-                className="cdx-btn"
+              <Button
+                preset="secondary"
                 disabled={busy || changingProvider}
                 onClick={async () => {
                   try {
@@ -638,7 +640,7 @@ export function ModelCenter({
                 }}
               >
                 移除
-              </button>
+              </Button>
             )}
           </div>
         ))}
@@ -673,14 +675,15 @@ export function ModelCenter({
               </Tooltip>
               <label title={m.modelId}>
                 <Checkbox
+                  wrapLabel={false}
                   disabled={busy}
                   checked={chosen.includes(m.id)}
                   onChange={(e) => choose(e.target.checked ? [...chosen, m.id] : chosen.filter((id) => id !== m.id))}
                 />{' '}
                 {m.label}
               </label>
-              <button
-                className="cdx-btn"
+              <Button
+                preset="secondary"
                 aria-label={`设置思考强度 ${m.label}`}
                 onClick={() => {
                   const [pid, ...parts] = m.id.split('::');
@@ -696,9 +699,9 @@ export function ModelCenter({
                 }}
               >
                 思考强度{m.defaultEffort !== 'default' && ` · ${levels.find(([id]) => id === m.defaultEffort)?.[1]}`}
-              </button>
-              <button
-                className="cdx-btn"
+              </Button>
+              <Button
+                preset="secondary"
                 aria-label={`设置上下文窗口 ${m.label}`}
                 onClick={() => {
                   const [pid, ...parts] = m.id.split('::');
@@ -718,7 +721,7 @@ export function ModelCenter({
                 }}
               >
                 上下文窗口
-              </button>
+              </Button>
               <small>
                 {m.contextWindowConfigured ? '窗口' : m.contextWindowAdvertised ? '服务商' : '估算'} · {m.contextWindow.toLocaleString()} tokens
               </small>
@@ -727,13 +730,13 @@ export function ModelCenter({
           ))}
           {!filtered.length && <small>暂无匹配的模型</small>}
         </div>
-        <button
-          className="cdx-btn"
+        <Button
+          preset="secondary"
           disabled={!chosen.length && !busy}
           onClick={() => (busy ? ctrl.current?.abort() : void run())}
         >
           {busy ? '取消测速' : `测试选中模型 (${chosen.length}) · 会产生 API 调用`}
-        </button>
+        </Button>
       </div>
       {editing && (
         <NativeDialog
@@ -742,8 +745,8 @@ export function ModelCenter({
           onClose={() => edit(undefined)}
           busy={saving}
           footer={
-            <button
-              className="cdx-btn cdx-btn-dark"
+            <Button
+              preset="primary"
               disabled={saving}
               onClick={async () => {
                 save(true);
@@ -764,7 +767,7 @@ export function ModelCenter({
               }}
             >
               保存
-            </button>
+            </Button>
           }
         >
           <b>{editing.label}</b>
@@ -784,7 +787,7 @@ export function ModelCenter({
           </label>
           <small>跟随默认值的会话从下一条消息起生效。单独设置过强度的会话保留原选择。</small>
           <label>
-            <Checkbox checked={editing.auto} onChange={(e) => edit({ ...editing, auto: e.target.checked })} />{' '}
+            <Checkbox wrapLabel={false} checked={editing.auto} onChange={(e) => edit({ ...editing, auto: e.target.checked })} />{' '}
             自动识别该模型支持的档位
           </label>
           {editing.auto && editing.unverified && (
@@ -795,6 +798,7 @@ export function ModelCenter({
             {levels.map(([id, title]) => (
               <label key={id}>
                 <Checkbox
+                  wrapLabel={false}
                   disabled={editing.auto}
                   checked={available.includes(id)}
                   onChange={(e) =>
@@ -819,8 +823,8 @@ export function ModelCenter({
           onClose={() => editWindow(undefined)}
           busy={windowSaving}
           footer={
-            <button
-              className="cdx-btn cdx-btn-dark"
+            <Button
+              preset="primary"
               disabled={windowSaving}
               onClick={async () => {
                 const value = windowEditing.tokens.trim();
@@ -848,7 +852,7 @@ export function ModelCenter({
               }}
             >
               保存窗口
-            </button>
+            </Button>
           }
         >
           <b>{windowEditing.label}</b>

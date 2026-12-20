@@ -11,7 +11,7 @@ use bih_domains::{
     ProjectMemoryManager, SkillManager, SourceManager,
 };
 use bih_page::{
-    changes, documents, export_page, external, get_block_schema, list_all_schemas, models,
+    changes, documents, export::{export_with_options, ExportOptions}, external, get_block_schema, list_all_schemas, models,
     PageManager,
 };
 use serde_json::{json, Value};
@@ -1085,7 +1085,12 @@ fn dispatch_json_tool(ws: &Workspace, name: &str, args: &Value) -> HarnessResult
                 s_opt_nonempty(args, "project_id"),
                 s_opt(args, "document_id").unwrap_or(""),
             )?;
-            export_page(ws, &p, s_opt(args, "mode").unwrap_or("snapshot"), None)
+            export_with_options(ws, &p, None, &ExportOptions {
+                mode: s_opt(args, "mode").unwrap_or("snapshot").into(),
+                wasm_runtime: s_opt(args, "wasm_runtime").unwrap_or("inline").into(),
+                with_lineage: b_opt(args, "with_lineage", false),
+                ..Default::default()
+            })
         }
 
         "doc_list" => {

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 import typer
-import uvicorn
 
 from bi_harness.agent.prompt_builder import build_system_prompt
 from bi_harness.assets.manager import AssetManager
@@ -24,13 +23,11 @@ from bi_harness.doc.manager import DataDocManager
 from bi_harness.explore.manager import ExploreManager
 from bi_harness.export.exporter import export_page
 from bi_harness.export.verifier import verify_exported_html_in_browser
-from bi_harness.mcp_server.server import create_mcp_server
 from bi_harness.memory.manager import ProjectMemoryManager, search_workspace_memory
 from bi_harness.page import changes, documents, external, models
 from bi_harness.page.manager import PageManager
 from bi_harness.page.schemas import get_block_schema, list_all_schemas
 from bi_harness.sandbox.runner import run_python_sandbox
-from bi_harness.server.app import create_app
 from bi_harness.skills.manager import SkillManager
 from bi_harness.sources.manager import SourceManager
 from bi_harness.views.manager import list_views, refresh_all_views, upsert_view
@@ -1081,6 +1078,10 @@ def cmd_serve(
     """Launch the local BI Harness Studio GUI & live SSE server (also used as Tauri Sidecar)."""
     import socket
 
+    import uvicorn
+
+    from bi_harness.server.app import create_app
+
     auth_token = ""
     if token_stdin:
         auth_token = sys.stdin.readline().strip()
@@ -1160,6 +1161,8 @@ def cmd_mcp(
     transport: str = typer.Option("stdio", "--transport", help="stdio|streamable-http"),
 ):
     """Launch the BI Harness Studio MCP Server."""
+    from bi_harness.mcp_server.server import create_mcp_server
+
     ws = Workspace()
     server = create_mcp_server(ws)
     server.run(transport=transport)  # type: ignore[arg-type]

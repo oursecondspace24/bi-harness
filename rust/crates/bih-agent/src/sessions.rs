@@ -7,12 +7,39 @@ use bih_core::{
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use uuid::Uuid;
+
+// Cache only sidebar metadata. Transcripts and tool results stay request-local.
+#[derive(PartialEq, Eq)]
+struct LogStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, i64, i64),
+}
+
+impl LogStamp {
+    fn read(path: &std::path::Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let stat = fs::metadata(path).ok()?;
+        Some(Self {
+            len: stat.len(),
+            modified: stat.modified().ok()?,
+            #[cfg(unix)]
+            identity: (stat.ino(), stat.ctime(), stat.ctime_nsec()),
+        })
+    }
+}
+
+type SidebarCache = HashMap<PathBuf, (LogStamp, Value)>;
+static SIDEBAR: OnceLock<Mutex<SidebarCache>> = OnceLock::new();
 
 fn safe_sid_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -69,59 +96,226 @@ impl Journal {
         Ok(())
     }
 
-    pub fn append(&self, mut record: Value) -> HarnessResult<usize> {
+    // All native writers (including multiple desktop processes) take the same
+    // sidecar lock. Do not lock events.jsonl itself, as readers need to stream it.
+    fn writer_lock(&self) -> HarnessResult<fs::File> {
         self.validate_sid()?;
-        let dir = self.session_dir();
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(self.session_dir())?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.session_dir().join("writer.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    pub fn append(&self, record: Value) -> HarnessResult<usize> {
+        let _lock = self.writer_lock()?;
+        // A cancel, an explicit send, and the scheduler may race for one item.
+        if matches!(
+            record["kind"].as_str(),
+            Some("turn_start" | "queue_remove" | "queue_prioritize")
+        ) {
+            if let Some(qid) = record["queue_id"].as_str() {
+                self.queued_item(qid)?;
+            }
+        }
+        self.append_locked(record)
+    }
+
+    fn append_locked(&self, mut record: Value) -> HarnessResult<usize> {
         let fp = self.events_file();
-        let seq = if fp.is_file() {
-            BufReader::new(fs::File::open(&fp)?).lines().count() + 1
-        } else {
-            1
-        };
+        let mut f = OpenOptions::new()
+            .read(true)
+            .create(true)
+            .append(true)
+            .open(fp)?;
+        let mut reader = BufReader::new(&f);
+        let mut last = Vec::new();
+        #[derive(serde::Deserialize)]
+        struct Sequence {
+            seq: usize,
+        }
+        let mut count = 0;
+        let mut highest = 0;
+        // Preserve a torn final record verbatim but never concatenate the next event to it.
+        while !reader.fill_buf()?.is_empty() {
+            last.clear();
+            reader.read_until(b'\n', &mut last)?;
+            count += 1;
+            if let Ok(event) = serde_json::from_slice::<Sequence>(&last) {
+                highest = highest.max(event.seq);
+            }
+        }
+        let seq = count
+            .max(highest)
+            .checked_add(1)
+            .ok_or_else(|| HarnessError::new("会话序号超出范围"))?;
         if let Some(obj) = record.as_object_mut() {
             obj.insert("seq".into(), json!(seq));
             obj.entry("at").or_insert_with(|| json!(utc_now_iso()));
         }
-        let mut f = OpenOptions::new().create(true).append(true).open(&fp)?;
-        writeln!(f, "{}", serde_json::to_string(&record)?)?;
+        let mut encoded = Vec::new();
+        if !last.is_empty() && !last.ends_with(b"\n") {
+            encoded.push(b'\n');
+        }
+        serde_json::to_writer(&mut encoded, &record)?;
+        encoded.push(b'\n');
+        f.write_all(&encoded)?;
+        f.sync_data()?;
         Ok(seq)
     }
 
-    pub fn events(&self, after: usize) -> Vec<Value> {
-        if self.sid == "new" {
-            return Vec::new();
-        }
-        let fp = self.events_file();
-        let Ok(file) = fs::File::open(&fp) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for (idx, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
-            let seq = idx + 1;
-            if seq <= after {
-                continue;
-            }
-            if let Ok(mut v) = serde_json::from_str::<Value>(&line) {
-                if let Some(obj) = v.as_object_mut() {
-                    obj.entry("seq").or_insert_with(|| json!(seq));
+    fn read_events(file: fs::File, after: usize) -> impl Iterator<Item = std::io::Result<Value>> {
+        // A truncated UTF-8 sequence only invalidates its own line.
+        BufReader::new(file)
+            .split(b'\n')
+            .enumerate()
+            .filter_map(move |(idx, line)| {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(err) => return Some(Err(err)),
+                };
+                let mut event = serde_json::from_slice::<Value>(&line).ok()?;
+                let seq = event
+                    .as_object_mut()?
+                    .entry("seq")
+                    .or_insert_with(|| json!(idx + 1));
+                if seq.as_u64().unwrap_or((idx + 1) as u64) <= after as u64 {
+                    return None;
                 }
-                out.push(v);
-            }
-        }
-        out
+                Some(Ok(event))
+            })
     }
 
-    pub fn snapshot(&self) -> Value {
+    fn iter_events(&self, after: usize) -> impl Iterator<Item = Value> {
+        let file = if self.validate_sid().is_err() {
+            None
+        } else {
+            fs::File::open(self.events_file()).ok()
+        };
+        file.into_iter()
+            .flat_map(move |f| Self::read_events(f, after))
+            .map_while(Result::ok)
+    }
+
+    pub fn events(&self, after: usize) -> Vec<Value> {
+        self.iter_events(after).collect()
+    }
+
+    fn initial_meta(&self) -> Map<String, Value> {
         let mut meta = Map::new();
         meta.insert("session_id".into(), json!(self.sid));
         meta.insert("title".into(), json!("新对话"));
+        meta.insert("pinned".into(), json!(false));
+        meta.insert("archived".into(), json!(false));
         meta.insert("planner".into(), json!(""));
         meta.insert("effort".into(), json!("default"));
         meta.insert("permission_mode".into(), Value::Null);
         meta.insert("document_id".into(), Value::Null);
         meta.insert("updated_at".into(), json!(""));
 
+        meta
+    }
+
+    // The sidebar and the full conversation must project identical session fields.
+    fn update_meta(&self, meta: &mut Map<String, Value>, ev: &Value) {
+        let (kind, data) = if let Some(kind) = ev.get("kind") {
+            (kind.as_str().unwrap_or(""), ev)
+        } else if ev["session_id"] == self.sid {
+            let kind = ev["type"].as_str().unwrap_or("");
+            if !matches!(
+                kind,
+                "meta"
+                    | "message"
+                    | "queued"
+                    | "withdrawn"
+                    | "queue_priority"
+                    | "queue_paused"
+                    | "queue_promoted"
+                    | "checkpoint"
+            ) {
+                return;
+            }
+            (kind, &ev["data"])
+        } else {
+            return;
+        };
+        if let Some(at) = ev.get("at").and_then(Value::as_str) {
+            meta.insert("updated_at".into(), json!(at));
+        }
+        if kind == "meta" {
+            for k in [
+                "title",
+                "planner",
+                "effort",
+                "permission_mode",
+                "document_id",
+                "pinned",
+                "archived",
+            ] {
+                if let Some(v) = data.get(k) {
+                    let value = match (k, v.as_str()) {
+                        ("planner", Some(s)) if s.starts_with("claude::") => {
+                            json!(s.replacen("claude::", "manual::", 1))
+                        }
+                        _ => v.clone(),
+                    };
+                    meta.insert(k.into(), value);
+                }
+            }
+        } else if matches!(meta["title"].as_str(), Some("新对话" | "新会话")) {
+            let title = match kind {
+                "turn_start" => data["message"]
+                    .as_str()
+                    .map(|m| m.trim().chars().take(28).collect::<String>()),
+                "message" if data["role"] == "user" => data["content"]
+                    .as_str()
+                    .map(|m| m.chars().take(40).collect()),
+                _ => None,
+            };
+            if let Some(title) = title.filter(|s| !s.is_empty()) {
+                meta.insert("title".into(), Value::String(title));
+            }
+        }
+    }
+
+    fn sidebar_meta(&self) -> Value {
+        let path = self.events_file();
+        let stamp = LogStamp::read(&path);
+        let cache = SIDEBAR.get_or_init(Mutex::default);
+        if let Some((cached, value)) = cache.lock().unwrap().get(&path) {
+            if Some(cached) == stamp.as_ref() {
+                return value.clone();
+            }
+        }
+        let mut meta = self.initial_meta();
+        let Ok(file) = fs::File::open(&path) else {
+            return Value::Object(meta);
+        };
+        for record in Self::read_events(file, 0) {
+            let Ok(ev) = record else {
+                return Value::Object(meta);
+            };
+            self.update_meta(&mut meta, &ev);
+        }
+        let result = Value::Object(meta);
+        // No I/O under the cache lock. Don't cache a partial read across an append.
+        if let Some(stamp) = stamp.filter(|s| Some(s) == LogStamp::read(&path).as_ref()) {
+            let mut entries = cache.lock().unwrap();
+            if entries.len() >= 1024 && !entries.contains_key(&path) {
+                if let Some(key) = entries.keys().next().cloned() {
+                    entries.remove(&key);
+                }
+            }
+            entries.insert(path, (stamp, result.clone()));
+        }
+        result
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let mut meta = self.initial_meta();
         if self.sid == "new" {
             let g = load_global_settings();
             if let Some(p) = g.get("default_planner").and_then(Value::as_str) {
@@ -143,53 +337,125 @@ impl Journal {
             });
         }
 
-        let evs = self.events(0);
-        let mut messages: Vec<Value> = Vec::new();
-        let mut history: Vec<Value> = Vec::new();
+        // Projects predating journals stored the default conversation in one array.
+        let mut messages: Vec<Value> = if self.sid == "default" {
+            fs::read(self.project.chat_history_path())
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut history = messages.clone();
         let mut queued: Vec<Value> = Vec::new();
         let mut unfinished: Option<Value> = None;
 
-        for ev in evs {
-            if let Some(at) = ev.get("at").and_then(Value::as_str) {
-                meta.insert("updated_at".into(), json!(at));
-            }
-            let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
-            match kind {
-                "meta" => {
-                    for k in ["title", "planner", "effort", "permission_mode", "document_id"] {
-                        if let Some(v) = ev.get(k) {
-                            meta.insert(k.into(), v.clone());
-                        }
-                    }
+        for raw in self.iter_events(0) {
+            self.update_meta(&mut meta, &raw);
+            // Python journals use an envelope. Keep their message payloads intact,
+            // including citations and tool results. Never rewrite the original log.
+            let mut ev = raw;
+            if ev.get("kind").is_none() {
+                if ev["session_id"] != self.sid {
+                    continue;
                 }
+                let mut data = ev["data"].clone();
+                match ev["type"].as_str().unwrap_or("") {
+                    "import" => {
+                        if let Some(items) = data.as_array() {
+                            messages = items.clone();
+                            history = messages.clone();
+                        }
+                        continue;
+                    }
+                    "message" if data.is_object() => {
+                        queued.retain(|q| q["id"] != ev["turn_id"]);
+                        if data["role"] == "user" {
+                            unfinished = Some(ev.clone());
+                        } else {
+                            unfinished = None;
+                            if matches!(
+                                data["status"].as_str(),
+                                Some("cancelled" | "error" | "interrupted")
+                            ) {
+                                for q in &mut queued {
+                                    q["paused"] = json!(true);
+                                }
+                            }
+                        }
+                        messages.push(data.clone());
+                        history.push(data);
+                        continue;
+                    }
+                    "meta" => continue,
+                    "checkpoint" if data.is_object() => {
+                        data["kind"] = json!("checkpoint");
+                        data["archived_count"] = data["count"].clone();
+                    }
+                    "queued" if data.is_object() => {
+                        data["kind"] = json!("queue_add");
+                        data["queue_id"] = ev["turn_id"].clone();
+                        data["permission_mode"] = data["permission"].clone();
+                        data["effort"] = data["options"]["effort"].clone();
+                    }
+                    "withdrawn" => data = json!({"kind":"queue_remove","queue_id":ev["turn_id"]}),
+                    "queue_priority" | "queue_promoted" => {
+                        data = json!({"kind":"queue_prioritize","queue_id":ev["turn_id"],"resume":ev["type"] == "queue_promoted"});
+                    }
+                    "queue_paused" => {
+                        if let Some(ids) = data["ids"].as_array() {
+                            for q in &mut queued {
+                                if ids.contains(&q["id"]) {
+                                    q["paused"] = json!(true);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                }
+                data["at"] = ev["at"].clone();
+                ev = data;
+            }
+            match ev.get("kind").and_then(Value::as_str).unwrap_or("") {
                 "turn_start" => {
+                    // Starting a queued turn consumes precisely that item in the same log record.
+                    if let Some(id) = ev["queue_id"].as_str() {
+                        queued.retain(|q| q["id"] != id);
+                    }
                     let msg = json!({
                         "role": "user",
+                        "job_id": ev["turn_id"],
+                        "document_id": ev["document_id"],
+                        "target_widget_id": ev["target_widget_id"],
+                        "target_subcard": ev["target_subcard"],
+                        "command_mode": ev["command_mode"],
+                        "options": ev["options"],
                         "content": ev.get("message").cloned().unwrap_or(json!("")),
                         "image_ids": ev.get("image_ids").cloned().unwrap_or(json!([])),
                         "file_refs": ev.get("file_refs").cloned().unwrap_or(json!([])),
                         "at": ev.get("at").cloned().unwrap_or(json!("")),
                         "turn_id": ev.get("turn_id").cloned().unwrap_or(Value::Null),
                     });
-                    if meta.get("title").and_then(Value::as_str) == Some("新对话") {
-                        if let Some(m) = ev.get("message").and_then(Value::as_str) {
-                            let title: String = m.trim().chars().take(28).collect();
-                            if !title.is_empty() {
-                                meta.insert("title".into(), json!(title));
-                            }
-                        }
-                    }
                     messages.push(msg.clone());
                     history.push(msg);
                     unfinished = Some(ev.clone());
                 }
                 "turn_end" => {
+                    if ev["status"].as_str().is_some_and(|s| s != "ok") {
+                        for q in &mut queued {
+                            q["paused"] = json!(true);
+                        }
+                    }
                     let content = ev
                         .get("assistant_message")
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let msg = json!({
                         "role": "assistant",
+                        "job_id": ev["turn_id"],
+                        "document_id": ev["document_id"],
+                        "goal_checklist": ev["goal_checklist"],
                         "content": content,
                         "tool_calls": ev.get("tool_calls").cloned().unwrap_or(json!([])),
                         "status": ev.get("status").cloned().unwrap_or(json!("ok")),
@@ -202,15 +468,24 @@ impl Journal {
                 }
                 "checkpoint" => {
                     if let Some(summary) = ev.get("summary") {
-                        let archived = ev.get("archived_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let archived = ev
+                            .get("archived_count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
                         let drop_n = archived.min(history.len());
                         let mut next = vec![summary.clone()];
                         next.extend_from_slice(&history[drop_n..]);
                         history = next;
                     }
                 }
+                "queue_paused" => {
+                    for q in &mut queued {
+                        q["paused"] = json!(true);
+                    }
+                }
                 "queue_add" => {
-                    queued.push(ev.clone());
+                    ev["id"] = ev["queue_id"].clone();
+                    queued.push(ev);
                 }
                 "queue_remove" => {
                     let qid = ev.get("queue_id").and_then(Value::as_str).unwrap_or("");
@@ -222,7 +497,10 @@ impl Journal {
                         .iter()
                         .position(|q| q.get("queue_id").and_then(Value::as_str) == Some(qid))
                     {
-                        let item = queued.remove(pos);
+                        let mut item = queued.remove(pos);
+                        if ev["resume"] == true {
+                            item.as_object_mut().unwrap().remove("paused");
+                        }
                         queued.insert(0, item);
                     }
                 }
@@ -230,13 +508,13 @@ impl Journal {
             }
         }
 
-        json!({
-            "meta": Value::Object(meta),
-            "messages": messages,
-            "history": history,
-            "queued": queued,
-            "unfinished": unfinished,
-        })
+        Value::Object(Map::from_iter([
+            ("meta".into(), Value::Object(meta)),
+            ("messages".into(), Value::Array(messages)),
+            ("history".into(), Value::Array(history)),
+            ("queued".into(), Value::Array(queued)),
+            ("unfinished".into(), unfinished.unwrap_or(Value::Null)),
+        ]))
     }
 
     pub fn view(&self) -> Value {
@@ -259,6 +537,11 @@ impl Journal {
                 rec.insert(k.into(), v.clone());
             }
         }
+        for key in ["pinned", "archived"] {
+            if let Some(flag) = patch.get(key).and_then(Value::as_bool) {
+                rec.insert(key.into(), json!(flag));
+            }
+        }
         if let Some(pm) = patch.get("permission_mode") {
             if pm.is_null() {
                 rec.insert("permission_mode".into(), Value::Null);
@@ -272,22 +555,33 @@ impl Journal {
         Ok(self.snapshot()["meta"].clone())
     }
 
-    pub fn adopt_document(&self, document_id: &str) -> HarnessResult<()> {
-        if self.sid == "new" {
-            return Ok(());
+    pub fn adopt_document(&self, previous: &str, document_id: &str) -> HarnessResult<bool> {
+        let _lock = self.writer_lock()?;
+        if self.snapshot()["meta"]["document_id"]
+            .as_str()
+            .unwrap_or_default()
+            != previous
+        {
+            return Ok(false);
         }
-        let mut p = Map::new();
-        p.insert("document_id".into(), json!(document_id));
-        let _ = self.update(&p)?;
-        Ok(())
+        if previous != document_id {
+            self.append_locked(json!({"kind":"meta","document_id":document_id}))?;
+        }
+        Ok(true)
     }
 
-    pub fn interrupt_unfinished(&self, _unfinished: &Value) -> HarnessResult<()> {
-        if self.sid == "new" {
+    pub fn interrupt_unfinished(&self, unfinished: &Value) -> HarnessResult<()> {
+        if self.sid == "new" || unfinished.is_null() {
             return Ok(());
         }
-        self.append(json!({
+        let _lock = self.writer_lock()?;
+        if self.snapshot()["unfinished"] != *unfinished {
+            return Ok(());
+        }
+        self.append_locked(json!({
             "kind": "turn_end",
+            "turn_id": unfinished["turn_id"],
+            "document_id": unfinished["document_id"],
             "status": "interrupted",
             "assistant_message": "（上一次任务已中断）",
             "tool_calls": [],
@@ -299,13 +593,23 @@ impl Journal {
         &self,
         summary_msg: Value,
         archived_count: usize,
-        _before: &[Value],
-        _allow_appended: bool,
+        before: &[Value],
+        allow_appended: bool,
     ) -> HarnessResult<()> {
         if self.sid == "new" {
             return Ok(());
         }
-        self.append(json!({
+        if archived_count == 0 || archived_count > before.len() {
+            return Err(HarnessError::new("会话压缩范围无效"));
+        }
+        let _lock = self.writer_lock()?;
+        let current = self.history();
+        if !current.starts_with(before) || (!allow_appended && current.len() != before.len()) {
+            return Err(HarnessError::revision_conflict(
+                "会话历史已变化，请重新压缩。",
+            ));
+        }
+        self.append_locked(json!({
             "kind": "checkpoint",
             "summary": summary_msg,
             "archived_count": archived_count,
@@ -317,6 +621,7 @@ impl Journal {
         self.validate_sid()?;
         let qid = format!("q_{}", &Uuid::new_v4().simple().to_string()[..10]);
         item.insert("kind".into(), json!("queue_add"));
+        item.insert("id".into(), json!(qid));
         item.insert("queue_id".into(), json!(qid));
         item.insert("at".into(), json!(utc_now_iso()));
         let val = Value::Object(item);
@@ -324,33 +629,19 @@ impl Journal {
         Ok(val)
     }
 
-    pub fn remove_queued(&self, queue_id: &str) -> HarnessResult<()> {
+    pub fn queued_item(&self, queue_id: &str) -> HarnessResult<Value> {
         self.validate_sid()?;
-        self.append(json!({"kind": "queue_remove", "queue_id": queue_id}))?;
-        Ok(())
-    }
-
-    pub fn prioritize_queued(&self, queue_id: &str) -> HarnessResult<()> {
-        self.validate_sid()?;
-        self.append(json!({"kind": "queue_prioritize", "queue_id": queue_id}))?;
-        Ok(())
-    }
-
-    pub fn consume_queued(&self) -> HarnessResult<Option<Value>> {
-        let snap = self.snapshot();
-        let Some(first) = snap["queued"].as_array().and_then(|a| a.first()).cloned() else {
-            return Ok(None);
-        };
-        if let Some(qid) = first.get("queue_id").and_then(Value::as_str) {
-            self.remove_queued(qid)?;
-        }
-        Ok(Some(first))
+        self.snapshot()["queued"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == queue_id))
+            .cloned()
+            .ok_or_else(|| HarnessError::revision_conflict("消息已执行或已撤回"))
     }
 
     pub fn list(&self, current: Option<&Value>) -> Vec<Value> {
         let root = self.sessions_root();
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut has_default = false;
         if let Ok(entries) = fs::read_dir(&root) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -360,24 +651,30 @@ impl Journal {
                 let Some(sid) = p.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if !safe_sid_re().is_match(sid) {
+                if sid == "new" || !safe_sid_re().is_match(sid) {
                     continue;
                 }
-                seen.insert(sid.to_string());
-                let snap = if sid == self.sid {
-                    current
-                        .cloned()
-                        .unwrap_or_else(|| Journal::new(self.project.clone(), sid).snapshot())
-                } else {
-                    Journal::new(self.project.clone(), sid).snapshot()
-                };
-                out.push(snap["meta"].clone());
+                has_default |= sid == "default";
+                if sid == self.sid {
+                    if let Some(view) = current {
+                        out.push(view["meta"].clone());
+                        continue;
+                    }
+                }
+                out.push(Journal::new(self.project.clone(), sid).sidebar_meta());
             }
+        }
+        if !has_default && self.project.chat_history_path().is_file() {
+            out.push(Journal::new(self.project.clone(), "default").sidebar_meta());
         }
         out.sort_by(|a, b| {
             let ta = a.get("updated_at").and_then(Value::as_str).unwrap_or("");
             let tb = b.get("updated_at").and_then(Value::as_str).unwrap_or("");
-            tb.cmp(ta)
+            b["pinned"]
+                .as_bool()
+                .cmp(&a["pinned"].as_bool())
+                .then_with(|| tb.cmp(ta))
+                .then_with(|| a["session_id"].as_str().cmp(&b["session_id"].as_str()))
         });
         out
     }

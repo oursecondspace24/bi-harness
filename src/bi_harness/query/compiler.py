@@ -492,6 +492,8 @@ def compile_semantic_query(
             fld = s["field"]
             if fld not in valid_sort_fields and fld not in valid_cols:
                 raise HarnessError(f"Sort field '{fld}' is not selected in query.")
+            if fld not in valid_sort_fields:
+                used_cols.add(fld)
             direction = "DESC" if str(s.get("direction", "asc")).lower() == "desc" else "ASC"
             order_bits.append(f"{quote_ident(fld)} {direction}")
         sql_lines.append("ORDER BY " + ", ".join(order_bits))
@@ -657,4 +659,10 @@ def extract_query_columns_for_pruning(
             mapped = bindings.get(fid, fid)
             if mapped in valid_cols:
                 cols.add(mapped)
+    # A pure COUNT(*) requires the table's cardinality, not its data.
+    measures = query_spec.get("measures") or []
+    if measures and not query_spec.get("sql_query") and all(
+        m.get("op", "").lower() == "count" and m.get("column") in (None, "*") for m in measures
+    ):
+        return cols
     return cols or valid_cols

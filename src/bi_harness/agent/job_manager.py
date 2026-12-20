@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
 
@@ -223,6 +224,7 @@ class AgentJobManager:
         *,
         file_refs=None,
         effort=None,
+        filters=None,
         target_widget_id=None,
         target_subcard=None,
         revision=None,
@@ -237,6 +239,8 @@ class AgentJobManager:
         meta = Journal(project, sid).view()["meta"]
         if not project.document_id and meta["document_id"]:
             project = documents.document(project, meta["document_id"])
+        if filters is not None and not isinstance(filters, dict):
+            raise HarnessError("看板筛选条件必须是对象")
         opts = _turn_options(ws, meta, effort)
         if target_widget_id:
             item = changes.get_widget(PageManager(ws, project), target_widget_id)
@@ -249,6 +253,7 @@ class AgentJobManager:
             "message": message,
             "permission": permission(project, override)[0],
             "document_id": project.document_id,
+            "active_global_filters": deepcopy(filters or {}),
             "target_widget_id": target_widget_id,
             "target_subcard": clean_subcard,
             "revision": revision,
@@ -311,6 +316,7 @@ class AgentJobManager:
             target_subcard=item.get("target_subcard"),
             revision=item.get("revision"),
             subtree_revision=item.get("subtree_revision"),
+            filters=item.get("active_global_filters"),
             frozen_options=item.get("options"),
         )
         return {"ok": True, "queued": False, "job": started.to_summary()}
@@ -378,6 +384,7 @@ class AgentJobManager:
                     target_subcard=item.get("target_subcard"),
                     revision=item["revision"],
                     subtree_revision=item.get("subtree_revision"),
+                    filters=item.get("active_global_filters"),
                     frozen_options=item["options"],
                     queued_direct=bool(item.get("_direct_send")),
                 )
@@ -522,6 +529,7 @@ class AgentJobManager:
                 image_ids=image_ids or [],
                 file_refs=file_refs,
                 prior_history=history,
+                filters=deepcopy(filters or {}),
                 target_revisions=item["revisions"] if target_widget_id else {},
                 llm_config=llm_config,
                 permission_mode=perm,
@@ -543,6 +551,7 @@ class AgentJobManager:
         image_ids: list[str],
         file_refs: list[str],
         prior_history: list[dict[str, Any]],
+        filters: dict[str, Any],
         target_revisions: dict[str, str],
         llm_config: dict[str, Any] | None,
         permission_mode: str,
@@ -622,6 +631,7 @@ class AgentJobManager:
                 file_refs=file_refs,
                 effort=job.effort,
                 history=prior_history,
+                active_global_filters=filters,
                 llm_override=llm_config,
                 permission_mode=permission_mode,
                 mode=mode,

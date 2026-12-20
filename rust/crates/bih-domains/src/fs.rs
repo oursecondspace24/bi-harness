@@ -8,8 +8,7 @@ use bih_core::{
     ProjectPaths, Workspace,
 };
 use bih_db::conn::{
-    get_relation_schema, list_relations, load_all_macros, open_project_db_opts, query_json,
-    quote_ident, validate_ident,
+    list_relations, load_all_macros, open_project_db_opts, query_json, quote_ident,
 };
 use bih_db::external as ext_adapter;
 use bih_db::guard::validate_readonly_query;
@@ -19,9 +18,10 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -52,7 +52,8 @@ fn classify_file(path: &Path) -> &'static str {
         .unwrap_or_default();
     match ext.as_str() {
         "bihx" => "bihx",
-        "csv" | "tsv" | "parquet" | "xlsx" | "xls" | "jsonl" | "ndjson" => "data",
+        "csv" | "tsv" | "parquet" | "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "jsonl"
+        | "ndjson" => "data",
         "sql" => "sql",
         "py" => "python",
         "md" | "markdown" | "txt" => "markdown",
@@ -71,8 +72,8 @@ impl<'a> DirectorySandbox<'a> {
 
     pub fn mounted_roots(&self) -> Vec<(String, PathBuf)> {
         let mut out = Vec::new();
-        let primary = fs::canonicalize(&self.project.root)
-            .unwrap_or_else(|_| self.project.root.clone());
+        let primary =
+            fs::canonicalize(&self.project.root).unwrap_or_else(|_| self.project.root.clone());
         out.push(("".to_string(), primary.clone()));
         let mut used_aliases = HashSet::new();
         for extra in &self.project.extra_roots {
@@ -391,14 +392,18 @@ impl<'a> DirectorySandbox<'a> {
         if !target.is_file() {
             return Err(HarnessError::not_found(format!("文件不存在: {rel_path}")));
         }
-        let raw = fs::read(&target)?;
-        let rev = fingerprint_bytes(&raw);
-        let truncated = raw.len() > MAX_READ_BYTES;
-        let slice = if truncated {
-            &raw[..MAX_READ_BYTES]
-        } else {
-            &raw[..]
-        };
+        let file = fs::File::open(&target)?;
+        let size = file.metadata()?.len();
+        let mut raw = Vec::new();
+        file.take(MAX_READ_BYTES as u64 + 1).read_to_end(&mut raw)?;
+        let truncated = raw.len() > MAX_READ_BYTES || size > MAX_READ_BYTES as u64;
+        let editable = !truncated
+            && !raw.contains(&0)
+            && std::str::from_utf8(&raw).is_ok()
+            && !matches!(classify_file(&target), "image" | "db" | "bihx")
+            && ext_adapter::ext_lower(&target) != ".pdf";
+        let rev = editable.then(|| fingerprint_bytes(&raw));
+        let slice = &raw[..raw.len().min(MAX_READ_BYTES)];
         let content = String::from_utf8_lossy(slice).into_owned();
         let lines = content.lines().count();
         Ok(json!({
@@ -406,7 +411,7 @@ impl<'a> DirectorySandbox<'a> {
             "name": target.file_name().and_then(|n| n.to_str()).unwrap_or(""),
             "content": content,
             "revision": rev,
-            "bytes": raw.len(),
+            "bytes": size, "size": size, "editable": editable, "kind": classify_file(&target),
             "lines": lines,
             "truncated": truncated,
         }))
@@ -420,8 +425,13 @@ impl<'a> DirectorySandbox<'a> {
         create: bool,
     ) -> HarnessResult<Value> {
         let target = self.resolve_safe_path(rel_path, false)?;
+        if !target.exists() && revision.is_some() {
+            return Err(HarnessError::revision_conflict(format!(
+                "文件已被删除：{rel_path}"
+            )));
+        }
         if target.exists() {
-            if create && revision.is_none() {
+            if create {
                 return Err(HarnessError::revision_conflict(format!(
                     "文件已存在：{rel_path}"
                 )));
@@ -608,7 +618,9 @@ impl<'a> DirectorySandbox<'a> {
                             .strip_prefix(&root)
                             .map(|r| r.to_string_lossy().replace('\\', "/"))
                             .unwrap_or_default();
-                        if glob_pattern != "*" && !file_re.is_match(&rel_s) && !file_re.is_match(name)
+                        if glob_pattern != "*"
+                            && !file_re.is_match(&rel_s)
+                            && !file_re.is_match(name)
                         {
                             continue;
                         }
@@ -644,6 +656,11 @@ impl<'a> DirectorySandbox<'a> {
         if !target.is_file() {
             return Err(HarnessError::not_found(format!("文件不存在: {rel_path}")));
         }
+        if ext_adapter::is_sqlite_ext(&ext_adapter::ext_lower(&target)) {
+            let mut result = ext_adapter::inspect_sqlite(&target, table)?;
+            result["path"] = json!(self.rel_posix(&target));
+            return Ok(result);
+        }
         let cfg = Config::default()
             .access_mode(AccessMode::ReadOnly)
             .map_err(|e| HarnessError::new(e.to_string()))?
@@ -652,35 +669,46 @@ impl<'a> DirectorySandbox<'a> {
         let con = Connection::open_with_flags(&target, cfg)
             .map_err(|e| HarnessError::new(format!("打开 DuckDB 失败: {e}")))?;
         let rels = list_relations(&con)?;
+        if let Some(t) = table {
+            if !rels.iter().any(|rel| rel.name == t) {
+                return Err(HarnessError::not_found(format!("找不到表或视图：{t}")));
+            }
+            let qr = query_json(
+                &con,
+                &format!("SELECT * FROM main.{} LIMIT 100", quote_ident(t)),
+                100,
+            )?;
+            let rows: Vec<Vec<_>> = qr
+                .rows
+                .iter()
+                .map(|row| qr.columns.iter().map(|name| &row[name]).collect())
+                .collect();
+            return Ok(json!({"columns": qr.columns, "rows": rows, "preview": qr}));
+        }
         let mut tables_info = Vec::new();
         for r in &rels {
-            let cols = get_relation_schema(&con, &r.name).unwrap_or_default();
-            let rc: i64 = con
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {}", quote_ident(&r.name)),
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
-            tables_info.push(json!({
-                "name": r.name,
-                "kind": r.kind,
-                "row_count": rc,
-                "columns": cols,
-            }));
+            let name = quote_ident(&r.name);
+            let cols: Vec<Value> =
+                query_json(&con, &format!("DESCRIBE SELECT * FROM main.{name}"), 4096)
+                    .map(|q| {
+                        q.rows
+                            .iter()
+                            .map(
+                                |row| json!({"name":row["column_name"], "type":row["column_type"]}),
+                            )
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            let rc: Option<i64> = con
+                .query_row(&format!("SELECT COUNT(*) FROM main.{name}"), [], |row| {
+                    row.get(0)
+                })
+                .ok();
+            tables_info.push(json!({"name":r.name,"kind":r.kind,"row_count":rc,"columns":cols}));
         }
-        let preview = if let Some(t) = table.filter(|s| !s.is_empty()) {
-            validate_ident(t, "table")?;
-            let qr = query_json(&con, &format!("SELECT * FROM {} LIMIT 50", quote_ident(t)), 50)?;
-            Some(json!(qr))
-        } else {
-            None
-        };
-        Ok(json!({
-            "path": self.rel_posix(&target),
-            "relations": tables_info,
-            "preview": preview,
-        }))
+        Ok(
+            json!({"path":self.rel_posix(&target),"size":target.metadata()?.len(),"relations":tables_info}),
+        )
     }
 
     pub fn preview_data_file(
@@ -709,7 +737,7 @@ impl<'a> DirectorySandbox<'a> {
                 .worksheet_range(&active)
                 .map_err(|e| HarnessError::new(format!("读取工作表 '{active}' 失败: {e}")))?;
             let mut iter = range.rows();
-            let headers: Vec<String> = iter
+            let mut headers: Vec<String> = iter
                 .next()
                 .map(|r| {
                     r.iter()
@@ -725,6 +753,16 @@ impl<'a> DirectorySandbox<'a> {
                         .collect()
                 })
                 .unwrap_or_default();
+            // JSON objects must not lose duplicate spreadsheet columns.
+            let mut used = HashSet::new();
+            for header in &mut headers {
+                let base = header.clone();
+                let mut suffix = 1;
+                while !used.insert(header.to_ascii_lowercase()) {
+                    *header = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+            }
             let mut rows = Vec::new();
             let mut total = 0usize;
             for r in iter {
@@ -749,17 +787,31 @@ impl<'a> DirectorySandbox<'a> {
             }
             let columns_meta: Vec<Value> = headers
                 .iter()
-                .map(|h| json!({"name": h, "type": "VARCHAR"}))
+                .map(|h| {
+                    let mut kinds = rows.iter().filter_map(|row| match &row[h] {
+                        Value::Number(_) => Some("数字"),
+                        Value::Bool(_) => Some("布尔"),
+                        Value::Null => None,
+                        _ => Some("文本"),
+                    });
+                    let first = kinds.next().unwrap_or("未知");
+                    let kind = if kinds.any(|v| v != first) {
+                        "混合"
+                    } else {
+                        first
+                    };
+                    json!({"name": h, "type":format!("{kind}（样本）")})
+                })
                 .collect();
             return Ok(json!({
                 "path": self.rel_posix(&target),
-                "filename": target.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                "name": target.file_name().and_then(|n| n.to_str()), "ext": ext, "filename": target.file_name().and_then(|n| n.to_str()),
                 "sheets": sheets,
                 "active_sheet": active,
                 "columns": headers,
                 "schema": columns_meta,
                 "rows": rows,
-                "row_count": rows.len(),
+                "row_count": total, "sample_count": rows.len(),
                 "total_rows": total,
             }));
         }
@@ -790,13 +842,13 @@ impl<'a> DirectorySandbox<'a> {
             .collect();
         Ok(json!({
             "path": self.rel_posix(&target),
-            "filename": target.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            "name": target.file_name().and_then(|n| n.to_str()), "ext": ext, "filename": target.file_name().and_then(|n| n.to_str()),
             "sheets": [],
             "active_sheet": null,
             "columns": qr.columns,
             "schema": schema,
             "rows": qr.rows,
-            "row_count": qr.row_count,
+            "row_count": total, "sample_count": qr.row_count,
             "total_rows": total,
         }))
     }
@@ -813,44 +865,48 @@ impl<'a> DirectorySandbox<'a> {
             return Err(HarnessError::new("SQL 不能为空"));
         }
         let lim = limit.clamp(1, 5000);
+        let start = std::time::Instant::now();
+        let run = |con: &Connection, query: &str| -> HarnessResult<Value> {
+            let mut result = query_json(con, query, lim + 1)?;
+            let truncated = result.rows.len() > lim;
+            result.rows.truncate(lim);
+            Ok(json!({
+                "status": "ok", "columns": result.columns, "rows": result.rows,
+                "row_count": result.rows.len(), "truncated":truncated, "sql":trimmed,
+                "elapsed_ms": start.elapsed().as_millis(),
+            }))
+        };
         if file_preview {
+            let mut allowed = Vec::new();
+            let query = bih_db::guard::file_query(trimmed, |raw| {
+                let file = self.resolve_safe_path(raw, false)?;
+                if !file.is_file()
+                    || !matches!(
+                        ext_adapter::ext_lower(&file).as_str(),
+                        ".csv" | ".tsv" | ".parquet" | ".json" | ".jsonl" | ".ndjson"
+                    )
+                {
+                    return Err(HarnessError::not_found(format!(
+                        "未找到可直接查询的数据文件：{raw}"
+                    )));
+                }
+                let path = file.to_string_lossy().into_owned();
+                allowed.push(format!("'{}'", path.replace('\'', "''")));
+                Ok(path)
+            })?;
             let con = Connection::open_in_memory()
                 .map_err(|e| HarnessError::new(format!("打开临时 DuckDB 失败: {e}")))?;
-            let qr = query_json(&con, trimmed, lim)?;
-            return Ok(json!({
-                "status": "ok",
-                "columns": qr.columns,
-                "rows": qr.rows,
-                "row_count": qr.row_count,
-                "sql": trimmed,
-            }));
+            con.execute_batch(&format!("SET allowed_paths=[{}]; SET enable_external_access=false; SET lock_configuration=true;", allowed.join(",")))
+                .map_err(|e| HarnessError::new(e.to_string()))?;
+            return run(&con, &query);
         }
 
-        if read_only {
+        if read_only
+            || !self.project.document_id.is_empty()
+            || self.project.layout == ProjectLayout::Folder
+        {
             validate_readonly_query(trimmed)?;
-            let con = open_project_db_opts(&self.project, true, true)?;
-            let qr = query_json(&con, trimmed, lim)?;
-            return Ok(json!({
-                "status": "ok",
-                "columns": qr.columns,
-                "rows": qr.rows,
-                "row_count": qr.row_count,
-                "sql": trimmed,
-            }));
-        }
-
-        // Write-enabled SQL in legacy workspace projects
-        if !self.project.document_id.is_empty() || self.project.layout == ProjectLayout::Folder {
-            validate_readonly_query(trimmed)?;
-            let con = open_project_db_opts(&self.project, true, true)?;
-            let qr = query_json(&con, trimmed, lim)?;
-            return Ok(json!({
-                "status": "ok",
-                "columns": qr.columns,
-                "rows": qr.rows,
-                "row_count": qr.row_count,
-                "sql": trimmed,
-            }));
+            return run(&open_project_db_opts(&self.project, true, true)?, trimmed);
         }
 
         let con = open_project_db_opts(&self.project, false, false)?;
@@ -863,14 +919,7 @@ impl<'a> DirectorySandbox<'a> {
             || upper.starts_with("EXPLAIN")
             || upper.starts_with("PRAGMA");
         if is_select {
-            let qr = query_json(&con, trimmed, lim)?;
-            Ok(json!({
-                "status": "ok",
-                "columns": qr.columns,
-                "rows": qr.rows,
-                "row_count": qr.row_count,
-                "sql": trimmed,
-            }))
+            run(&con, trimmed)
         } else {
             con.execute_batch(trimmed)
                 .map_err(|e| HarnessError::new(format!("SQL 执行失败: {e}")))?;
@@ -883,7 +932,7 @@ impl<'a> DirectorySandbox<'a> {
                 "status": "ok",
                 "columns": [],
                 "rows": [],
-                "row_count": 0,
+                "row_count": 0, "mutated": true, "elapsed_ms":start.elapsed().as_millis(),
                 "sql": trimmed,
             }))
         }
@@ -896,9 +945,7 @@ impl<'a> DirectorySandbox<'a> {
         timeout_sec: u64,
     ) -> HarnessResult<Value> {
         let python = find_host_python().ok_or_else(|| {
-            HarnessError::new(
-                "未在本机找到可用的 python3 解释器。请安装 Python 3 后再执行脚本。",
-            )
+            HarnessError::new("未在本机找到可用的 python3 解释器。请安装 Python 3 后再执行脚本。")
         })?;
 
         let source_code = if let Some(rp) = rel_path.filter(|s| !s.trim().is_empty()) {
@@ -921,45 +968,29 @@ impl<'a> DirectorySandbox<'a> {
             .current_dir(&self.project.root)
             .env_clear()
             .envs(sanitized_subprocess_env(None))
-            .env("BIH_PROJECT_ROOT", self.project.root.to_string_lossy().as_ref())
-            .env("BIH_DUCKDB_PATH", self.project.duckdb_path().to_string_lossy().as_ref())
-            .env("MPLBACKEND", "Agg")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| HarnessError::new(format!("启动 Python 失败: {e}")))?;
-        let deadline = Instant::now() + Duration::from_secs(timeout_sec.clamp(5, 300));
-        let mut timed_out = false;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        timed_out = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(e) => return Err(HarnessError::new(format!("等待 Python 进程失败: {e}"))),
-            }
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| HarnessError::new(format!("读取 Python 输出失败: {e}")))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let exit_code = output.status.code().unwrap_or(if timed_out { 124 } else { -1 });
+            .env(
+                "BIH_PROJECT_ROOT",
+                self.project.root.to_string_lossy().as_ref(),
+            )
+            .env(
+                "BIH_DUCKDB_PATH",
+                self.project.duckdb_path().to_string_lossy().as_ref(),
+            )
+            .env("MPLBACKEND", "Agg");
+        let output = crate::sandbox::capture_python(
+            &mut cmd,
+            Duration::from_secs(timeout_sec.clamp(5, 300)),
+            64_000,
+            32_000,
+        )?;
 
         Ok(json!({
-            "status": if exit_code == 0 && !timed_out { "ok" } else { "error" },
-            "exit_code": exit_code,
-            "timed_out": timed_out,
-            "stdout": stdout.chars().take(64_000).collect::<String>(),
-            "stderr": stderr.chars().take(32_000).collect::<String>(),
+            "status": if output.exit_code == 0 && !output.timed_out { "ok" } else { "error" },
+            "exit_code": output.exit_code,
+            "timed_out": output.timed_out,
+            "stdout": output.stdout,
+            "stdout_truncated": output.stdout_truncated,
+            "stderr": output.stderr,
             "images": [],
             "tables": [],
         }))
@@ -974,14 +1005,9 @@ pub fn find_host_python() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(path_env) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            for bin in ["python3", "python"] {
-                let cand = dir.join(bin);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
+    if let Some(path_env) = std::env::var_os("PATH") {
+        if let Some(python) = python_on_path(&path_env, std::env::consts::EXE_SUFFIX) {
+            return Some(python);
         }
     }
     for fallback in [
@@ -992,6 +1018,19 @@ pub fn find_host_python() -> Option<PathBuf> {
         let p = PathBuf::from(fallback);
         if p.is_file() {
             return Some(p);
+        }
+    }
+    None
+}
+
+fn python_on_path(path: &std::ffi::OsStr, suffix: &str) -> Option<PathBuf> {
+    let names = [format!("python3{suffix}"), format!("python{suffix}")];
+    for dir in std::env::split_paths(path) {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return std::path::absolute(candidate).ok();
+            }
         }
     }
     None

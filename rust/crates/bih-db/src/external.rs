@@ -91,9 +91,7 @@ pub fn inspect_external_file(path: &Path) -> HarnessResult<Value> {
             )
             .map_err(|e| HarnessError::new(format!("读取 SQLite 元数据失败: {e}")))?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| HarnessError::new(e.to_string()))?;
         for r in rows {
             let (name, kind) = r.map_err(|e| HarnessError::new(e.to_string()))?;
@@ -185,7 +183,10 @@ fn copy_sqlite_table(
         .map_err(|e| HarnessError::new(e.to_string()))?;
     let fields: Vec<(String, String)> = info_stmt
         .query_map([source_table], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1).unwrap_or_default()))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1).unwrap_or_default(),
+            ))
         })
         .map_err(|e| HarnessError::new(e.to_string()))?
         .collect::<Result<_, _>>()
@@ -258,11 +259,8 @@ pub fn import_database(
         let schema = source_schema.unwrap_or("main");
         let src_ref = format!("{}.{}", quote_ident(schema), quote_ident(tbl));
         let escaped = path.to_string_lossy().replace('\'', "''");
-        db.execute(
-            &format!("ATTACH '{escaped}' AS incoming (READ_ONLY)"),
-            [],
-        )
-        .map_err(|e| HarnessError::new(format!("挂载外部 DuckDB 失败: {e}")))?;
+        db.execute(&format!("ATTACH '{escaped}' AS incoming (READ_ONLY)"), [])
+            .map_err(|e| HarnessError::new(format!("挂载外部 DuckDB 失败: {e}")))?;
         let _ = db.execute("SET enable_external_access = false", []);
         db.execute(
             &format!(
@@ -297,4 +295,64 @@ pub fn copy_original(path: &Path, target: &Path) -> HarnessResult<()> {
         fs::copy(path, target)?;
     }
     Ok(())
+}
+
+/// Read only the selected SQLite sample. Avoid scanning unrelated tables on each click.
+pub fn inspect_sqlite(path: &Path, table: Option<&str>) -> HarnessResult<Value> {
+    let db = open_sqlite_ro(path)?;
+    let error = |e: rusqlite::Error| HarnessError::new(e.to_string());
+    let mut stmt = db.prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' ORDER BY name").map_err(error)?;
+    let mut relations = Vec::new();
+    let tables = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(error)?;
+    for entry in tables {
+        let (name, kind) = entry.map_err(error)?;
+        let quoted = quote_ident(&name);
+        if let Some(requested) = table {
+            if name != requested {
+                continue;
+            }
+            let mut q = db
+                .prepare(&format!("SELECT * FROM {quoted} LIMIT 100"))
+                .map_err(error)?;
+            let count = q.column_count();
+            let rows = q
+                .query_map([], |row| {
+                    (0..count)
+                        .map(|i| {
+                            Ok(match row.get_ref(i)? {
+                                SqliteValueRef::Null => Value::Null,
+                                SqliteValueRef::Integer(n) => json!(n),
+                                SqliteValueRef::Real(n) => json!(n),
+                                SqliteValueRef::Text(s) => json!(String::from_utf8_lossy(s)),
+                                SqliteValueRef::Blob(b) => json!(format!("[BLOB · {} B]", b.len())),
+                            })
+                        })
+                        .collect::<rusqlite::Result<Vec<Value>>>()
+                })
+                .map_err(error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(error)?;
+            return Ok(json!({"columns": q.column_names(), "rows":rows}));
+        }
+        let count: Option<i64> = db
+            .query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |r| r.get(0))
+            .ok();
+        let mut info = db
+            .prepare("SELECT name, type FROM pragma_table_xinfo(?1) WHERE hidden != 1")
+            .map_err(error)?;
+        let columns = info
+            .query_map([&name], |r| {
+                Ok(json!({"name": r.get::<_, String>(0)?, "type": r.get::<_,String>(1)?}))
+            })
+            .map_err(error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap_or_default();
+        relations.push(json!({"name":name,"kind":kind,"columns":columns,"row_count":count}));
+    }
+    if let Some(t) = table {
+        return Err(HarnessError::not_found(format!("找不到表或视图：{t}")));
+    }
+    Ok(json!({"size":path.metadata()?.len(),"relations":relations}))
 }

@@ -728,9 +728,12 @@ pub fn mutate(ws: &Workspace, d: &ProjectPaths, opts: MutateOpts) -> HarnessResu
                 .get("html_dependencies")
                 .and_then(Value::as_object)
                 .is_some_and(|m| m.contains_key(tname));
-            if !matches!(mode, "replace" | "append") || is_view || is_html {
+            if mode == "create" && names.iter().any(|n| n == tname) {
+                return Err(HarnessError::new("同名数据集已存在，请修改目标表名"));
+            }
+            if !matches!(mode, "replace" | "append" | "create") || is_view || is_html {
                 return Err(HarnessError::new(
-                    "请使用 replace/append 导入基础表，不能覆盖视图或 HTML 数据集",
+                    "请使用 create/replace/append 导入基础表，不能覆盖视图或 HTML 数据集",
                 ));
             }
             if !names.iter().any(|n| n == tname)

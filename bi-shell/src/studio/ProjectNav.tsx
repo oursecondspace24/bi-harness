@@ -1,7 +1,9 @@
+import { Button } from '@crackrammer/prism-design-react';
 import { useEffect, useRef, useState } from 'react';
 import type { AgentJobSummary } from '../types';
 import {
   IconClose,
+  IconDatabase,
   IconFolder,
   IconFolderPlus,
   IconLayoutGrid,
@@ -34,6 +36,9 @@ interface NavProps extends NavActions {
   jobs: AgentJobSummary[];
   edit: (pid: string, id: string, patch: Partial<Session>) => Promise<void>;
   onSettings: () => void;
+  onPanel: (key: 'files' | 'data') => void;
+  activePanel?: string;
+  visible: boolean;
   onClose: () => void;
   onError: (message: string) => void;
 }
@@ -273,9 +278,25 @@ export function ProjectNav(props: NavProps) {
   const [savingRename, setSavingRename] = useState(false);
   const [error, setError] = useState('');
   const input = useRef<HTMLInputElement>(null);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const { visible: navVisible, onClose: toggleNav } = props;
   useEffect(() => {
-    if (showSearch) input.current?.focus();
-  }, [showSearch]);
+    if (showSearch && navVisible) input.current?.focus();
+  }, [showSearch, navVisible]);
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== 'k') return;
+      if (event.defaultPrevented || event.isComposing || document.querySelector('.settings-page, dialog[open], [role="dialog"], .st-focus')) return;
+      if ((event.target as HTMLElement)?.closest?.('.ide-cm-host')) return;
+      event.preventDefault();
+      if (!navVisible) toggleNav();
+      setVisible(true);
+      toggle(true);
+      input.current?.select();
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  }, [navVisible, toggleNav]);
   async function submit() {
     if (!editing?.title.trim() || savingRename) return;
     setSavingRename(true);
@@ -299,17 +320,13 @@ export function ProjectNav(props: NavProps) {
     <nav className="hs-nav" aria-label="项目和会话">
       <header className="hs-pane-head">
         <div className="hs-brand">
-          <svg
-            width="19"
-            height="19"
-            viewBox="0 0 20 20"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="3.5"
-            strokeLinecap="round"
-            aria-hidden
-          >
-            <path d="M4 15V9 M10 15V4 M16 15V7" />
+          <svg width="30" height="30" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+            <rect width="32" height="32" rx="9" />
+            <g fill="white" transform="skewX(-10)">
+              <rect x="10" y="15" width="4.6" height="9" rx="2.3" opacity=".72" />
+              <rect x="16.5" y="7" width="4.6" height="17" rx="2.3" />
+              <rect x="23" y="11" width="4.6" height="13" rx="2.3" opacity=".88" />
+            </g>
           </svg>
           BI Harness
         </div>
@@ -318,20 +335,23 @@ export function ProjectNav(props: NavProps) {
         </button>
       </header>
       <div className="hs-nav-actions">
-        <button
-          className="hs-nav-button"
+        <Button
+          preset="primary"
+          className="hs-create-chat"
           onClick={() => {
             reset();
             select(current, 'new');
           }}
         >
-          <Glyph name="compose" />
+          <IconPlus size={18} />
           新聊天
-        </button>
+        </Button>
         <button
-          className="hs-icon"
+          className="hs-nav-button"
+          ref={searchButton}
           title="搜索项目与聊天"
-          aria-pressed={showSearch}
+          aria-expanded={showSearch}
+          aria-keyshortcuts="Control+K Meta+K"
           onClick={() => {
             toggle(!showSearch);
             search('');
@@ -339,35 +359,41 @@ export function ProjectNav(props: NavProps) {
           }}
         >
           <Glyph name="search" />
+          搜索
+          <kbd aria-hidden="true">{navigator.platform.includes('Mac') ? '⌘ K' : 'Ctrl K'}</kbd>
         </button>
+        {showSearch && (
+          <input
+            className="hs-search"
+            ref={input}
+            value={query}
+            aria-label="搜索项目与聊天"
+            placeholder="搜索项目与聊天"
+            onChange={(e) => search(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                e.stopPropagation();
+                reset();
+                searchButton.current?.focus();
+              }
+            }}
+          />
+        )}
+        {current && (
+          <>
+            <button className="hs-nav-button" aria-pressed={props.activePanel === 'files'} onClick={() => props.onPanel('files')}>
+              <IconFolder size={17} />项目文件
+            </button>
+            <button className="hs-nav-button" aria-pressed={props.activePanel === 'data'} onClick={() => props.onPanel('data')}>
+              <IconDatabase size={17} />数据与视图
+            </button>
+          </>
+        )}
       </div>
-      {showSearch && (
-        <input
-          className="hs-search"
-          ref={input}
-          value={query}
-          placeholder="搜索项目与聊天"
-          onChange={(e) => search(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') reset();
-          }}
-        />
-      )}
       <div className="hs-project-label">
         <button className="hs-nav-button" aria-expanded={visible} onClick={() => setVisible(!visible)}>
           {archived ? '已归档的聊天' : '项目'}
           <Glyph name="down" />
-        </button>
-        <button
-          className="hs-icon"
-          title={archived ? '返回聊天' : '已归档的聊天'}
-          aria-pressed={archived}
-          onClick={() => {
-            setArchived(!archived);
-            setVisible(true);
-          }}
-        >
-          <Glyph name="archive" />
         </button>
         <Dropdown className="hs-icon" title="添加项目" label={<IconPlus size={18} />}>
           <ProjectActions {...props} />
@@ -394,10 +420,22 @@ export function ProjectNav(props: NavProps) {
         </div>
       )}
       <div className="hs-nav-foot">
-        <button className="hs-nav-button" onClick={props.onSettings}>
+        <button
+          className="hs-nav-button"
+          title={archived ? '返回聊天' : '已归档的聊天'}
+          aria-pressed={archived}
+          onClick={() => {
+            setArchived(!archived);
+            setVisible(true);
+          }}
+        >
+          <Glyph name="archive" />
+          {archived ? '返回聊天' : '已归档的聊天'}
+        </button>
+        <Button variant="text" className="hs-nav-button" onClick={props.onSettings}>
           <IconSettings size={17} />
           设置
-        </button>
+        </Button>
       </div>
       {editing && (
         <Dialog
@@ -409,16 +447,16 @@ export function ProjectNav(props: NavProps) {
           }}
           footer={
             <>
-              <button className="cdx-btn" disabled={savingRename} onClick={() => rename(undefined)}>
+              <Button preset="secondary" disabled={savingRename} onClick={() => rename(undefined)}>
                 取消
-              </button>
-              <button
-                className="cdx-btn cdx-btn-dark"
+              </Button>
+              <Button
+                preset="primary"
                 disabled={savingRename || !editing.title.trim()}
                 onClick={() => void submit()}
               >
                 {savingRename ? '保存中…' : '保存'}
-              </button>
+              </Button>
             </>
           }
         >
@@ -458,7 +496,7 @@ export function ContextBar(
     <div className="hs-context">
       <span className="hs-machine">
         <Glyph name="laptop" />
-        <span>此计算机</span>
+        <span>本地</span>
       </span>
       <Dropdown
         label={

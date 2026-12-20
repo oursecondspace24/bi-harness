@@ -1,3 +1,4 @@
+import { Button } from '@crackrammer/prism-design-react';
 import { create } from 'zustand';
 import { confirmAction, isTauriRuntime } from '../platform/bridge';
 import { request } from './canvasStore';
@@ -155,12 +156,12 @@ export function UpdatePanel() {
       {message && <small role="status">{message}</small>}
       {error && <small role="alert">{error}</small>}
       <div className="pref-actions">
-        <button type="button" className="cdx-btn" disabled={busy} onClick={() => void openReleases()}>
+        <Button type="button" preset="secondary" disabled={busy} onClick={() => void openReleases()}>
           正式发布页
-        </button>
-        <button type="button" className="cdx-btn cdx-btn-dark" disabled={busy} onClick={() => void runUpdate()}>
+        </Button>
+        <Button type="button" preset="primary" disabled={busy} onClick={() => void runUpdate()}>
           {installed ? '立即重启' : '检查应用更新'}
-        </button>
+        </Button>
       </div>
     </div>
   );

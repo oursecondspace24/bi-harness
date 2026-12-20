@@ -479,22 +479,6 @@
   padding: 18px 18px 10px;
   gap: 17px;
 }
-.cdx-chat-welcome {
-  margin: auto 0;
-}
-.cdx-chat-welcome > div:first-child {
-  font-size: 19px !important;
-  letter-spacing: -0.4px;
-}
-.cdx-chat-welcome > p {
-  font-size: 13px !important;
-  margin: 6px 0 20px !important;
-}
-.cdx-prompt-chip {
-  background: white;
-  padding: 10px 12px;
-  font-size: 13px;
-}
 .cdx-msg,
 .cdx-composer-input {
   font-size: 14px;
@@ -859,36 +843,6 @@
   text-overflow: ellipsis;
   max-width: 55%;
 }
-.hs-chat .cdx-chat-welcome {
-  max-width: 550px;
-  width: 100%;
-  margin: auto;
-  align-self: center;
-}
-.hs-chat .cdx-chat-welcome > div:first-child {
-  font-size: 28px !important;
-  font-weight: 600 !important;
-  letter-spacing: -0.8px;
-}
-.hs-chat .cdx-chat-welcome > p {
-  font-size: 14px !important;
-  margin: 8px 0 26px !important;
-}
-.hs-chat .cdx-prompt-chip {
-  border: none;
-  background: transparent;
-  border-radius: 8px;
-  padding: 10px 5px;
-  line-height: 1.45;
-}
-.hs-chat .cdx-prompt-chip:hover {
-  background: var(--paper);
-}
-.hs-chat .cdx-prompt-chip:before {
-  content: '↗';
-  color: var(--muted);
-  padding: 0 13px 0 6px;
-}
 .hs-chat .cdx-composer-input {
   font-size: 15px;
   min-height: 70px;
@@ -994,14 +948,12 @@ html[data-ui-theme='dark']
     .bih-dialog-body,
     .bih-dialog-foot,
     .cdx-center-col,
-    .cdx-prompt-chip,
     .cdx-input,
     .cdx-select,
     .cdx-btn,
     .cdx-side-hd,
     .cdx-muted-box,
     .cdx-msg-assistant,
-    .cdx-chat-welcome,
     .cdx-sync-banner
   ) {
   background: var(--surface);
@@ -1011,8 +963,6 @@ html[data-ui-theme='dark']
 html[data-ui-theme='dark']
   .cdx-app-root
   :is(
-    .cdx-chat-welcome > div,
-    .cdx-chat-welcome p,
     .cdx-chat-scroll,
     .chat-markdown,
     .cdx-msg,
@@ -1037,7 +987,6 @@ html[data-ui-theme='dark']
     .cdx-seg-tab.active,
     .st-segment,
     .cdx-composer-bar select,
-    .cdx-composer-bar,
     .cdx-side-body select,
     .cdx-sidepanel-inner
   ) {
@@ -1069,10 +1018,10 @@ html[data-ui-theme='dark']
     .st-lock,
     .st-segment button[aria-pressed='true'],
     .st-kinds button:not([aria-pressed='true']),
-    .prop input:not(.ui-mark, .ui-slider),
-    .prop-group input:not(.ui-mark, .ui-slider),
+    .prop input:not(.ui-mark, .ui-slider, [data-pd-component]),
+    .prop-group input:not(.ui-mark, .ui-slider, [data-pd-component]),
     .inspector textarea,
-    .st-memory :is(article, form, details, input:not(.ui-mark, .ui-slider), textarea),
+    .st-memory :is(article, form, details, input:not(.ui-mark, .ui-slider, [data-pd-component]), textarea),
     .export-choices button:not([aria-pressed='true'])
   ) {
   background: var(--surface);

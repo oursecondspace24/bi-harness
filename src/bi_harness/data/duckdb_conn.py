@@ -95,7 +95,9 @@ def copy_table(project: ProjectPaths, con, name: str, target: Path, columns=None
 
     Keep file access outside the connection used for user-supplied widget SQL.
     """
-    fields = ", ".join(quote_ident(c) for c in columns) if columns else "*"
+    # None is an entire document snapshot. An explicit empty projection (COUNT(*))
+    # needs only one constant per row and must not copy the source columns.
+    fields = "*" if columns is None else (", ".join(quote_ident(c) for c in columns) or "1 AS __bih_row")
     name = quote_ident(validate_ident(name))
     filename = str(target).replace("'", "''")
     row = con.execute("SELECT path FROM duckdb_databases() WHERE database_name=current_database()").fetchone()

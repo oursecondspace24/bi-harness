@@ -290,8 +290,10 @@ def _apply(ws, d, stage, meta, specs, view, refresh, strict, source_ids, relink)
         for spec in specs:
             name = validate_ident(spec["table_name"])
             mode = spec.get("mode", "replace")
-            if mode not in ("replace", "append") or name in views or name in meta.get("html_dependencies", {}):
-                raise HarnessError("请使用 replace/append 导入基础表，不能覆盖视图或 HTML 数据集")
+            if mode == "create" and name in names:
+                raise HarnessError("同名数据集已存在，请修改目标表名")
+            if mode not in ("replace", "append", "create") or name in views or name in meta.get("html_dependencies", {}):
+                raise HarnessError("请使用 create/replace/append 导入基础表，不能覆盖视图或 HTML 数据集")
             if name not in names and name.lower() in {n.lower() for n in names}:
                 raise HarnessError("同名数据集大小写不一致")
             append = mode == "append" and name in names

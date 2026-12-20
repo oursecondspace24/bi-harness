@@ -35,6 +35,15 @@ def run(*args, cwd=ROOT):
     subprocess.run(args, cwd=cwd, check=True)
 
 
+def app_path():
+    # Use the same working directory as the Tauri CLI so cargo config and
+    # relative CARGO_TARGET_DIR overrides resolve to the same output tree.
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=TAURI
+    )
+    return Path(json.loads(metadata)["target_directory"]) / "release/bundle/macos" / APP
+
+
 def validate(app, *, smoke=False):
     bundle = app / "Contents"
     with (bundle / "Info.plist").open("rb") as f:
@@ -108,7 +117,7 @@ def main():
         "--no-sign",
         cwd=TAURI,
     )
-    app = TAURI / "target/release/bundle/macos" / APP
+    app = app_path()
     validate(app)
     run("codesign", "--force", "--sign", "-", "--timestamp=none", app)
     run("codesign", "--verify", "--strict", app)

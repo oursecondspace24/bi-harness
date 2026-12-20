@@ -41,6 +41,40 @@ def _duckdb(path):
     return duckdb.connect(str(path), read_only=True, config={"enable_external_access": "false"})
 
 
+def inspect_sqlite(path: Path, table: str | None):
+    with _sqlite(path) as db:
+        relations = []
+        for name, kind in db.execute(
+            "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') "
+            "AND name NOT GLOB 'sqlite_*' ORDER BY name"
+        ):
+            quoted = quote_ident(name)
+            if table is not None:
+                if name != table:
+                    continue
+                cur = db.execute(f"SELECT * FROM {quoted} LIMIT 100")
+                return {
+                    "columns": [c[0] for c in cur.description],
+                    "rows": [
+                        [f"[BLOB · {len(v)} B]" if isinstance(v, bytes) else v for v in row] for row in cur
+                    ],
+                }
+            try:
+                columns = [
+                    {"name": col, "type": dtype}
+                    for col, dtype in db.execute(
+                        "SELECT name, type FROM pragma_table_xinfo(?) WHERE hidden != 1", (name,)
+                    )
+                ]
+                count = db.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()[0]
+            except sqlite3.Error:
+                columns, count = [], None
+            relations.append({"name": name, "kind": kind, "columns": columns, "row_count": count})
+        if table is not None:
+            raise HarnessError(f"找不到表或视图：{table}")
+        return {"size": path.stat().st_size, "relations": relations}
+
+
 def inspect(path: Path):
     check_file(path)
     suffix = path.suffix.lower()

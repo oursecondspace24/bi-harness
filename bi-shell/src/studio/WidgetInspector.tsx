@@ -1,5 +1,6 @@
+import { Checkbox } from '@crackrammer/prism-design-react';
 import { cardPath, hasMinimumPadding, isContainer } from '../components/CardNodes';
-import { Select as UiSelect, Checkbox } from '../components/ui';
+import { Select as UiSelect } from '../components/ui';
 import { useEffect, useRef, useState } from 'react';
 import { confirmAction } from '../platform/bridge';
 import type { GlobalFilterSpec, WidgetSpec, QuerySpec, MeasureSpec, StaticFilterSpec } from '../types';
@@ -961,7 +962,7 @@ function Inspector({
             translate={['layout', 'input_type', 'fit', 'action'].includes(k)}
           />
         ) : def.type === 'boolean' ? (
-          <Checkbox checked={Boolean(val)} onChange={(e) => save(e.target.checked)} />
+          <Checkbox wrapLabel={false} checked={Boolean(val)} onChange={(e) => save(e.target.checked)} />
         ) : k.endsWith('_field') ? (
           <Select options={cols} value={val} change={save} />
         ) : (

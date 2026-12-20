@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { HtmlRuntime, type BoardRuntime } from '../blocks/HtmlCard';
+import { focusMarkdownComposer } from './MarkdownComposer';
 import { uploadAndAttachCardPng } from './PreviewBridge';
 import { applyFilters, path, request, setCanvas, useCanvas } from './canvasStore';
 
@@ -48,7 +49,7 @@ export function StudioHtml({
               setCanvas({ notice: '截图失败：' + payload.captureError });
             }
           }
-          requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.cdx-composer-input')?.focus());
+          focusMarkdownComposer();
         },
     async send(op, args, id) {
       const state = useCanvas.getState();

@@ -1,3 +1,5 @@
+import { SampleGrid } from './SampleGrid';
+import { Button } from '@crackrammer/prism-design-react';
 import { useEffect, useState } from 'react';
 import { apiFetch, openPreviewInNewTab } from '../platform/bridge';
 import { IconDatabase, IconGlobe } from '../components/Icons';
@@ -27,7 +29,10 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
   const [htmlLoading, setHtmlLoading] = useState(false);
   const [htmlErr, setHtmlErr] = useState<string | null>(null);
   const [table, setTable] = useState('');
-  const [sample, setSample] = useState<{ columns: string[]; rows: unknown[][] }>();
+  const [sample, setSample] = useState<{
+    columns: string[];
+    rows: unknown[][];
+  }>();
   const [sampleError, setSampleError] = useState('');
   const root = path(projectId);
   useEffect(() => {
@@ -107,7 +112,11 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
   if (kind === 'html') {
     const openExternal = () => {
       setHtmlErr(null);
-      void openPreviewInNewTab({ project_id: projectId, kind: 'file', path: filePath }).catch((e) => {
+      void openPreviewInNewTab({
+        project_id: projectId,
+        kind: 'file',
+        path: filePath,
+      }).catch((e) => {
         setHtmlErr(e instanceof Error ? e.message : String(e));
       });
     };
@@ -129,11 +138,26 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
           </div>
         </div>
         {htmlErr && (
-          <div style={{ padding: '10px 16px', color: '#dc2626', fontSize: '12.5px' }}>预览加载失败：{htmlErr}</div>
+          <div
+            style={{
+              padding: '10px 16px',
+              color: '#dc2626',
+              fontSize: '12.5px',
+            }}
+          >
+            预览加载失败：{htmlErr}
+          </div>
         )}
         {embedHtml ? (
           htmlLoading ? (
-            <div style={{ padding: '32px', textAlign: 'center', color: 'var(--ui-muted)', fontSize: '13px' }}>
+            <div
+              style={{
+                padding: '32px',
+                textAlign: 'center',
+                color: 'var(--ui-muted)',
+                fontSize: '13px',
+              }}
+            >
               正在安全加载 HTML 报告...
             </div>
           ) : (
@@ -142,19 +166,38 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
               sandbox="allow-scripts allow-downloads"
               referrerPolicy="no-referrer"
               srcDoc={htmlDoc || ''}
-              style={{ flex: 1, width: '100%', border: 0, background: '#ffffff' }}
+              style={{
+                flex: 1,
+                width: '100%',
+                border: 0,
+                background: '#ffffff',
+              }}
             />
           )
         ) : (
-          <div style={{ padding: '40px 24px', textAlign: 'center', color: 'var(--ui-muted)', fontSize: '13px' }}>
+          <div
+            style={{
+              padding: '40px 24px',
+              textAlign: 'center',
+              color: 'var(--ui-muted)',
+              fontSize: '13px',
+            }}
+          >
             已识别为导出的 HTML 单文件报告（可能包含大型内联 DuckDB-WASM 资产，因此跳过文本编辑器渲染）。
-            <div style={{ marginTop: '14px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
-              <button type="button" className="cdx-btn" onClick={() => setEmbedHtml(true)}>
+            <div
+              style={{
+                marginTop: '14px',
+                display: 'flex',
+                justifyContent: 'center',
+                gap: '10px',
+              }}
+            >
+              <Button type="button" preset="secondary" onClick={() => setEmbedHtml(true)}>
                 立即在当前标签页内预览
-              </button>
-              <button type="button" className="cdx-btn cdx-btn-dark" onClick={openExternal}>
+              </Button>
+              <Button type="button" preset="primary" onClick={openExternal}>
                 新标签页全屏打开 ↗
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -163,12 +206,19 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
   }
 
   return (
-    <div style={{ padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+    <div
+      style={{
+        padding: '18px 22px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '14px',
+      }}
+    >
       <div className="cdx-smart-bar" style={{ borderRadius: '10px', border: '1px solid var(--ui-border)' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <IconDatabase size={16} />
           <code style={{ fontWeight: 600, fontSize: '13px' }}>{filePath}</code>
-          <span className="cdx-cat-badge">DuckDB 二进制数据库 · 只读结构视图</span>
+          <span className="cdx-cat-badge">{/\.duckdb$/i.test(filePath) ? 'DuckDB' : 'SQLite'} · 只读</span>
           {fileSize > 0 && (
             <span style={{ fontSize: '12px', color: 'var(--ui-muted)' }}>
               {(fileSize / (1024 * 1024)).toFixed(2)} MB · {relations.length} 张表/视图
@@ -177,20 +227,41 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
         </div>
       </div>
 
-      {loading && <div style={{ fontSize: '13px', color: 'var(--ui-muted)' }}>正在只读解析 DuckDB Schema...</div>}
+      {loading && <div style={{ fontSize: '13px', color: 'var(--ui-muted)' }}>正在读取表结构…</div>}
       {err && <div style={{ fontSize: '13px', color: '#dc2626' }}>读取数据库结构失败：{err}</div>}
 
       {!loading && !err && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '12px' }}>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(min(320px,100%), 1fr))',
+            gap: '12px',
+          }}
+        >
+          {!relations.length && <p>数据库中暂无表或视图</p>}
           {relations.map((rel) => (
             <div key={rel.name} className="cdx-cat-card" style={{ padding: '12px 14px' }}>
               <div className="cdx-cat-card-top">
-                <strong style={{ fontSize: '13px', fontFamily: 'var(--bih-font-mono)' }}>{rel.name}</strong>
+                <strong
+                  style={{
+                    fontSize: '13px',
+                    fontFamily: 'var(--bih-font-mono)',
+                  }}
+                >
+                  {rel.name}
+                </strong>
                 <span className="cdx-cat-badge">
                   {rel.kind} · {rel.row_count !== null ? `${rel.row_count.toLocaleString()} 行` : '—'}
                 </span>
               </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '6px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '4px',
+                  marginTop: '6px',
+                }}
+              >
                 {rel.columns.slice(0, 12).map((c) => (
                   <span key={c.name} className="cdx-col-pill">
                     {c.name}: <em>{c.type}</em>
@@ -221,26 +292,13 @@ export function SmartFilePreviewTab({ projectId, filePath, kind }: SmartFilePrev
           {sampleError ? (
             <p role="alert">{sampleError}</p>
           ) : sample ? (
-            <div className="ide-table-wrap">
-              <table className="bih-table">
-                <thead>
-                  <tr>
-                    {sample.columns.map((c, i) => (
-                      <th key={i}>{c}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {sample.rows.map((row, i) => (
-                    <tr key={i}>
-                      {row.map((cell, j) => (
-                        <td key={j}>{cell == null ? 'NULL' : String(cell)}</td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {!sample.rows.length && <small>表中暂无数据</small>}
+            <div className="db-sample">
+              <SampleGrid
+                title={table}
+                columns={sample.columns}
+                rows={sample.rows.map((row) => Object.fromEntries(sample.columns.map((c, i) => [c, row[i]])))}
+                filename={table + '_preview.csv'}
+              />
             </div>
           ) : (
             <small>正在读取…</small>

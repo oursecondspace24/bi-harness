@@ -1,5 +1,6 @@
+import { Button, Switch } from '@crackrammer/prism-design-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Dialog, Select, Switch } from '../components/ui';
+import { Dialog, Select } from '../components/ui';
 import { confirmAction, isTauriRuntime, openFolderDialogNative } from '../platform/bridge';
 import { request } from './canvasStore';
 
@@ -148,6 +149,7 @@ export function SettingsSkills({ projectId, onSaved }: { projectId?: string; onS
             启用外部技能<small>关闭时仅使用内置技能，保留全局、共享和项目技能的设置。</small>
           </span>
           <Switch
+            wrapLabel={false}
             aria-label="启用外部技能"
             checked={external}
             disabled={busy}
@@ -214,8 +216,8 @@ export function SettingsSkills({ projectId, onSaved }: { projectId?: string; onS
           </div>
           <div className="pref-actions">
             {isTauriRuntime() && (
-              <button
-                className="cdx-btn"
+              <Button
+                preset="secondary"
                 type="button"
                 disabled={busy}
                 onClick={async () => {
@@ -224,11 +226,11 @@ export function SettingsSkills({ projectId, onSaved }: { projectId?: string; onS
                 }}
               >
                 选择目录…
-              </button>
+              </Button>
             )}
-            <button className="cdx-btn cdx-btn-dark" disabled={!source.trim() || busy}>
+            <Button type="submit" preset="primary" disabled={!source.trim() || busy}>
               预览安装
-            </button>
+            </Button>
           </div>
         </form>
         {status && <small role="status">{status}</small>}
@@ -254,16 +256,17 @@ export function SettingsSkills({ projectId, onSaved }: { projectId?: string; onS
             </div>
             <div className="pref-actions">
               {skill.removable && skill.source && skill.scope === scope && (
-                <button className="cdx-btn" disabled={busy} onClick={() => void prepare(skill)}>
+                <Button preset="secondary" disabled={busy} onClick={() => void prepare(skill)}>
                   更新
-                </button>
+                </Button>
               )}
               {skill.removable && skill.scope === scope && (
-                <button className="cdx-btn" disabled={busy} onClick={() => void change(skill, 'remove')}>
+                <Button preset="secondary" disabled={busy} onClick={() => void change(skill, 'remove')}>
                   移除
-                </button>
+                </Button>
               )}
               <Switch
+                wrapLabel={false}
                 aria-label={`启用 ${skill.name}`}
                 checked={skill.configured ?? skill.enabled}
                 disabled={busy || (!external && skill.scope !== 'builtin')}
@@ -282,12 +285,12 @@ export function SettingsSkills({ projectId, onSaved }: { projectId?: string; onS
           onClose={() => discard(preview.token)}
           footer={
             <>
-              <button className="cdx-btn" disabled={busy} onClick={() => discard(preview.token)}>
+              <Button preset="secondary" disabled={busy} onClick={() => discard(preview.token)}>
                 取消
-              </button>
-              <button className="cdx-btn cdx-btn-dark" disabled={busy} onClick={() => void install()}>
+              </Button>
+              <Button preset="primary" disabled={busy} onClick={() => void install()}>
                 {preview.overwrite ? '确认覆盖' : '确认安装'}
-              </button>
+              </Button>
             </>
           }
         >

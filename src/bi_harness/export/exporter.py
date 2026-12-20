@@ -18,6 +18,7 @@ from bi_harness.core.errors import (
     SizeCircuitBreakerError,
 )
 from bi_harness.core.macros import resolve_filter_defaults, resolve_project_data_date
+from bi_harness.core.storage import replace_text
 from bi_harness.core.workspace import ProjectPaths, Workspace, utc_now_iso
 from bi_harness.data.duckdb_conn import (
     copy_table,
@@ -84,7 +85,17 @@ def _scan_pii(
 
 
 def _load_wasm_inline_assets(workspace: Workspace) -> dict[str, str]:
-    """Locate @duckdb/duckdb-wasm MVP runtime assets in bi-shell/node_modules for offline Blob Worker."""
+    """Use the same precompressed assets as the Rust exporter when available."""
+    export_dir = workspace.root / "bi-shell" / "dist" / "export"
+    assets = {
+        "wasm_gzip_b64": export_dir / "duckdb.wasm.gz",
+        "worker_gzip_b64": export_dir / "duckdb.worker.js.gz",
+        "parquet_gzip_b64": export_dir / "parquet.wasm.gz",
+    }
+    if all(path.is_file() for path in assets.values()):
+        return {key: base64.b64encode(path.read_bytes()).decode("ascii") for key, path in assets.items()}
+
+    # Older builds only support a compressed DuckDB module and raw worker/decoder.
     dist_dir = workspace.root / "bi-shell" / "node_modules" / "@duckdb" / "duckdb-wasm" / "dist"
     mvp_wasm = dist_dir / "duckdb-mvp.wasm"
     mvp_worker = dist_dir / "duckdb-browser-mvp.worker.js"
@@ -236,6 +247,7 @@ def export_page(
             omitted_datasets = sorted((set(all_names) - included_names) | set(doc_meta.get("missing") or []))
             excluded_folded = {n.lower() for n in omitted_datasets}
 
+    global_filter_ids = list(dict.fromkeys([*global_filter_ids, *default_filters]))
     # Collect referenced views & pruned columns
     view_to_columns: dict[str, set[str]] = {}
     with open_project_db(project, read_only=True, attach_scratch=True) as con:
@@ -407,7 +419,7 @@ def export_page(
     else:
         out_file = exports_dir / f"{project.project_id}_{mode}.html"
 
-    out_file.write_text(html, encoding="utf-8")
+    replace_text(out_file, html)
     total_size = out_file.stat().st_size
 
     return {

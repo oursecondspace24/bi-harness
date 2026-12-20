@@ -1,16 +1,52 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { EditorView, basicSetup } from 'codemirror';
 import { Compartment, EditorState, Prec } from '@codemirror/state';
 import { keymap } from '@codemirror/view';
 import { sql as sqlLang } from '@codemirror/lang-sql';
 import { python as pythonLang } from '@codemirror/lang-python';
-import { markdown as mdLang } from '@codemirror/lang-markdown';
-import { json as jsonLang } from '@codemirror/lang-json';
+import { CodeEditor, type CodeLanguage } from '@crackrammer/prism-design-code-editor';
+import '@crackrammer/prism-design-code-editor/styles.css';
+import { PreviewBoundary } from './LocalPreview';
+import { SampleGrid } from './SampleGrid';
 import { oneDark } from '@codemirror/theme-one-dark';
-import { apiFetch, apiUrl } from '../platform/bridge';
-import { downloadRowsAsCsv } from '../runtime/format';
-import { renderSafeMarkdownInto, renderSafeMarkdownSync } from '../runtime/sanitize';
+import { apiFetch, apiUrl, openExternalUrl } from '../platform/bridge';
 import { path, request } from './canvasStore';
+
+const Markdown = lazy(async () => {
+  const [md] = await Promise.all([
+    import('@crackrammer/prism-design-markdown'),
+    import('@crackrammer/prism-design-markdown/styles.css'),
+  ]);
+  // Use one accessible toolbar for the CodeEditor and the read-only Markdown pane.
+  return {
+    default: ({ value }: { value: string }) => (
+      <div
+        ref={(node) => {
+          const tools = node?.querySelector<HTMLElement>('[data-tools]');
+          if (tools) tools.hidden = true;
+        }}
+      >
+        <md.Markdown
+          className="ide-md-preview"
+          value={value}
+          height="auto"
+          readOnly
+          onLink={(href) => void openExternalUrl(href)}
+        />
+      </div>
+    ),
+  };
+});
+const languages: Record<string, CodeLanguage> = {
+  md: 'markdown',
+  markdown: 'markdown',
+  json: 'json',
+  js: 'javascript',
+  jsx: 'javascript',
+  ts: 'typescript',
+  tsx: 'typescript',
+  go: 'go',
+};
 
 interface RunResult {
   kind: 'sql' | 'python';
@@ -23,7 +59,12 @@ interface RunResult {
   truncated?: boolean;
   stdout?: string;
   stderr?: string;
-  tables?: Array<{ title: string; columns: string[]; rows: Array<Record<string, unknown>>; row_count: number }>;
+  tables?: Array<{
+    title: string;
+    columns: string[];
+    rows: Array<Record<string, unknown>>;
+    row_count: number;
+  }>;
   images?: Array<{ asset_id: string; filename: string; url: string }>;
 }
 
@@ -59,7 +100,6 @@ export function CodeEditorTab({
   onReferenceFile,
 }: CodeEditorTabProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const mdPreviewRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const [content, setContent] = useState(initialDraftContent || '');
   const [dirty, setDirty] = useState(isNewUnsaved);
@@ -80,7 +120,7 @@ export function CodeEditorTab({
   const [running, setRunning] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [result, setResult] = useState<RunResult | null>(null);
-  const [drawerHeight, setDrawerHeight] = useState(270);
+  const [expanded, setExpanded] = useState(false);
   const [pinning, setPinning] = useState(false);
 
   // A project file can remain open while the active dashboard changes. Invalidate
@@ -95,29 +135,25 @@ export function CodeEditorTab({
   const ext = filePath.split('.').pop()?.toLowerCase() || '';
   const isSql = ext === 'sql';
   const isPy = ext === 'py';
+  // Saved quick queries retain the file sandbox when reopened from the tree.
+  const queryFile = isSql && (filePreview || /^-- 零拷贝直查/.test(content));
   const isMarkdown = ext === 'md' || ext === 'markdown';
-  const [mdView, setMdView] = useState<'preview' | 'source'>(() =>
+  const [mdView, setMdView] = useState<'preview' | 'source' | 'split'>(() =>
     isMarkdown && !isNewUnsaved ? 'preview' : 'source',
   );
   useEffect(() => {
     setMdView(isMarkdown && !isNewUnsaved ? 'preview' : 'source');
-  }, [filePath, isMarkdown, isNewUnsaved]);
-
-  const showMdPreview = isMarkdown && mdView === 'preview';
-  const syncMdHtml = showMdPreview && !loading ? renderSafeMarkdownSync(content) : null;
-  useEffect(() => {
-    if (!showMdPreview || loading || syncMdHtml !== null) return;
-    let live = true;
-    const host = mdPreviewRef.current;
-    if (!host) return;
-    void renderSafeMarkdownInto(host, content).then(() => {
-      if (!live) return;
-    });
-    return () => {
-      live = false;
-    };
-  }, [showMdPreview, loading, content, syncMdHtml]);
-
+  }, [filePath, isMarkdown]);
+  const [wrap, setWrap] = useState(isMarkdown);
+  const previewText = useDeferredValue(content);
+  const previewOnly = isMarkdown && mdView === 'preview';
+  const runnable = isSql || isPy;
+  const changed = (text: string) => {
+    latestContentRef.current = text;
+    setContent(text);
+    setStatusMsg(null);
+    setDirty(true);
+  };
   const latestContentRef = useRef(content);
   latestContentRef.current = content;
 
@@ -126,12 +162,16 @@ export function CodeEditorTab({
   }, [filePath, dirty, onDirtyChange]);
 
   useEffect(() => {
+    revision.current = null;
+    setReadOnly(!isNewUnsaved);
+    setDirty(isNewUnsaved);
     if (isNewUnsaved) {
       setContent(initialDraftContent || '');
       setLoading(false);
       return;
     }
     let cancelled = false;
+    setContent('');
     setLoading(true);
     setStatusMsg(null);
     void (async () => {
@@ -203,7 +243,11 @@ export function CodeEditorTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(
           isSql
-            ? { sql: text, limit: 500, ...(filePreview ? { file_preview: true } : {}) }
+            ? {
+                sql: text,
+                limit: 500,
+                ...(queryFile ? { file_preview: true } : {}),
+              }
             : { code: text, path: filePath },
         ),
       });
@@ -234,19 +278,11 @@ export function CodeEditorTab({
   });
   const theme = useRef(new Compartment());
   useEffect(() => {
-    if (loading || showMdPreview || !hostRef.current) return;
-    const langExt = isSql
-      ? sqlLang()
-      : isPy
-        ? pythonLang()
-        : ext === 'md' || ext === 'markdown'
-          ? mdLang()
-          : ext === 'json'
-            ? jsonLang()
-            : [];
-
+    if (loading || !runnable || !hostRef.current) return;
+    const langExt = isSql ? sqlLang() : pythonLang();
     const extensions = [
       basicSetup,
+      ...(latestContentRef.current.includes('\r\n') ? [EditorState.lineSeparator.of('\r\n')] : []),
       EditorState.readOnly.of(readOnly),
       EditorView.editable.of(!readOnly),
       langExt,
@@ -270,15 +306,15 @@ export function CodeEditorTab({
       ),
       EditorView.updateListener.of((vu) => {
         if (vu.docChanged) {
-          const text = vu.state.doc.toString();
-          latestContentRef.current = text;
-          setContent(text);
-          setStatusMsg(null);
-          setDirty(true);
+          changed(vu.state.sliceDoc());
         }
       }),
       EditorView.theme({
-        '&': { height: '100%', fontSize: 'var(--ui-code-size,13px)', fontFamily: 'var(--bih-font-mono)' },
+        '&': {
+          height: '100%',
+          fontSize: 'var(--ui-code-size,13px)',
+          fontFamily: 'var(--bih-font-mono)',
+        },
         '.cm-scroller': { overflow: 'auto' },
       }),
     ];
@@ -293,21 +329,26 @@ export function CodeEditorTab({
       view.destroy();
       viewRef.current = null;
     };
-  }, [loading, filePath, readOnly, showMdPreview]);
+  }, [loading, filePath, readOnly, runnable]);
 
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || loading || showMdPreview) return;
+    if (!view || loading || !runnable) return;
     const root = document.documentElement;
     const sync = () => {
       const dark = root.dataset.uiTheme ? root.dataset.uiTheme === 'dark' : darkTheme;
-      view.dispatch({ effects: theme.current.reconfigure(dark ? oneDark : []) });
+      view.dispatch({
+        effects: theme.current.reconfigure(dark ? oneDark : []),
+      });
     };
     sync();
     const observer = new MutationObserver(sync);
-    observer.observe(root, { attributes: true, attributeFilter: ['data-ui-theme'] });
+    observer.observe(root, {
+      attributes: true,
+      attributeFilter: ['data-ui-theme'],
+    });
     return () => observer.disconnect();
-  }, [loading, filePath, readOnly, darkTheme, showMdPreview]);
+  }, [loading, filePath, readOnly, darkTheme, runnable]);
 
   const handlePinToExplore = async () => {
     if (!result || result.status !== 'ok') return;
@@ -315,13 +356,21 @@ export function CodeEditorTab({
     try {
       const tbl =
         result.kind === 'sql'
-          ? { columns: result.columns || [], rows: (result.rows || []).slice(0, 60) }
+          ? {
+              columns: result.columns || [],
+              rows: (result.rows || []).slice(0, 60),
+            }
           : result.tables?.[0]
-            ? { columns: result.tables[0].columns, rows: result.tables[0].rows.slice(0, 60) }
+            ? {
+                columns: result.tables[0].columns,
+                rows: result.tables[0].rows.slice(0, 60),
+              }
             : null;
       const payload = tbl
         ? { columns: tbl.columns, rows: tbl.rows }
-        : { markdown: `\`\`\`\n${(result.stdout || '').slice(0, 3000)}\n\`\`\`` };
+        : {
+            markdown: `\`\`\`\n${(result.stdout || '').slice(0, 3000)}\n\`\`\``,
+          };
       const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/explore/cards`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -349,7 +398,7 @@ export function CodeEditorTab({
       <div className="ide-code-toolbar">
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <code style={{ fontWeight: 700 }}>{filePath}</code>
-          {isSql && (filePreview || documentId) && <small>{filePreview ? '文件直查' : '当前看板 · 只读'}</small>}
+          {isSql && (queryFile || documentId) && <small>{queryFile ? '文件直查' : '当前看板 · 只读'}</small>}
           {dirty && (
             <span className="bih-pill bih-pill-phase1" style={{ fontSize: '10.5px' }}>
               未保存
@@ -371,6 +420,14 @@ export function CodeEditorTab({
               <button
                 type="button"
                 className="bih-btn"
+                aria-pressed={mdView === 'split'}
+                onClick={() => setMdView('split')}
+              >
+                分栏
+              </button>
+              <button
+                type="button"
+                className="bih-btn"
                 aria-pressed={mdView === 'source'}
                 onClick={() => setMdView('source')}
               >
@@ -388,7 +445,12 @@ export function CodeEditorTab({
               @ 引用到对话
             </button>
           )}
-          {!showMdPreview && (
+          {!runnable && !previewOnly && (
+            <button type="button" className="bih-btn" aria-pressed={wrap} onClick={() => setWrap((w) => !w)}>
+              自动换行
+            </button>
+          )}
+          {(!previewOnly || dirty) && (
             <button
               type="button"
               className="bih-btn"
@@ -411,34 +473,48 @@ export function CodeEditorTab({
         </div>
       </div>
 
-      {showMdPreview ? (
-        <div className="ide-md-preview-wrap">
-          {loading ? (
-            <div className="st-empty">正在读取文档…</div>
-          ) : syncMdHtml !== null ? (
-            <div
-              ref={mdPreviewRef}
-              className="ide-md-preview cdx-md-body"
-              dangerouslySetInnerHTML={{ __html: syncMdHtml }}
+      <div className="editor-panes" data-split={isMarkdown && mdView === 'split'}>
+        {loading ? (
+          <div className="st-empty">正在读取文档…</div>
+        ) : runnable ? (
+          <div className="ide-cm-host" ref={hostRef} />
+        ) : (
+          <div className="ide-cm-host" hidden={previewOnly}>
+            <CodeEditor
+              documentId={filePath}
+              language={languages[ext] || 'text'}
+              value={content}
+              readOnly={readOnly}
+              wrap={wrap}
+              onChange={changed}
+              onSave={() => void handleSave()}
+              onError={() => setStatusMsg('语法高亮加载失败，仍可查看源码')}
             />
-          ) : (
-            <div ref={mdPreviewRef} className="ide-md-preview cdx-md-body" />
-          )}
-        </div>
-      ) : (
-        <div className="ide-cm-host" ref={hostRef} />
-      )}
+          </div>
+        )}
+        {!loading && isMarkdown && mdView !== 'source' && (
+          <div className="ide-md-preview-wrap">
+            <PreviewBoundary>
+              <Suspense fallback={<div role="status">正在排版…</div>}>
+                <Markdown value={previewText} />
+              </Suspense>
+            </PreviewBoundary>
+          </div>
+        )}
+      </div>
 
       {result && (
-        <div className="ide-output-drawer" style={{ height: `${drawerHeight}px` }}>
+        <div className="ide-output-drawer" style={{ height: expanded ? '68%' : 'clamp(250px, 47%, 460px)' }}>
           <div className="ide-output-hd">
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <span className={`bih-pill ${result.status === 'ok' ? 'bih-pill-phase2' : 'bih-pill-phase1'}`}>
                 {result.status === 'ok' ? '执行成功' : '执行报错'}
               </span>
               <span className="tabular" style={{ fontSize: '12px', color: 'var(--bih-text-muted)' }}>
-                {result.elapsed_ms ?? 0} ms
-                {result.kind === 'sql' && result.row_count !== undefined ? ` · ${result.row_count} 行` : ''}
+                {result.elapsed_ms != null && result.elapsed_ms + ' ms'}
+                {result.kind === 'sql' && result.row_count !== undefined
+                  ? `${result.elapsed_ms != null ? ' · ' : ''}${result.truncated ? '前 ' : ''}${result.row_count} 行`
+                  : ''}
               </span>
             </div>
             <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
@@ -450,33 +526,22 @@ export function CodeEditorTab({
                   disabled={pinning}
                   onClick={() => void handlePinToExplore()}
                 >
-                  {pinning ? '固定中...' : '📌 固定为探查卡'}
-                </button>
-              )}
-              {result.kind === 'sql' && result.columns && result.rows && (
-                <button
-                  type="button"
-                  className="bih-btn"
-                  style={{ fontSize: '11.5px', padding: '3px 9px' }}
-                  onClick={() =>
-                    downloadRowsAsCsv(`${filePath.replace(/[^a-zA-Z0-9_-]/g, '_')}.csv`, result.columns!, result.rows!)
-                  }
-                >
-                  下载 CSV
+                  {pinning ? '固定中...' : '固定为探查卡'}
                 </button>
               )}
               <button
                 type="button"
                 className="bih-btn"
                 style={{ fontSize: '11.5px', padding: '3px 8px' }}
-                onClick={() => setDrawerHeight((h) => (h > 320 ? 220 : 420))}
+                onClick={() => setExpanded((value) => !value)}
               >
-                {drawerHeight > 320 ? '还原高度' : '放大抽屉'}
+                {expanded ? '还原高度' : '放大抽屉'}
               </button>
               <button
                 type="button"
                 className="bih-btn"
                 style={{ fontSize: '11.5px', padding: '3px 8px' }}
+                aria-label="关闭运行结果"
                 onClick={() => setResult(null)}
               >
                 ×
@@ -490,47 +555,48 @@ export function CodeEditorTab({
             {result.stdout && <pre className="ide-out-pre">{result.stdout}</pre>}
 
             {result.images && result.images.length > 0 && (
-              <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '10px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  gap: '12px',
+                  flexWrap: 'wrap',
+                  marginBottom: '10px',
+                }}
+              >
                 {result.images.map((img) => (
                   <img
                     key={img.asset_id}
                     src={apiUrl(img.url)}
                     alt={img.filename}
-                    style={{ maxHeight: '220px', borderRadius: '8px', border: '1px solid var(--bih-border)' }}
+                    style={{
+                      maxHeight: '220px',
+                      borderRadius: '8px',
+                      border: '1px solid var(--bih-border)',
+                    }}
                   />
                 ))}
               </div>
             )}
 
             {result.kind === 'sql' && result.columns && result.columns.length > 0 && (
-              <div className="ide-table-wrap">
-                <table className="bih-table">
-                  <thead>
-                    <tr>
-                      {result.columns.map((c) => (
-                        <th key={c}>{c}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(result.rows || []).map((row, idx) => (
-                      <tr key={idx}>
-                        {result.columns!.map((c) => (
-                          <td key={c} className="tabular">
-                            {row[c] === null || row[c] === undefined ? '—' : String(row[c])}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <SampleGrid
+                title="SQL 查询结果"
+                columns={result.columns}
+                rows={result.rows || []}
+                filename={filePath.split('/').pop() + '.csv'}
+              />
             )}
 
             {result.tables &&
               result.tables.map((tbl, tIdx) => (
                 <div key={tIdx} style={{ marginTop: '8px' }}>
-                  <div style={{ fontSize: '12px', fontWeight: 700, marginBottom: '4px' }}>
+                  <div
+                    style={{
+                      fontSize: '12px',
+                      fontWeight: 700,
+                      marginBottom: '4px',
+                    }}
+                  >
                     {tbl.title} ({tbl.row_count} 行)
                   </div>
                   <div className="ide-table-wrap">

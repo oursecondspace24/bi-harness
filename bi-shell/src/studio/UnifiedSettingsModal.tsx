@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { Button, Radio, Slider, Switch, Segmented } from '@crackrammer/prism-design-react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   IconBrain,
   IconCheckCircle,
@@ -9,8 +10,15 @@ import {
   IconSettings,
   IconSparkles,
 } from '../components/Icons';
-import { accents, defaults, readAppearance, saveAppearance, type Appearance } from '../components/appearance';
-import { Radio, Select, Slider, Switch } from '../components/ui';
+import {
+  accents,
+  currentAppearance,
+  defaults,
+  saveAppearance,
+  subscribeAppearance,
+  type Appearance,
+} from '../components/appearance';
+import { Select } from '../components/ui';
 import { confirmAction, isTauriRuntime, openFolderDialogNative } from '../platform/bridge';
 import type { PublicLLMStatus, UIStateConfig } from '../types';
 import { version } from '../../package.json';
@@ -80,11 +88,9 @@ function Range({
   );
 }
 function AppearancePage({ layout, updateLayout }: Pick<Props, 'layout' | 'updateLayout'>) {
-  const [look, set] = useState(readAppearance);
+  const { look } = useSyncExternalStore(subscribeAppearance, currentAppearance);
   function change(patch: Partial<Appearance>) {
-    const next = { ...look, ...patch };
-    saveAppearance(next);
-    set(next);
+    saveAppearance({ ...look, ...patch });
   }
   return (
     <>
@@ -126,20 +132,22 @@ function AppearancePage({ layout, updateLayout }: Pick<Props, 'layout' | 'update
             ))}
           </div>
         </div>
-        <label className="pref-row">
+        <div className="pref-row">
           界面密度
-          <Select value={look.density} onChange={(e) => change({ density: e.target.value as Appearance['density'] })}>
-            <option value="comfortable">舒适</option>
-            <option value="compact">紧凑</option>
-          </Select>
-        </label>
+          <Segmented<Appearance['density']>
+            aria-label="界面密度"
+            options={[{ value: 'comfortable', label: '舒适' }, { value: 'compact', label: '紧凑' }]}
+            value={look.density}
+            onChange={(density) => change({ density })}
+          />
+        </div>
         <Range title="界面字号" value={look.fontSize} min={12} max={20} update={(fontSize) => change({ fontSize })} />
         <Range title="代码字号" value={look.codeSize} min={11} max={22} update={(codeSize) => change({ codeSize })} />
         <div className="pref-row">
           <code>SELECT count(*) FROM sales</code>
-          <button className="cdx-btn" onClick={() => change(defaults)}>
+          <Button preset="secondary" onClick={() => change(defaults)}>
             重置外观
-          </button>
+          </Button>
         </div>
         <small>即时应用到当前设备。看板和导出文件沿用各自的主题。</small>
       </section>
@@ -147,15 +155,15 @@ function AppearancePage({ layout, updateLayout }: Pick<Props, 'layout' | 'update
         <h3>分栏</h3>
         <label className="pref-row">
           展开左侧项目列表
-          <Switch checked={layout.left_open} onChange={(e) => updateLayout({ left_open: e.target.checked })} />
+          <Switch wrapLabel={false} checked={layout.left_open} onChange={(e) => updateLayout({ left_open: e.target.checked })} />
         </label>
         <label className="pref-row">
           展开右侧资源栏
-          <Switch checked={layout.right_open} onChange={(e) => updateLayout({ right_open: e.target.checked })} />
+          <Switch wrapLabel={false} checked={layout.right_open} onChange={(e) => updateLayout({ right_open: e.target.checked })} />
         </label>
         <label className="pref-row">
           展开预览
-          <Switch checked={!!layout.preview_open} onChange={(e) => updateLayout({ preview_open: e.target.checked })} />
+          <Switch wrapLabel={false} checked={!!layout.preview_open} onChange={(e) => updateLayout({ preview_open: e.target.checked })} />
         </label>
         <Range
           title="项目栏宽度"
@@ -179,8 +187,8 @@ function AppearancePage({ layout, updateLayout }: Pick<Props, 'layout' | 'update
           update={(preview_width) => updateLayout({ preview_width })}
         />
         <div className="pref-actions">
-          <button
-            className="cdx-btn"
+          <Button
+            preset="secondary"
             onClick={() =>
               updateLayout({
                 left_open: true,
@@ -194,7 +202,7 @@ function AppearancePage({ layout, updateLayout }: Pick<Props, 'layout' | 'update
             }
           >
             重置分栏
-          </button>
+          </Button>
         </div>
       </section>
     </>
@@ -323,11 +331,17 @@ function SettingsPage({
       toggle(false);
     }
   }
+  function changeSection(id: Page) {
+    select(id);
+    report('');
+    if (content.current) content.current.scrollTop = 0;
+  }
+
   const saveButton = (
     <div className="pref-actions">
-      <button className="cdx-btn cdx-btn-dark" disabled={busy} onClick={() => void save()}>
+      <Button preset="primary" disabled={busy} onClick={() => void save()}>
         {busy ? '正在保存…' : '保存更改'}
-      </button>
+      </Button>
     </div>
   );
   return (
@@ -339,17 +353,23 @@ function SettingsPage({
         <h2>
           <IconSettings size={17} /> 设置
         </h2>
+        <select
+          className="pref-category"
+          aria-label="切换设置分类"
+          value={section}
+          onChange={(e) => changeSection(e.target.value as Page)}
+        >
+          {(Object.keys(pages) as Page[]).map((id) => (
+            <option key={id} value={id} label={pages[id][0]} />
+          ))}
+        </select>
         {(Object.keys(pages) as Page[]).map((id) => {
           const [label, Icon] = pages[id];
           return (
             <button
               key={id}
               aria-current={section === id ? 'page' : undefined}
-              onClick={() => {
-                select(id);
-                report('');
-                if (content.current) content.current.scrollTop = 0;
-              }}
+              onClick={() => changeSection(id)}
             >
               <Icon size={16} />
               {label}
@@ -378,6 +398,7 @@ function SettingsPage({
               {modes.map(([key, title]) => (
                 <label key={key} className="pref-permission">
                   <Radio
+                    wrapLabel={false}
                     name="access-mode"
                     checked={settings.default_permission_mode === key}
                     onChange={() => change({ default_permission_mode: key as Mode })}
@@ -408,6 +429,7 @@ function SettingsPage({
               ).map(([key, title, description]) => (
                 <label key={key} className="pref-permission">
                   <Radio
+                    wrapLabel={false}
                     name="default-send-mode"
                     checked={(settings.default_send_mode || 'steer') === key}
                     onChange={() => change({ default_send_mode: key })}
@@ -430,9 +452,9 @@ function SettingsPage({
                     <b>项目与默认目录</b>
                     <small>{projectId ? `当前项目：${projectId}` : '尚未打开项目'}</small>
                   </div>
-                  <button className="cdx-btn" disabled={!onManageProject} onClick={onManageProject}>
+                  <Button preset="secondary" disabled={!onManageProject} onClick={onManageProject}>
                     管理项目
-                  </button>
+                  </Button>
                 </div>
               </section>
               {settings && (
@@ -471,15 +493,15 @@ function SettingsPage({
                   </label>
                   <small>指定包含 shared/ 与 skills/ 的本地目录。</small>
                   {isTauriRuntime() && (
-                    <button
-                      className="cdx-btn"
+                    <Button
+                      preset="secondary"
                       onClick={async () => {
                         const folder = await openFolderDialogNative();
                         if (folder && folder !== '__WEB_PICKER__') change({ shared_knowledge_dir: folder });
                       }}
                     >
                       选择目录…
-                    </button>
+                    </Button>
                   )}
                   {saveButton}
                 </section>
@@ -493,13 +515,13 @@ function SettingsPage({
                   <span>
                     外部 MCP 客户端<small>允许 Harness 调用本页已添加并启用的外部 MCP 服务工具。</small>
                   </span>
-                  <Switch checked={settings.mcp_client} onChange={(e) => change({ mcp_client: e.target.checked })} />
+                  <Switch wrapLabel={false} checked={settings.mcp_client} onChange={(e) => change({ mcp_client: e.target.checked })} />
                 </label>
                 <label className="pref-row">
                   <span>
                     BI Harness MCP 服务端<small>允许其他 Agent 连接本机 BI Harness 并操作项目；这是入站连接。</small>
                   </span>
-                  <Switch checked={settings.mcp_server} onChange={(e) => change({ mcp_server: e.target.checked })} />
+                  <Switch wrapLabel={false} checked={settings.mcp_server} onChange={(e) => change({ mcp_server: e.target.checked })} />
                 </label>
                 {saveButton}
               </section>

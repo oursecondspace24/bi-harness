@@ -63,32 +63,14 @@
     return Math.max(0.45, Math.floor(cap * 100) / 100);
   }
 
-  function decodeSvgUrl(svgText) {
+  function decodeSvgUrl(svgDataUrl) {
     return new Promise((resolve, reject) => {
       const img = new Image();
-      let blobUrl = '';
-      const cleanup = () => {
-        if (blobUrl) {
-          try {
-            URL.revokeObjectURL(blobUrl);
-          } catch {}
-          blobUrl = '';
-        }
-      };
-      img.onload = () => {
-        cleanup();
-        resolve(img);
-      };
-      img.onerror = (err) => {
-        cleanup();
-        reject(err || new Error('svg-decode-failed'));
-      };
-      try {
-        blobUrl = URL.createObjectURL(new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' }));
-        img.src = blobUrl;
-      } catch {
-        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgText);
-      }
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('svg-decode-failed'));
+      // Preserve html-to-image's data URL. A blob-backed foreignObject taints
+      // the canvas in Chromium, preventing the resulting PNG from being read.
+      img.src = svgDataUrl;
     });
   }
 
@@ -152,9 +134,7 @@
         style: styleOverride,
         filter,
       });
-      const comma = svgDataUrl.indexOf(',');
-      const svgXml = comma >= 0 ? decodeURIComponent(svgDataUrl.slice(comma + 1)) : svgDataUrl;
-      const img = await decodeSvgUrl(svgXml);
+      const img = await decodeSvgUrl(svgDataUrl);
 
       for (let attempt = 0; attempt < 3; attempt++) {
         const canvas = document.createElement('canvas');

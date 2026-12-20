@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../platform/bridge';
-import { downloadRowsAsCsv } from '../runtime/format';
+import { SampleGrid } from './SampleGrid';
 import { path } from './canvasStore';
 import { Select } from '../components/ui';
 import { IconTable } from '../components/Icons';
@@ -8,14 +8,13 @@ import { IconTable } from '../components/Icons';
 interface PreviewSchemaCol {
   name: string;
   type: string;
-  null_count: number;
-  null_rate: number;
 }
 
 interface DataPreviewPayload {
   path: string;
   name: string;
-  ext: string;
+  filename?: string;
+  total_rows?: number;
   sheets: string[];
   active_sheet: string | null;
   row_count: number;
@@ -56,11 +55,18 @@ export function DataFilePreviewTab({
       const r = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files/preview-data`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: filePath, sheet: targetSheet, limit: 120 }),
+        body: JSON.stringify({
+          path: filePath,
+          sheet: targetSheet,
+          limit: 120,
+        }),
       });
       if (!r.ok) throw new Error(await r.text());
       const d: DataPreviewPayload = await r.json();
       if (seq !== loadSeq.current) return;
+      if (!Array.isArray(d.columns) || !Array.isArray(d.rows)) throw new Error('预览数据格式错误');
+      d.name ||= d.filename || filePath.split('/').pop() || 'data';
+      d.sheets ??= [];
       setData(d);
       setSheet(d.active_sheet);
       const baseSlug = d.name
@@ -98,11 +104,11 @@ export function DataFilePreviewTab({
           path: filePath,
           table_name: tableName.trim(),
           sheet: sheet,
-          mode: 'replace',
+          mode: ensureDocument ? 'create' : 'replace',
         }),
       });
       const d = await r.json();
-      if (!r.ok || d.error) throw new Error(d.message || JSON.stringify(d));
+      if (!r.ok || d.error) throw new Error(d.message || d.detail || d.error?.message || JSON.stringify(d));
       setIngestMsg(`已导入 ${tableName.trim()}${d.row_count != null ? `（${d.row_count} 行）` : ''}`);
       onMaterialized();
     } catch (e) {
@@ -132,149 +138,127 @@ export function DataFilePreviewTab({
     );
   };
 
-  if (loading) {
+  const [mode, setMode] = useState<'data' | 'schema'>('data');
+  const schema = useMemo(
+    () =>
+      data?.columns.map((name, i) => {
+        const count = data.rows.reduce((sum, row) => sum + Number(row[name] == null), 0);
+        const type = data.schema?.[i];
+        return {
+          字段: name,
+          类型: (type?.name === name ? type : data.schema?.find((col) => col.name === name))?.type || '未知',
+          样本空值: count,
+          样本空值率: data.rows.length ? ((count * 100) / data.rows.length).toFixed(1) + '%' : '—',
+        };
+      }) ?? [],
+    [data],
+  );
+  if (loading)
     return (
-      <div className="ide-tab-pad">
-        正在零拷贝读取 <code>{filePath}</code>...
+      <div role="status" className="st-empty">
+        正在读取 {filePath}…
       </div>
     );
-  }
-  if (error || !data) {
+  if (error || !data)
     return (
       <div className="ide-tab-pad">
-        <div className="bih-error-box">
-          无法预览 {filePath}：{error || '未知错误'}
-        </div>
+        <p role="alert" className="bih-error-box">
+          无法预览 {filePath} · {error}
+        </p>
+        <button type="button" className="bih-btn" onClick={() => void loadPreview(null)}>
+          重新读取
+        </button>
       </div>
     );
-  }
 
+  const validName = /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tableName.trim());
   return (
-    <div className="ide-tab-pad" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-      <div className="ide-data-bar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <IconTable />
-          <strong>{data.path}</strong>
-          <span className="bih-pill bih-pill-neutral tabular">共 {data.row_count.toLocaleString('zh-CN')} 行</span>
-          <span className="bih-pill bih-pill-neutral tabular">{data.columns.length} 列</span>
-          {data.sheets.length > 1 && (
-            <Select
-              aria-label="工作表"
-              disabled={ingesting}
-              value={sheet || ''}
-              onChange={(e) => {
-                setIngestMsg(null);
-                void loadPreview(e.target.value);
-              }}
-            >
-              {data.sheets.map((s) => (
-                <option key={s}>{s}</option>
-              ))}
-            </Select>
-          )}
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          {data.ext !== '.xlsx' && data.ext !== '.xls' && (
-            <button type="button" className="bih-btn" onClick={handleQuickSql}>
-              SQL 零拷贝直查 →
-            </button>
-          )}
-          <input
-            type="text"
-            className="bih-input"
-            style={{ width: '150px', fontSize: '12px', padding: '5px 8px', fontFamily: 'var(--bih-font-mono)' }}
-            value={tableName}
+    <section className="ide-tab-pad data-preview">
+      <header className="sample-tools">
+        <IconTable />
+        <strong title={filePath}>{data.name}</strong>
+        <span className="cdx-cat-badge">
+          共 {(data.total_rows ?? data.row_count).toLocaleString('zh-CN')} 行 · {data.columns.length} 列
+        </span>
+        {data.sheets.length > 1 && (
+          <Select
+            aria-label="工作表"
             disabled={ingesting}
-            onChange={(e) => setTableName(e.target.value)}
-            placeholder="目标 DuckDB 表名"
-          />
+            value={sheet || ''}
+            onChange={(e) => {
+              setIngestMsg(null);
+              void loadPreview(e.target.value);
+            }}
+          >
+            {data.sheets.map((s) => (
+              <option key={s}>{s}</option>
+            ))}
+          </Select>
+        )}
+        {/.(csv|tsv|parquet|json|jsonl|ndjson)$/i.test(filePath) && (
+          <button type="button" className="bih-btn sample-export" onClick={handleQuickSql}>
+            SQL 直查 →
+          </button>
+        )}
+      </header>
+      <div className="sample-tools">
+        <div className="ide-view-toggle" role="group" aria-label="数据视图">
+          <button type="button" className="bih-btn" aria-pressed={mode === 'data'} onClick={() => setMode('data')}>
+            数据预览
+          </button>
+          <button type="button" className="bih-btn" aria-pressed={mode === 'schema'} onClick={() => setMode('schema')}>
+            字段概览
+          </button>
+        </div>
+        <small>取前 {data.rows.length} 行作为样本</small>
+      </div>
+      {mode === 'data' ? (
+        <SampleGrid
+          key="data"
+          title="文件数据样本"
+          columns={data.columns}
+          rows={data.rows}
+          filename={data.name + '_preview.csv'}
+        />
+      ) : (
+        <SampleGrid
+          key="schema"
+          title="字段概览"
+          columns={['字段', '类型', '样本空值', '样本空值率']}
+          rows={schema}
+          filename={data.name + '_schema.csv'}
+        />
+      )}
+      <div className="sample-import">
+        <div className="sample-tools">
+          <label>
+            目标表名{' '}
+            <input
+              type="text"
+              className="bih-input"
+              value={tableName}
+              disabled={ingesting}
+              aria-invalid={!validName}
+              onChange={(e) => {
+                setTableName(e.target.value);
+                setIngestMsg(null);
+              }}
+            />
+          </label>
           <button
             type="button"
             className="bih-btn bih-btn-primary"
-            disabled={ingesting || !tableName.trim()}
+            disabled={ingesting || !validName}
             onClick={() => void handleMaterialize()}
           >
             {ingesting ? '导入中…' : ensureDocument ? '导入看板' : '物化建表入库'}
           </button>
-          <button
-            type="button"
-            className="bih-btn"
-            onClick={() => downloadRowsAsCsv(`${data.name}_preview.csv`, data.columns, data.rows)}
-          >
-            导出 CSV
-          </button>
+          <small role="status">
+            {ingestMsg ||
+              (!validName ? '请以英文字母或下划线开头，仅使用字母、数字和下划线' : '导入完整数据，保留同名表')}
+          </small>
         </div>
       </div>
-
-      {ingestMsg && (
-        <div
-          style={{
-            padding: '8px 12px',
-            borderRadius: '8px',
-            background: 'var(--bih-accent-soft)',
-            color: 'var(--bih-accent)',
-            fontSize: '12.5px',
-          }}
-        >
-          {ingestMsg}
-        </div>
-      )}
-
-      {/* Field Profile Strip */}
-      <div className="ide-schema-strip">
-        {data.schema.map((col) => (
-          <div key={col.name} className="ide-schema-chip">
-            <div style={{ fontWeight: 700, fontSize: '12px' }}>{col.name}</div>
-            <div
-              style={{
-                fontSize: '11px',
-                color: 'var(--bih-text-muted)',
-                display: 'flex',
-                justifyContent: 'space-between',
-                gap: '8px',
-              }}
-            >
-              <span>{col.type}</span>
-              <span className="tabular" style={{ color: col.null_rate > 20 ? 'var(--bih-negative)' : undefined }}>
-                空 {col.null_rate}%
-              </span>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Data Grid */}
-      <div className="ide-table-wrap">
-        <table className="bih-table">
-          <thead>
-            <tr>
-              <th style={{ width: '44px' }}>#</th>
-              {data.columns.map((c) => (
-                <th key={c}>{c}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {data.rows.map((row, idx) => (
-              <tr key={idx}>
-                <td className="tabular" style={{ color: 'var(--bih-text-muted)' }}>
-                  {idx + 1}
-                </td>
-                {data.columns.map((c) => (
-                  <td key={c} className="tabular">
-                    {row[c] === null || row[c] === undefined ? (
-                      <span style={{ opacity: 0.45 }}>NULL</span>
-                    ) : (
-                      String(row[c])
-                    )}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
+    </section>
   );
 }

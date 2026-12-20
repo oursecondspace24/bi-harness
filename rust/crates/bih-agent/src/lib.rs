@@ -10,6 +10,7 @@ pub mod preview;
 pub mod prompt_builder;
 pub mod runner;
 pub mod sessions;
+mod slash;
 
 pub use approvals::{classify_tool_category, global_approval_broker, ApprovalBroker};
 pub use compactor::{

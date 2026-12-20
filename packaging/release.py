@@ -56,6 +56,11 @@ def signature_text(path, binary, version):
     raise ValueError(f"Invalid or mismatched updater signature for {binary}")
 
 
+def require_artifact(path):
+    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+        raise ValueError(f"Invalid or empty release artifact: {path.name}")
+
+
 def select_assets(files, platform, product, version, signed):
     installers, updaters = artifact_names(platform, product, version)
     matching = installers.intersection(files)
@@ -73,9 +78,7 @@ def select_assets(files, platform, product, version, signed):
             raise ValueError("AppImage installer and updater do not match")
         names.update((updater, updater + ".sig"))
     for name in names:
-        path = files[name]
-        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
-            raise ValueError(f"Invalid or empty release artifact: {name}")
+        require_artifact(files[name])
     if updater:
         signature = signature_text(files[updater + ".sig"], updater, version)
     return names, updater, signature
@@ -111,7 +114,11 @@ def collect(bundle, output, platform, product, version, signed):
     names, _, _ = select_assets(files, platform, product, version, signed)
     output.mkdir(parents=True, exist_ok=False)
     for name in names:
-        shutil.copyfile(files[name], output / f"{platform}-{name}")
+        artifact = output / f"{platform}-{name}"
+        shutil.copyfile(files[name], artifact)
+        # AppImages are launched directly. copyfile creates a non-executable file.
+        if platform == "linux-x86_64" and name.endswith(".AppImage"):
+            artifact.chmod(0o755)
     if signed:
         record = receipt(platform, version, output.iterdir())
         (output / f"{platform}.json").write_text(json.dumps(record), encoding="utf-8")
@@ -186,7 +193,7 @@ def build_native(platform, bundles, product, version, signed):
             shutil.copyfile(dmg, releases / dmg.name.removeprefix(platform + "-"))
 
 
-def main(args):
+def release_identity():
     config = json.loads((ROOT / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
     product, version = config["productName"], config["version"]
     versions = {
@@ -195,10 +202,23 @@ def main(args):
         tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"],
     }
     if versions != {version}:
-        raise ValueError("Release versions do not match across Tauri, Rust, Python and the frontend")
+        raise ValueError("Release versions do not match across Tauri, Python and the frontend")
+    server = tomllib.loads((ROOT / "rust/Cargo.toml").read_text(encoding="utf-8"))
+    if server["workspace"]["package"]["version"] != version:
+        raise ValueError("Release versions do not match between the desktop app and bih-server")
+    return product, version
+
+
+def main(args):
     if args == ["manifest"]:
-        write_manifest(ROOT / "build/output", product, version, os.getenv("GITHUB_REPOSITORY", ""))
+        # Reject incomplete downloads before inspecting source metadata or moving receipts.
+        output = ROOT / "build/output"
+        for path in output.iterdir():
+            require_artifact(path)
+        product, version = release_identity()
+        write_manifest(output, product, version, os.getenv("GITHUB_REPOSITORY", ""))
     elif len(args) == 2 and args[0] in TARGETS:
+        product, version = release_identity()
         build_native(*args, product, version, signed=os.getenv("SIGNED", "").lower() == "true")
     else:
         raise ValueError("Usage: release.py manifest | <platform> <bundles>")

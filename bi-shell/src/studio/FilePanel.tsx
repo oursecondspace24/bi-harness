@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { Dropdown } from '../components/ui';
 import { apiFetch, openFolderDialogNative, openPreviewInNewTab } from '../platform/bridge';
 
 import {
@@ -12,6 +13,7 @@ import {
   IconImage,
   IconLayoutGrid,
   IconRefresh,
+  IconMore,
   IconTable,
 } from '../components/Icons';
 
@@ -127,6 +129,8 @@ export function FilePanel({
   onError,
 }: FilePanelProps) {
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [creatingMode, setCreatingMode] = useState<null | 'file' | 'folder' | 'mount'>(null);
   const [createInput, setCreateInput] = useState('');
@@ -195,7 +199,7 @@ export function FilePanel({
   };
 
   const handleUploadFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+    if (uploading || !files?.length) return;
     setUploading(true);
     try {
       for (const f of Array.from(files)) {
@@ -207,11 +211,11 @@ export function FilePanel({
         });
         if (!r.ok) throw Error((await r.json()).message || `无法上传 ${f.name}`);
       }
-      onRefreshTree();
     } catch (e) {
       onError(String(e));
     } finally {
       setUploading(false);
+      onRefreshTree();
     }
   };
 
@@ -399,46 +403,51 @@ export function FilePanel({
       <div className="cdx-side-actions">
         {onNewBoard && (
           <button type="button" className="cdx-mini-btn" onClick={onNewBoard} title="新建 .bihx 看板文件">
-            + 新建看板
+            新建看板
           </button>
         )}
         {onOpenBoard && (
           <button type="button" className="cdx-mini-btn" onClick={onOpenBoard} title="打开已有 .bihx 看板">
-            打开 .bihx…
+            打开看板
           </button>
         )}
-        <label className="cdx-mini-btn" style={{ cursor: 'pointer' }}>
-          {uploading ? '上传中...' : '上传'}
-          <input
-            type="file"
-            multiple
-            style={{ display: 'none' }}
-            onChange={(e) => {
-              const picked = e.target.files;
-              void handleUploadFiles(picked).finally(() => {
-                e.target.value = '';
-              });
-            }}
-          />
-        </label>
-        <button
-          type="button"
-          className="cdx-mini-btn"
-          onClick={() => void handlePickExtraDir()}
-          title="为当前项目额外挂载一个本地目录"
-        >
-          + 挂载目录
+        <button type="button" className="cdx-mini-btn" disabled={uploading} onClick={() => fileInput.current?.click()}>
+          {uploading ? '上传中…' : '上传文件'}
         </button>
-        <button type="button" className="cdx-mini-btn" onClick={() => void handleReveal('', 'finder')}>
-          打开目录
-        </button>
+        <input
+          type="file"
+          ref={fileInput}
+          multiple
+          hidden
+          onChange={(e) => {
+            const input = e.currentTarget;
+            void handleUploadFiles(input.files).finally(() => { input.value = ''; });
+          }}
+        />
+        <Dropdown title="目录操作" label={<IconMore />} className="hs-icon">
+          <button type="button" onClick={() => void handlePickExtraDir()}>
+            <IconFolderPlus /> 挂载目录
+          </button>
+          <button type="button" onClick={() => void handleReveal('', 'finder')}>
+            <IconFolder /> 打开目录
+          </button>
+        </Dropdown>
       </div>
       <div
         className="cdx-tree-scroll"
-        onDragOver={(e) => e.preventDefault()}
+        data-dragging={dragging}
+        aria-busy={uploading}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!uploading && e.dataTransfer.types.includes('Files')) setDragging(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+        }}
         onDrop={(e) => {
           e.preventDefault();
-          if (e.dataTransfer.files?.length) void handleUploadFiles(e.dataTransfer.files);
+          setDragging(false);
+          void handleUploadFiles(e.dataTransfer.files);
         }}
       >
         {effectiveRoots.map((rt) => (
@@ -449,8 +458,19 @@ export function FilePanel({
                 <span className="cdx-cat-badge">{rt.is_primary ? '主目录' : `@${rt.alias}`}</span>
               </div>
             )}
-            {rt.nodes.length === 0 ? (
-              <div className="cdx-empty-note">目录为空，点击右上角「新建文件」或拖入 CSV / Excel。</div>
+            {!rt.nodes.length && !rt.is_primary ? (
+              <div className="cdx-empty-note">目录为空</div>
+            ) : !rt.nodes.length ? (
+              <button
+                className="hs-file-drop"
+                type="button"
+                disabled={uploading}
+                onClick={() => fileInput.current?.click()}
+              >
+                <IconFolder size={26} />
+                <strong>{uploading ? '正在上传…' : dragging ? '松开以上传文件' : '拖放文件到这里'}</strong>
+                <span>或点击选择 CSV、Excel 等文件</span>
+              </button>
             ) : (
               rt.nodes.map((n) => renderNode(n, 0))
             )}

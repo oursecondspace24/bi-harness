@@ -1,5 +1,6 @@
+import { Button, Switch } from '@crackrammer/prism-design-react';
 import { useEffect, useMemo, useState } from 'react';
-import { Select, Switch } from '../components/ui';
+import { Select } from '../components/ui';
 import { confirmAction } from '../platform/bridge';
 import { request } from './canvasStore';
 import { SkillLink } from './SkillLink';
@@ -103,8 +104,8 @@ export function SettingsMcp({ enabled, projectId }: { enabled: boolean; projectI
         rows={format === 'claude' ? 10 : 7}
       />
       <div className="pref-actions">
-        <button
-          className="cdx-btn cdx-btn-dark"
+        <Button
+          preset="primary"
           disabled={!connectionText}
           onClick={async () => {
             try {
@@ -116,7 +117,7 @@ export function SettingsMcp({ enabled, projectId }: { enabled: boolean; projectI
           }}
         >
           复制接入配置
-        </button>
+        </Button>
       </div>
       {connectionNotice && <small role="status">{connectionNotice}</small>}
     </section>
@@ -139,8 +140,8 @@ export function SettingsMcp({ enabled, projectId }: { enabled: boolean; projectI
             )}
           </div>
           <div className="pref-actions">
-            <button
-              className="cdx-btn"
+            <Button
+              preset="secondary"
               disabled={disabled || !enabled || !s.enabled}
               onClick={() =>
                 void run(async () => {
@@ -157,9 +158,9 @@ export function SettingsMcp({ enabled, projectId }: { enabled: boolean; projectI
               }
             >
               发现工具
-            </button>
-            <button
-              className="cdx-btn"
+            </Button>
+            <Button
+              preset="secondary"
               disabled={disabled}
               onClick={() =>
                 void run(async () => {
@@ -171,8 +172,9 @@ export function SettingsMcp({ enabled, projectId }: { enabled: boolean; projectI
               }
             >
               移除
-            </button>
+            </Button>
             <Switch
+              wrapLabel={false}
               aria-label={`启用服务 ${id}`}
               checked={s.enabled}
               disabled={disabled}
@@ -218,9 +220,9 @@ export function SettingsMcp({ enabled, projectId }: { enabled: boolean; projectI
             onChange={(e) => setArgs(e.target.value)}
           />
         </label>
-        <button className="cdx-btn" disabled={disabled || !name.trim() || !command.trim()}>
+        <Button type="submit" preset="secondary" disabled={disabled || !name.trim() || !command.trim()}>
           添加服务（默认关闭）
-        </button>
+        </Button>
       </form>
     </section>
     </>

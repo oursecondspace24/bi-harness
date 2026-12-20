@@ -1,3 +1,4 @@
+import { TaskStarters, WelcomeHeading } from './StartPanel';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { apiFetch, apiUrl, confirmAction } from '../platform/bridge';
 import type { AgentJobSummary, ContextUsage, PublicLLMStatus } from '../types';
@@ -231,7 +232,7 @@ interface StreamingChatPanelProps {
   onCardAttached?: () => void;
   onShowApproval?: () => void;
   onNewBoard?: () => void;
-  onFirstSend?: () => Promise<string>;
+  onFirstSend?: (promote: (sid: string) => void) => Promise<string>;
   onBeforeSend?: () => Promise<void>;
   session?: Session;
   queued?: HarnessOverview['queued'];
@@ -327,7 +328,8 @@ export function StreamingChatPanel({
   const sid = session?.session_id || 'default';
   const sessionQuery = `session_id=${sid}`;
   const draftKey = `bih:draft:${projectId}:${sid}`;
-  const previousDraft = useRef(draftKey);
+  const [owner, setOwner] = useState({ key: draftKey, generation: 0 });
+  const promotedSession = useRef<string | null>(null);
   const [input, setInput] = useState(() => sessionStorage.getItem(draftKey) || '');
   const [sendMode, setSendMode] = useState<SendMode>(() => {
     if (defaultSendMode) return defaultSendMode;
@@ -357,13 +359,6 @@ export function StreamingChatPanel({
     };
   }, []);
   useEffect(() => {
-    if (previousDraft.current !== draftKey) {
-      if (previousDraft.current.endsWith(':new')) {
-        sessionStorage.removeItem(previousDraft.current);
-        sessionStorage.removeItem(previousDraft.current + ':refs');
-      }
-      previousDraft.current = draftKey;
-    }
     if (input) sessionStorage.setItem(draftKey, input);
     else sessionStorage.removeItem(draftKey);
   }, [draftKey, input]);
@@ -376,8 +371,8 @@ export function StreamingChatPanel({
   const selectedModel = availableModels.find((m) => m.id === planner);
   // Snapshot the effective level for this request/queue entry; the session itself can keep following defaults.
   const requestSession = session && { ...session, effort: effectiveEffort(selectedModel, session.effort) };
-  const live = useRef({ session: requestSession, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished });
-  live.current = { session: requestSession, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished };
+  const live = useRef({ owner, session: requestSession, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished });
+  live.current = { owner, session: requestSession, documentId, permissionMode, onFirstSend, onBoard, onTurnFinished };
   const {
     target,
     editor,
@@ -395,7 +390,7 @@ export function StreamingChatPanel({
   const [capturingRefShot, setCapturingRefShot] = useState(false);
   const widgets = useCanvas((state) => state.page?.widgets);
   const prevSidRef = useRef(sid);
-  const promotingNewSessionRef = useRef(false);
+
   const alive = useRef(false);
   const ended = useRef<string | null>(null);
   const seq = useRef(0);
@@ -468,6 +463,25 @@ export function StreamingChatPanel({
   const [compacting, setCompacting] = useState(false);
   const [liveCanvasBadge, setLiveCanvasBadge] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const imageDrafts = useRef(new Map<string, Attachment[]>());
+  // A retained panel must hydrate the incoming draft before the persistence effects
+  // run. Only first-send promotion is allowed to carry the old draft to a new key.
+  if (owner.key !== draftKey) {
+    const promoting = promotedSession.current === sid;
+    setOwner({ key: draftKey, generation: owner.generation + (promoting ? 0 : 1) });
+    if (!promoting) {
+      setInput(sessionStorage.getItem(draftKey) || '');
+      setFileRefs(draftRefs(draftKey));
+      setAttachments(imageDrafts.current.get(draftKey) || []);
+      setWithdrawn(priorContexts(draftKey));
+    }
+  }
+  useEffect(() => {
+    const images = attachments.filter((image) => !image.card);
+    if (images.length) imageDrafts.current.set(draftKey, images);
+    else imageDrafts.current.delete(draftKey);
+  }, [attachments, draftKey]);
+  const isCurrent = () => alive.current && live.current.owner.generation === owner.generation;
   const attachedImageIds = attachments.map((image) => image.asset_id);
   const afterAttachment = useRef(onCardAttached);
   afterAttachment.current = onCardAttached;
@@ -550,11 +564,12 @@ export function StreamingChatPanel({
         'POST',
         {},
       );
+      if (!isCurrent()) return;
       if (!result.queued) setRemoved((prev) => [...prev, q.id]);
       setCompactNotice(result.notice || (result.queued ? '当前任务结束后优先发送。' : '已直接发送，任务已启动。'));
       onTurnFinished();
     } catch (e) {
-      setCompactNotice(`直接发送失败：${String(e)}`);
+      if (isCurrent()) setCompactNotice(`直接发送失败：${String(e)}`);
     } finally {
       setBusyQueueActions((prev) => {
         const next = new Set(prev);
@@ -590,6 +605,14 @@ export function StreamingChatPanel({
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
+  const [showLatest, setShowLatest] = useState(false);
+  function jumpToLatest() {
+    const feed = scrollRef.current;
+    if (feed) feed.scrollTop = feed.scrollHeight;
+    stickToBottom.current = true;
+    setShowLatest(false);
+  }
+  useEffect(jumpToLatest, [draftKey]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const attachedJobIdRef = useRef<string | null>(null);
@@ -622,10 +645,14 @@ export function StreamingChatPanel({
   // Sync state smoothly on session switch WITHOUT remounting the panel (zero flicker!)
   useEffect(() => {
     if (prevSidRef.current === sid) return;
-    const wasNewPromotion = prevSidRef.current === 'new' && promotingNewSessionRef.current;
+    const wasNewPromotion = prevSidRef.current === 'new' && promotedSession.current === sid;
     prevSidRef.current = sid;
+    promotedSession.current = null;
     if (wasNewPromotion) {
-      promotingNewSessionRef.current = false;
+      const blank = `bih:draft:${projectId}:new`;
+      sessionStorage.removeItem(blank);
+      sessionStorage.removeItem(blank + ':refs');
+      imageDrafts.current.delete(blank);
       return;
     }
     abortRef.current?.abort();
@@ -646,12 +673,12 @@ export function StreamingChatPanel({
     setGoalItems([]);
     setBtwCards([]);
     setRemoved([]);
+    setBusyWithdrawals(new Set(withdrawing));
+    setCompacting(false);
     setCompactNotice(null);
     setLiveCanvasBadge(null);
     setSlashDismissed(false);
     setSlashIdx(0);
-    setInput(sessionStorage.getItem(draftKey) || '');
-    setWithdrawn(priorContexts(draftKey));
     setLiveUsage(contextUsage);
   }, [projectId, sid, draftKey]);
 
@@ -1055,9 +1082,9 @@ export function StreamingChatPanel({
       });
       if (!r.ok) throw Error(`HTTP ${r.status}`);
       const d = await r.json();
-      if (d.asset?.asset_id) attachImage(d.asset);
+      if (isCurrent() && d.asset?.asset_id) attachImage(d.asset);
     } catch (e) {
-      setCompactNotice(`附件上传失败：${String(e)}`);
+      if (isCurrent()) setCompactNotice(`附件上传失败：${String(e)}`);
     }
   };
 
@@ -1092,6 +1119,7 @@ export function StreamingChatPanel({
         body: JSON.stringify({ focus_note: focusNote }),
       });
       const d = await r.json();
+      if (!isCurrent()) return;
       if (d.usage) setLiveUsage(d.usage);
       if (d.status === 'ok') {
         setCompactNotice(`已压缩 ${d.archived_count} 条历史消息（节省 ${d.saved_pct}% token，原文仍在会话日志）`);
@@ -1100,9 +1128,9 @@ export function StreamingChatPanel({
         setCompactNotice(d.message || '当前历史较短，无需压缩');
       }
     } catch (e) {
-      setCompactNotice(`压缩失败：${String(e)}`);
+      if (isCurrent()) setCompactNotice(`压缩失败：${String(e)}`);
     } finally {
-      setCompacting(false);
+      if (isCurrent()) setCompacting(false);
     }
   };
 
@@ -1149,9 +1177,9 @@ export function StreamingChatPanel({
       waitingForSettings.current = true;
       try {
         await onBeforeSend();
-        if (!alive.current) return;
+        if (!isCurrent()) return;
       } catch (e) {
-        setCompactNotice(`设置未保存，已保留消息：${String(e)}`);
+        if (isCurrent()) setCompactNotice(`设置未保存，已保留消息：${String(e)}`);
         return;
       } finally {
         waitingForSettings.current = false;
@@ -1195,12 +1223,13 @@ export function StreamingChatPanel({
     if (lowerCmd === '/tasks') {
       try {
         const info = await request<{ jobs: AgentJobSummary[] }>('/api/agent/jobs');
+        if (!isCurrent()) return;
         setCompactNotice(
           info.jobs.map((j) => j.project_title + ' · ' + j.user_message + ' · ' + j.status).join(' ｜ ') || '暂无任务',
         );
-        setInput('');
+        setInput((current) => current === input ? '' : current);
       } catch (e) {
-        setCompactNotice(String(e));
+        if (isCurrent()) setCompactNotice(String(e));
       }
       return;
     }
@@ -1209,7 +1238,7 @@ export function StreamingChatPanel({
       setCompactNotice('请从 @ 列表选择文件或目录，按 Esc 可作为普通文本发送。');
       return;
     }
-    stickToBottom.current = true;
+    jumpToLatest();
     const latest = live.current;
     if (latest.session?.session_id !== session?.session_id) return;
     if ((target || attachments.some((img) => img.card)) && latest.documentId !== documentId) {
@@ -1230,7 +1259,7 @@ export function StreamingChatPanel({
         const accepted = await confirmAction(
           `撤回消息的${delta}与排队时不同。使用当前看板、模型、权限及引用发送这份草稿吗？`,
         );
-        if (!accepted || !alive.current) return;
+        if (!accepted || !isCurrent()) return;
       } finally {
         waitingForSettings.current = false;
       }
@@ -1247,6 +1276,19 @@ export function StreamingChatPanel({
       ...(activeSubcard ? { target_subcard: activeSubcard } : {}),
       revision: activeTarget ? useCanvas.getState().revisions[activeTarget.id] : undefined,
       effort: latest.session?.effort,
+      active_global_filters: useCanvas.getState().filters,
+    };
+    const clearAfterSwitch = (sentSid = sid) => {
+      const key = `bih:draft:${projectId}:${sentSid}`;
+      if (live.current.owner.key !== key && sessionStorage.getItem(key)?.trim() === rawTrimmed) {
+        sessionStorage.removeItem(key);
+        sessionStorage.removeItem(key + ':refs');
+        sessionStorage.removeItem(key + ':withdrawn');
+        const remaining = imageDrafts.current.get(key)?.filter((image) => !attachedImageIds.includes(image.asset_id));
+        if (remaining?.length) imageDrafts.current.set(key, remaining);
+        else imageDrafts.current.delete(key);
+      }
+      if (alive.current) live.current.onTurnFinished();
     };
     const clearSent = () => {
       if (withdrawn.length) clearWithdrawal();
@@ -1285,6 +1327,7 @@ export function StreamingChatPanel({
             setCompactNotice('已引导当前任务，补充要求会在下一轮模型交互中应用。');
             onTurnFinished();
           },
+          clearAfterSwitch,
         );
         return;
       }
@@ -1302,6 +1345,7 @@ export function StreamingChatPanel({
           );
           onTurnFinished();
         },
+        clearAfterSwitch,
       );
       return;
     }
@@ -1313,25 +1357,33 @@ export function StreamingChatPanel({
     const imgIds = [...attachedImageIds];
 
     try {
-      if (sid === 'new') promotingNewSessionRef.current = true;
-      const actualSid = sid === 'new' && latest.onFirstSend ? await latest.onFirstSend() : sid;
+      const actualSid =
+        sid === 'new' && latest.onFirstSend
+          ? await latest.onFirstSend((id) => {
+              promotedSession.current = id;
+            })
+          : sid;
       if (!actualSid || actualSid === 'new') {
-        promotingNewSessionRef.current = false;
         throw Error('未能创建会话，请重试。');
       }
-      if (!alive.current) return;
+      if (!isCurrent()) return;
       const resp = await apiFetch(`${path(projectId, latest.documentId)}/agent/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...context,
           session_id: actualSid,
-          active_global_filters: useCanvas.getState().filters,
           image_ids: imgIds,
           mode: 'full',
         }),
       });
       const data = await resp.json();
+      if (!isCurrent()) {
+        // The job belongs to its original conversation. Never attach its SSE
+        // stream or clear fields on the currently visible composer.
+        if (resp.ok && !data.error) clearAfterSwitch(actualSid);
+        return;
+      }
       if (!resp.ok || data.error) {
         setCompactNotice(data.message || data.detail || `启动失败 (HTTP ${resp.status})`);
         return;
@@ -1343,22 +1395,23 @@ export function StreamingChatPanel({
       live.current.onTurnFinished(); // refresh history to show persisted user turn immediately
       await attachToJobStream(projectId, data.job.job_id, actualSid);
     } catch (e) {
-      setCompactNotice(`启动后台任务异常：${e instanceof Error ? e.message : String(e)}`);
+      if (isCurrent()) setCompactNotice(`启动后台任务异常：${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      setStarting(false);
+      if (isCurrent()) setStarting(false);
     }
   };
 
   const posting = useRef(false);
-  async function submit(url: string, body: unknown, done: () => void): Promise<boolean> {
+  async function submit(url: string, body: unknown, done: () => void, afterSwitch?: () => void): Promise<boolean> {
     if (posting.current) return false;
     posting.current = true;
     try {
       await request(url, 'POST', body);
-      done();
+      if (isCurrent()) done();
+      else afterSwitch?.();
       return true;
     } catch (e) {
-      setCompactNotice(`提交失败，已保留内容：${String(e)}`);
+      if (isCurrent()) setCompactNotice(`提交失败，已保留内容：${String(e)}`);
       return false;
     } finally {
       posting.current = false;
@@ -1442,7 +1495,7 @@ export function StreamingChatPanel({
       );
       if (!(await confirmAction(`切换模型服务商后，必要的会话上下文和项目数据将发送至 ${label}。继续？`))) return;
     }
-    if (!alive.current) return;
+    if (!isCurrent()) return;
     const selected = availableModels.find((m) => m.id === id);
     const level = session?.effort || 'default';
     const patch = { effort: selected?.efforts?.includes(level) ? level : 'default' };
@@ -1462,8 +1515,20 @@ export function StreamingChatPanel({
     setGoalItems([]);
   }, [savedTurn, streaming]);
 
+  const welcome = !chatHistory.length && !showLiveTurn && !choice && !queued.length && !btwCards.length;
+  function startTask(cmd: string) {
+    const view = editor.current;
+    if (!view) return;
+    // Switch just the starter command, preserving the user's draft and undo history.
+    const previous = view.getValue().match(/^\/(gap|dashboard|grill-me)(?:[ \t]+|$)/)?.[0] || '';
+    const prefix = '/' + cmd + ' ';
+    view.replaceRange(0, previous.length, prefix, view.getValue().length - previous.length + prefix.length);
+    setSlashDismissed(true);
+    view.focus();
+  }
+
   return (
-    <div className="cdx-agent-panel" data-choosing={!!choice} aria-label="会话与任务">
+    <div className="cdx-agent-panel" data-welcome={welcome} data-choosing={!!choice} aria-label="会话与任务">
       {liveCanvasBadge && (
         <div className="cdx-sync-banner" style={{ justifyContent: 'space-between' }}>
           <span>{liveCanvasBadge}</span>
@@ -1521,42 +1586,20 @@ export function StreamingChatPanel({
         </div>
       )}
 
+      {welcome && <WelcomeHeading />}
       {/* Scrollable Conversation History (ONLY this inner feed scrolls!) */}
       <div
         className="cdx-chat-scroll"
         ref={scrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
-          stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          const pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          if (pinned !== stickToBottom.current) {
+            stickToBottom.current = pinned;
+            setShowLatest(!pinned);
+          }
         }}
       >
-        {chatHistory.length === 0 && !showLiveTurn && (
-          <div className="cdx-chat-welcome">
-            <h2>今天想完成什么？</h2>
-            <div>
-              {[
-                ['gap', '对比差异'],
-                ['dashboard', '看板草图'],
-                ['grill-me', '梳理口径'],
-              ]
-                .filter(([cmd]) => cmd === 'grill-me' || skills.some((s) => s.name === cmd))
-                .map(([cmd, label]) => (
-                  <button
-                    key={cmd}
-                    type="button"
-                    className="cdx-prompt-chip"
-                    onClick={() => {
-                      setInput('/' + cmd + ' ');
-                      editor.current?.focus();
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))}
-            </div>
-          </div>
-        )}
-
         {chatHistory.map((m, idx) => {
           if (m.kind === 'compacted_summary') {
             return (
@@ -1617,6 +1660,13 @@ export function StreamingChatPanel({
         )}
       </div>
 
+      {showLatest && !welcome && (
+        <div className="hs-jump">
+          <button type="button" title="回到最新消息" aria-label="回到最新消息" onClick={jumpToLatest}>
+            <IconArrowUp size={17} />
+          </button>
+        </div>
+      )}
       {streaming && !savedTurn && phase && (
         <JobProgress phase={phase} tools={liveTools} approval={choice?.kind === 'approval'} />
       )}
@@ -1654,14 +1704,6 @@ export function StreamingChatPanel({
             {changedNotice}
             {recoverable && target?.id !== recoverable ? ` 原组件：${recoverable}` : ''}
           </span>
-        </div>
-      )}
-      {needsModel && !chatHistory.length && !compactNotice && (
-        <div className="cdx-sync-banner" role="status">
-          尚未配置模型，填写默认 API 或添加服务商后即可开始对话。
-          <button className="cdx-link-btn" onClick={onOpenLlmSettings}>
-            打开设置
-          </button>
         </div>
       )}
       <div className="cdx-composer-wrap bih-composer" ref={composerRef}>
@@ -1719,7 +1761,6 @@ export function StreamingChatPanel({
           </div>
         )}
 
-        {contextBar}
         <div className="cdx-composer-box">
           {choice ? (
             <InlineChoice
@@ -1733,9 +1774,10 @@ export function StreamingChatPanel({
           ) : (
             <>
               <MarkdownComposer
+                draftKey={draftKey}
                 ref={editor}
                 value={input}
-                placeholder="和BI Harness一起工作"
+                placeholder="描述你的分析需求，输入 / 使用技能，@ 引用文件"
                 ariaLabel="和BI Harness一起工作"
                 darkTheme={document.documentElement.dataset.uiTheme === 'dark'}
                 knownCommands={knownSlashCommands}
@@ -1965,7 +2007,17 @@ export function StreamingChatPanel({
             </>
           )}
         </div>
+        <div className="hs-composer-meta">
+          {contextBar}
+          {needsModel && !chatHistory.length && !compactNotice && (
+            <div className="hs-setup" role="status">
+              <span>尚未配置模型</span>
+              <button type="button" onClick={onOpenLlmSettings}>打开设置</button>
+            </div>
+          )}
+        </div>
       </div>
+      {welcome && <TaskStarters skills={skills} choose={startTask} />}
     </div>
   );
 }

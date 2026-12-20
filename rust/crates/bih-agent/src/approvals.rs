@@ -118,7 +118,10 @@ impl ApprovalBroker {
             return false;
         }
         if permission_mode == "full" {
-            return matches!(tool_name, "terminal_run" | "skill_install" | "external_pack");
+            return matches!(
+                tool_name,
+                "terminal_run" | "skill_install" | "external_pack"
+            );
         }
         if permission_mode == "auto_write" && cat == "write" {
             return matches!(tool_name, "external_pack" | "document_open");
@@ -200,10 +203,19 @@ impl ApprovalBroker {
         } else {
             decision
         };
+        // A cancelled runner drops its receiver without completing wait_for_decision.
+        // Only grant the session decision if there is still a live recipient.
+        let mut allows = self.session_allows.lock().unwrap();
+        entry
+            .tx
+            .send(json!({
+                "approval_id": approval_id,
+                "decision": eff_decision,
+                "feedback": feedback,
+            }))
+            .map_err(|_| HarnessError::not_found("审批请求已过期"))?;
         if eff_decision == "allow_category_session" {
-            self.session_allows
-                .lock()
-                .unwrap()
+            allows
                 .entry((
                     entry.request.project_id.clone(),
                     entry.request.session_id.clone(),
@@ -211,19 +223,13 @@ impl ApprovalBroker {
                 .or_default()
                 .insert(entry.request.category.clone());
         }
-        let payload = json!({
-            "approval_id": approval_id,
-            "decision": eff_decision,
-            "feedback": feedback,
-        });
-        let _ = entry.tx.send(payload.clone());
         Ok(json!({"status": "ok", "approval_id": approval_id, "decision": eff_decision}))
     }
 
     pub fn list_pending(&self, project_id: Option<&str>, session_id: Option<&str>) -> Vec<Value> {
-        self.pending
-            .lock()
-            .unwrap()
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|_, entry| !entry.tx.is_closed());
+        pending
             .values()
             .filter(|e| {
                 project_id.is_none_or(|p| e.request.project_id == p)

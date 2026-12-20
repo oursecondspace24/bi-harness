@@ -693,7 +693,9 @@ export interface ExportPayload {
   wasm_assets?: {
     wasm_b64?: string;
     wasm_gzip_b64?: string;
-    worker_b64: string;
+    worker_b64?: string;
+    worker_gzip_b64?: string;
     parquet_b64?: string;
+    parquet_gzip_b64?: string;
   } | null;
 }

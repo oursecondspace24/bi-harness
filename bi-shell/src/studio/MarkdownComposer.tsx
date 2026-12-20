@@ -47,6 +47,7 @@ export interface MarkdownComposerHandle {
 }
 
 export interface MarkdownComposerProps {
+  draftKey?: string;
   value: string;
   placeholder?: string;
   ariaLabel?: string;
@@ -577,9 +578,14 @@ const composerBaseTheme = EditorView.theme({
   '.cm-content:focus-visible': { outline: 'none' },
 });
 
+export function focusMarkdownComposer() {
+  requestAnimationFrame(() => document.querySelector<HTMLElement>('.bih-md-composer .cm-content')?.focus());
+}
+
 export const MarkdownComposer = forwardRef<MarkdownComposerHandle, MarkdownComposerProps>(function MarkdownComposer(
   {
     value,
+    draftKey,
     placeholder = '和BI Harness一起工作',
     ariaLabel = '消息输入框',
     darkTheme = false,
@@ -672,14 +678,11 @@ export const MarkdownComposer = forwardRef<MarkdownComposerHandle, MarkdownCompo
 
   useImperativeHandle(ref, makeHandle);
 
-  // Mount CodeMirror 6 instance once
-  useEffect(() => {
-    const host = hostRef.current;
-    if (!host) return;
+  const createState = () => {
     const handle = makeHandle();
-
-    const state = EditorState.create({
+    return EditorState.create({
       doc: value,
+      selection: { anchor: value.length },
       extensions: [
         history(),
         markdown(),
@@ -757,23 +760,15 @@ export const MarkdownComposer = forwardRef<MarkdownComposerHandle, MarkdownCompo
         }),
       ],
     });
+  };
 
-    const view = new EditorView({ state, parent: host });
+  // Keep the focused DOM editor mounted across sessions, but never share its undo stack.
+  const currentDraft = useRef(draftKey);
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const view = new EditorView({ state: createState(), parent: host });
     viewRef.current = view;
-    // Sync initial config immediately
-    view.dispatch({
-      effects: setConfigEffect.of({
-        knownCommands: callbacksRef.current.knownCommands,
-        leadingOnlyCommands: callbacksRef.current.leadingOnlyCommands,
-        knownFiles: callbacksRef.current.knownFiles,
-        card: callbacksRef.current.card,
-        capturingShot: callbacksRef.current.capturingShot,
-        onCaptureShot: () => callbacksRef.current.onCaptureShot?.(),
-        onRemoveCard: () => callbacksRef.current.onRemoveCard?.(),
-        onRemoveFile: (fp) => callbacksRef.current.onRemoveFile?.(fp),
-      }),
-    });
-
     return () => {
       view.destroy();
       viewRef.current = null;
@@ -785,6 +780,11 @@ export const MarkdownComposer = forwardRef<MarkdownComposerHandle, MarkdownCompo
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
+    if (currentDraft.current !== draftKey) {
+      currentDraft.current = draftKey;
+      view.setState(createState());
+      return;
+    }
     const cur = view.state.doc.toString();
     if (cur !== value) {
       const len = value.length;
@@ -794,7 +794,7 @@ export const MarkdownComposer = forwardRef<MarkdownComposerHandle, MarkdownCompo
         selection: { anchor: nextHead },
       });
     }
-  }, [value]);
+  }, [draftKey, value]);
 
   // Sync token configuration & callbacks without recreating the editor
   useEffect(() => {
@@ -812,7 +812,7 @@ export const MarkdownComposer = forwardRef<MarkdownComposerHandle, MarkdownCompo
         onRemoveFile: (fp) => callbacksRef.current.onRemoveFile?.(fp),
       }),
     });
-  }, [knownCommands, leadingOnlyCommands, knownFiles, card, capturingShot]);
+  }, [draftKey, knownCommands, leadingOnlyCommands, knownFiles, card, capturingShot]);
 
   // Sync dark theme compartment
   useEffect(() => {

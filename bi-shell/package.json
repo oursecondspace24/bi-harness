@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port 5173",
-    "build:studio": "tsc --noEmit && vite build",
-    "build:export": "vite build --config vite.export.config.ts && node -e \"require('fs').copyFileSync('dist/export/export.html','dist/export/shell.html')\"",
+    "build:studio": "npm run design:check && tsc --noEmit && vite build",
+    "build:export": "vite build --config vite.export.config.ts && node scripts/build-export.mjs",
     "build": "npm run build:studio && npm run build:export",
-    "test": "vitest run"
+    "test": "vitest run",
+    "design:check": "node scripts/check-prism.mjs"
   },
   "dependencies": {
     "@codemirror/lang-json": "^6.0.2",
@@ -16,6 +17,14 @@
     "@codemirror/lang-python": "^6.2.1",
     "@codemirror/lang-sql": "^6.10.0",
     "@codemirror/theme-one-dark": "^6.1.3",
+    "@crackrammer/prism-design-code-editor": "file:vendor/prism-design-1.1.0/crackrammer-prism-design-code-editor-1.1.0.tgz",
+    "@crackrammer/prism-design-grid": "file:vendor/prism-design-1.1.0/crackrammer-prism-design-grid-1.1.0.tgz",
+    "@crackrammer/prism-design-headless": "file:vendor/prism-design-1.1.0/crackrammer-prism-design-headless-1.1.0.tgz",
+    "@crackrammer/prism-design-image-editor": "file:vendor/prism-design-1.1.0/crackrammer-prism-design-image-editor-1.1.0.tgz",
+    "@crackrammer/prism-design-markdown": "file:vendor/prism-design-1.1.0/crackrammer-prism-design-markdown-1.1.0.tgz",
+    "@crackrammer/prism-design-pdf-viewer": "file:vendor/prism-design-1.1.0/crackrammer-prism-design-pdf-viewer-1.1.0.tgz",
+    "@crackrammer/prism-design-react": "file:vendor/prism-design-1.1.0/crackrammer-prism-design-react-1.1.0.tgz",
+    "@crackrammer/prism-design-tokens": "file:vendor/prism-design-1.1.0/crackrammer-prism-design-tokens-1.1.0.tgz",
     "@dnd-kit/core": "^6.3.1",
     "@duckdb/duckdb-wasm": "^1.29.0",
     "@tauri-apps/api": "^2.12.5",
@@ -23,7 +32,7 @@
     "@tauri-apps/plugin-updater": "^2.14.1",
     "codemirror": "^6.0.2",
     "dompurify": "^3.2.4",
-    "echarts": "^5.6.0",
+    "echarts": "6.1.0",
     "html-to-image": "^1.11.13",
     "marked": "^15.0.7",
     "parquet-wasm": "^0.9.0",
@@ -43,6 +52,9 @@
     "typescript": "^5.7.3",
     "vite": "^6.1.0",
     "vite-plugin-singlefile": "^2.2.0",
-    "vitest": "^3.0.5"
+    "vitest": "4.1.12"
+  },
+  "overrides": {
+    "pdfjs-dist": "6.2.108"
   }
 }
