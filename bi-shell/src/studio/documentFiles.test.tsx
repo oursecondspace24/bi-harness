@@ -6,7 +6,10 @@ import { CodeEditorTab } from './CodeEditorTab';
 import { DataFilePreviewTab } from './DataFilePreviewTab';
 import { SmartFilePreviewTab } from './SmartFilePreviewTab';
 
-vi.mock('../platform/bridge', () => ({ apiFetch: vi.fn(), apiUrl: (s: string) => s }));
+vi.mock('../platform/bridge', () => ({
+  apiFetch: vi.fn(),
+  apiUrl: (s: string) => s,
+}));
 const http = vi.mocked(apiFetch);
 const ok = (data: unknown) => new Response(JSON.stringify(data));
 beforeEach(() => {
@@ -46,7 +49,16 @@ test('SQL shortcut follows the current board, while save targets the project fil
 test('preview does not create a document; ingestion lazily binds to the returned draft', async () => {
   http
     .mockResolvedValueOnce(
-      ok({ path: 'a.csv', name: 'a.csv', ext: '.csv', columns: [], sheets: [], rows: [], row_count: 0, schema: [] }),
+      ok({
+        path: 'a.csv',
+        name: 'a.csv',
+        ext: '.csv',
+        columns: [],
+        sheets: [],
+        rows: [],
+        row_count: 0,
+        schema: [],
+      }),
     )
     .mockResolvedValueOnce(ok({ row_count: 0 }));
   const ensure = vi.fn(async () => 'demo-board');
@@ -65,11 +77,16 @@ test('preview does not create a document; ingestion lazily binds to the returned
   fireEvent.click(btn);
   await waitFor(() => expect(done).toHaveBeenCalledOnce());
   expect(http.mock.calls[1][0]).toBe('/api/projects/demo/documents/demo-board/files/ingest-to-db');
+  expect(JSON.parse(String(http.mock.calls[1][1]?.body)).mode).toBe('create');
 });
 
 test('database relation preview always reads the selected file, not the active board', async () => {
   http
-    .mockResolvedValueOnce(ok({ relations: [{ name: 'daily + sales', kind: 'table', columns: [], row_count: 1 }] }))
+    .mockResolvedValueOnce(
+      ok({
+        relations: [{ name: 'daily + sales', kind: 'table', columns: [], row_count: 1 }],
+      }),
+    )
     .mockResolvedValueOnce(ok({ columns: ['amount'], rows: [[2718]] }));
   render(<SmartFilePreviewTab projectId="demo" filePath="source/demo.duckdb" kind="db" />);
   fireEvent.click(await screen.findByText('预览前 100 行'));
@@ -78,4 +95,56 @@ test('database relation preview always reads the selected file, not the active b
   expect(url.pathname).toBe('/api/projects/demo/files/inspect-db');
   expect(url.searchParams.get('table')).toBe('daily + sales');
   expect(url.searchParams.get('path')).toBe('source/demo.duckdb');
+});
+
+test('desktop preview separates total and sample, preserves false/zero, and scopes filtering to sample', async () => {
+  http.mockResolvedValueOnce(
+    ok({
+      filename: "A's.csv",
+      total_rows: 2100,
+      row_count: 2,
+      columns: ['paid', 'amount'],
+      rows: [
+        { paid: false, amount: 0 },
+        { paid: true, amount: null },
+      ],
+      schema: [{ name: 'amount', type: 'DOUBLE' }],
+    }),
+  );
+  const query = vi.fn();
+  render(<DataFilePreviewTab projectId="demo" filePath="A's.csv" onOpenSqlForFile={query} onMaterialized={vi.fn()} />);
+  await screen.findByText(/共 2,100 行/);
+  expect(screen.getByText('false')).toBeTruthy();
+  expect(screen.getByText('0')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('筛选当前样本'), {
+    target: { value: 'TRUE' },
+  });
+  expect(screen.queryByText('false')).toBeNull();
+  expect(screen.getByText('NULL')).toBeTruthy();
+  fireEvent.click(screen.getByText('字段概览'));
+  expect(screen.getByText('50.0%')).toBeTruthy();
+  fireEvent.click(screen.getByText('SQL 直查 →'));
+  expect(query).toHaveBeenCalledWith(expect.stringContaining("read_csv_auto('A''s.csv')"), "query_A's.sql");
+});
+
+test('Markdown preview, split and source keep a single editable document', async () => {
+  http.mockResolvedValueOnce(ok({ content: '# 标题', revision: 'v1' }));
+  const { container } = render(
+    <CodeEditorTab
+      projectId="demo"
+      filePath="notes.md"
+      onSaved={vi.fn()}
+      onPinnedExploreCard={vi.fn()}
+      onRelationsMutated={vi.fn()}
+    />,
+  );
+  await screen.findByRole('heading', { name: '标题' });
+  const editor = container.querySelector('.cm-content');
+  expect(editor).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '分栏' }));
+  expect(container.querySelector('.ide-cm-host')?.hasAttribute('hidden')).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: '预览' }));
+  expect(container.querySelector('.ide-cm-host')?.hasAttribute('hidden')).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: '源码' }));
+  expect(container.querySelector('.cm-content')).toBe(editor);
 });

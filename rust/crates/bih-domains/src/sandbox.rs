@@ -160,3 +160,35 @@ pub fn run_python_sandbox(
         "stderr": stderr,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_output_counts_unicode_characters() {
+        assert_eq!(drain("示例".as_bytes(), 2).unwrap(), ("示例".into(), false));
+        assert_eq!(
+            drain("示例文".as_bytes(), 2).unwrap(),
+            ("示例".into(), true)
+        );
+    }
+
+    #[test]
+    fn drains_both_pipes_before_waiting_for_python() {
+        let Some(python) = find_host_python() else {
+            return;
+        };
+        let mut cmd = Command::new(python);
+        cmd.args([
+            "-c",
+            "import sys; print('a'*1048576); print('b'*1048576,file=sys.stderr)",
+        ]);
+        let result = capture_python(&mut cmd, Duration::from_secs(5), 100, 80).unwrap();
+        assert!(!result.timed_out);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout, "a".repeat(100));
+        assert_eq!(result.stderr, "b".repeat(80));
+        assert!(result.stdout_truncated);
+    }
+}

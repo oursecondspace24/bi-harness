@@ -25,6 +25,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# Read the actual CodeMirror surface, excluding placeholder and token action buttons.
+EDITOR = "document.querySelector('.bih-md-composer .cm-content[contenteditable=true]')"
+EDITOR_TEXT = r"""(() => {
+    const editor = document.querySelector('.bih-md-composer .cm-content');
+    if (!editor) return null;
+    return [...editor.querySelectorAll('.cm-line')].map(line => {
+        const copy = line.cloneNode(true);
+        copy.querySelectorAll('.cm-placeholder, button').forEach(node => node.remove());
+        return copy.textContent;
+    }).join('\n');
+})()"""
+
+
 class StudioBrowser:
     def __init__(self, socket, session_id=None):
         self.socket = socket
@@ -97,22 +110,22 @@ class StudioBrowser:
         self.js("new Promise(resolve => requestAnimationFrame(() => resolve(true)))")
 
 
-def exercise_queue(browser, editor):
+def exercise_queue(browser):
     # The synthetic model is paused, so neither queue item can start before withdrawal.
     rows = "document.querySelectorAll('.hs-queue')"
     for n, (modifier, message) in enumerate([(1, "按月份统计"), (4, "先分析差额")], 1):  # Alt, Meta
-        browser.click(editor)
+        browser.click(EDITOR)
         browser.call("Input.insertText", text=message)
         browser.wait("document.querySelector('.bih-enqueue')?.textContent === '引导'")
         browser.key("Enter", modifier)
-        browser.wait(f"{rows}.length === {n} && !{editor}.value")
+        browser.wait(f"{rows}.length === {n} && {EDITOR_TEXT} === ''")
     assert browser.js(f"{rows}[0].innerText.includes('按月份统计')")
     browser.click(f"{rows}[1].querySelector('button')")
     browser.wait(f"{rows}[0].innerText.includes('先分析差额')")
     browser.button("撤回")
-    browser.wait(f"{rows}.length === 1 && {editor}.value === '先分析差额'")
+    browser.wait(f"{rows}.length === 1 && {EDITOR_TEXT} === '先分析差额'")
     browser.button("撤回")
-    browser.wait(f"{rows}.length === 0 && {editor}.value === '先分析差额\\n按月份统计'")
+    browser.wait(f"{rows}.length === 0 && {EDITOR_TEXT} === '先分析差额\\n按月份统计'")
 
 
 @contextmanager
@@ -159,7 +172,7 @@ def studio_browser(ws, root, *, permission, model="mock"):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        with connect(_wait_cdp_ws_url(cdp), max_size=None) as socket:
+        with connect(_wait_cdp_ws_url(cdp, timeout=30), max_size=None) as socket:
             browser = StudioBrowser(socket)
             browser.call("Page.navigate", url=f"http://127.0.0.1:{port}/")
             yield browser
@@ -232,16 +245,18 @@ def test_inline_skill_with_stalled_sql_approval(isolated_workspace, tmp_path, mo
     monkeypatch.setattr(runner, "_stream_openai_step", respond)
     monkeypatch.setattr(runner, "_execute_tool_async", track)
     with studio_browser(isolated_workspace, root, permission="strict", model="gpt-6.3-astra-baidu-oneapi") as browser:
-        editor = "document.querySelector('textarea.cdx-composer-input')"
         card = "document.querySelector('.cdx-composer-box .bih-inline-choice')"
         statement = """document.querySelector('[data-tool="sql_run"] .bih-command code')"""
         try:
             browser.click("""document.querySelector('button[title="切换思考强度"]')""")
-            browser.click("""[...document.querySelectorAll('[role="menuitemradio"]')].find(b=>b.innerText.trim()==='高')""")
-            browser.click(editor)
+            browser.click(
+                """[...document.querySelectorAll('[role="menuitemradio"]')]
+                    .find(b=>b.firstElementChild?.textContent==='高 (high)')"""
+            )
+            browser.click(EDITOR)
             browser.call("Input.insertText", text="核对销售渠道与 CRM 的差异 /ga")
             browser.click("[...document.querySelectorAll('.cdx-slash-item')].find(b=>b.innerText.includes('/gap'))")
-            browser.wait(f"{editor}.value.trim().endsWith('/gap')")
+            browser.wait(f"{EDITOR_TEXT}.trim().endsWith('/gap')")
             browser.key("Enter")
             browser.click("""document.querySelector('.hs-chat-head button[title="展开预览"]')""")
             browser.call("Emulation.setDeviceMetricsOverride", width=620, height=610, deviceScaleFactor=1, mobile=False)
@@ -258,7 +273,7 @@ def test_inline_skill_with_stalled_sql_approval(isolated_workspace, tmp_path, mo
             assert "等待授权" in browser.js("document.querySelector('.cdx-live-status').innerText")
             assert not browser.js("!!document.querySelector('.bih-reasoning')")
             browser.button("新聊天")
-            browser.wait(f"{editor} && !{card}")
+            browser.wait(f"{EDITOR} && !{card}")
             browser.click("document.querySelector('.hs-session .hs-row-main')")
             browser.wait(f"{card}?.querySelector('pre')?.textContent === '{sql}'")
             assert not browser.js(f"!!{card}.querySelector('input:checked')")
@@ -295,13 +310,12 @@ def test_inline_questions_approvals_and_turn_history(isolated_workspace, tmp_pat
 
     monkeypatch.setattr(runner, "_stream_openai_step", respond)
     with studio_browser(isolated_workspace, root, permission="strict") as browser:
-        editor = "document.querySelector('textarea.cdx-composer-input')"
         inline = "document.querySelector('.cdx-composer-box .bih-inline-choice')"
-        browser.click(editor)
+        browser.click(EDITOR)
         browser.call("Input.insertText", text="/grill-me 销售分析")
         browser.key("Enter")
         browser.wait(f"{inline}?.innerText.includes('按什么维度分析？')")
-        assert browser.js(f"!{editor} && !{inline}.closest('[role=dialog]')")
+        assert browser.js(f"!{EDITOR} && !{inline}.closest('[role=dialog]')")
         assert browser.js(
             "document.querySelector('.cdx-msg-live .bih-reasoning[open]')?.innerText.includes('先确认分析维度。')"
         )
@@ -318,7 +332,7 @@ def test_inline_questions_approvals_and_turn_history(isolated_workspace, tmp_pat
         done = "document.querySelector('.cdx-msg-assistant:not(.cdx-msg-live)')?.innerText.includes('已完成检查。')"
         browser.wait(done)
         browser.button("新聊天")
-        browser.wait(f"{editor} && !document.querySelector('.cdx-msg-assistant')")
+        browser.wait(f"{EDITOR} && !document.querySelector('.cdx-msg-assistant')")
         browser.click("document.querySelector('.hs-session .hs-row-main')")
         browser.wait(done)
         browser.click("document.querySelector('.bih-reasoning summary')")
@@ -413,22 +427,21 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
     monkeypatch.setattr(runner, "_stream_openai_step", respond)
     with studio_browser(ws, root, permission="full") as browser:
         try:
-            editor = "document.querySelector('textarea.cdx-composer-input')"
-            browser.click(editor)
+            browser.click(EDITOR)
             browser.call("Input.insertText", text="请对比销售额 /pl")
             browser.wait("document.querySelector('.cdx-slash-item.active code')?.textContent === '/plan'")
             browser.key("Enter")
-            browser.wait("document.querySelector('.bih-command-token code')?.textContent === '/plan'")
-            assert browser.js(f"{editor}.value") == "请对比销售额 /plan "
+            browser.wait("document.querySelector('.cm-tok-slash')?.textContent === '/plan'")
+            assert browser.js(EDITOR_TEXT) == "请对比销售额 /plan "
             browser.key("Backspace")
-            assert browser.js(f"{editor}.value") == "请对比销售额 "
-            assert browser.js("!document.querySelector('.bih-command-token')")
+            assert browser.js(EDITOR_TEXT) == "请对比销售额 "
+            assert browser.js("!document.querySelector('.cm-tok-slash')")
             browser.call("Input.insertText", text="@actual")
             browser.wait("document.querySelector('.bih-mentions [aria-selected=true]')?.title === 'actual.csv'")
             browser.key("Enter")
-            browser.wait("""!!document.querySelector('.bih-ref-chips [title="actual.csv"]')""")
-            assert browser.js(f"{editor}.value") == "请对比销售额 "
-            assert browser.js("""!document.querySelector('.mention-tag[title="解除引用"]')""")
+            browser.wait("""!!document.querySelector('.cm-tok-file[data-file-path="actual.csv"]')""")
+            assert browser.js(EDITOR_TEXT) == "请对比销售额 @actual.csv "
+            assert browser.js("!document.querySelector('.cm-tok-card')")
             assert not turns
             browser.key("Enter")
             browser.wait("!!document.querySelector('.bih-html-pending')")
@@ -440,7 +453,7 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
                 time.sleep(0.03)
             assert len(turns) == 2 and json.loads(turns[1])["error"], turns
             assert browser.js("!document.querySelector('iframe[data-bih-html]')")
-            exercise_queue(browser, editor)
+            exercise_queue(browser)
             browser.button("信任并运行")
             browser.wait("!!document.querySelector('iframe[data-bih-html]')")
             browser.js("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))")
@@ -467,11 +480,15 @@ def test_two_table_agent_preview_patch_preview(isolated_workspace, tmp_path, mon
             assert browser.js(f"{title}.closest('[data-widget-id]')?.dataset.widgetId") == "__bih_hero"
             assert browser.js(f"{title}.textContent") == "Two tables"
             browser.click(title, hold=0.65)
-            browser.click("""document.querySelector('[data-widget-id="__bih_hero"] [data-card-reference-action]')""")
-            browser.wait(
-                """document.querySelector('.mention-tag[title="解除引用"]')?.innerText.includes('Two tables')"""
+            browser.click(
+                """document.querySelector('[data-widget-id="__bih_hero"] button[aria-label="引用卡片 Two tables"]')"""
             )
-            browser.click("""document.querySelector('.mention-tag[title="解除引用"]')""")
+            browser.wait(
+                """document.querySelector('.cm-tok-card .cm-tok-label')?.textContent === 'Two tables'"""
+            )
+            browser.wait(f"document.activeElement === {EDITOR}")
+            browser.click("""document.querySelector('.cm-tok-card [title="解除引用"]')""")
+            browser.wait("!document.querySelector('.cm-tok-card')")
             browser.button("编辑布局")
             browser.click("""document.querySelector('[data-widget-id="parent"] > .bih-widget-title')""")
             # Even on a narrow card, both ends of the toolbar must be accessible.
@@ -572,7 +589,6 @@ def test_detached_board_tracks_only_its_own_draft(isolated_workspace, tmp_path):
         assert display.js("window.originalHero?.isConnected && window.originalHero.textContent === 'North'")
         assert main.js(f"{card}.innerText.includes('South initial')")
         main.call("Target.closeTarget", targetId=target)
-        editor = "document.querySelector('textarea.cdx-composer-input')"
-        main.click(editor)
+        main.click(EDITOR)
         main.call("Input.insertText", text="继续编辑")
-        main.wait(f"{editor}.value === '继续编辑'")
+        main.wait(f"{EDITOR_TEXT} === '继续编辑'")

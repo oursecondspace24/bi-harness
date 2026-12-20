@@ -135,3 +135,50 @@ pub(crate) fn selected_skills<'a>(text: &str, enabled: &'a [Value]) -> Vec<&'a s
     }
     selected
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn inline_modes_are_unique_and_only_apply_to_prose() {
+        assert_eq!(
+            parse_mode("先核对，再用 /PLAN 汇总").unwrap(),
+            ("plan", "先核对，再用 汇总".into())
+        );
+        assert_eq!(
+            parse_mode("目标：/goal 对账").unwrap(),
+            ("goal", "目标：对账".into())
+        );
+        assert_eq!(
+            parse_mode("帮我/grill-me。").unwrap(),
+            ("grill", "帮我。".into())
+        );
+        assert!(parse_mode("先 /plan，再 /goal").is_err());
+        for text in [
+            "/planet",
+            "/goal.csv",
+            "/plan/manage",
+            "file:/goal",
+            "C:/plan",
+            "/tmp/数据/goal",
+            "https://网站/plan",
+            "`/goal`",
+            "~~~sh\n/plan\n~~~",
+        ] {
+            assert_eq!(parse_mode(text).unwrap(), ("normal", text.into()));
+        }
+    }
+
+    #[test]
+    fn explicit_enabled_skills_are_loaded_once_in_prompt_order() {
+        let skills = [
+            json!({"name":"gap"}),
+            json!({"name":"销量.v2"}),
+            json!({"name":"plan"}),
+        ];
+        let text = "执行 /plan /gap/data /disabled /销量.v2，再比较/GAP。/gap. `/gap`";
+        assert_eq!(selected_skills(text, &skills), ["销量.v2", "gap"]);
+    }
+}

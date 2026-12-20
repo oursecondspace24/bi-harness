@@ -1076,3 +1076,116 @@ test('an unsuccessful terminal command is not shown as successful, even before a
   emit('done');
   await waitFor(() => expect(options.onTurnFinished).toHaveBeenCalledOnce());
 });
+
+test('switching starter tasks keeps the draft and never sends it', () => {
+  render(<StreamingChatPanel {...options} skills={[{ name: 'gap' }, { name: 'dashboard' }]} />);
+  setComposerText('对比本月销售额');
+  fireEvent.click(screen.getByRole('button', { name: '看板草图' }));
+  expect(getComposerText()).toBe('/dashboard 对比本月销售额');
+  fireEvent.click(screen.getByRole('button', { name: '对比差异' }));
+  expect(getComposerText()).toBe('/gap 对比本月销售额');
+  expect(document.activeElement).toBe(getComposerContent());
+  expect(http).not.toHaveBeenCalled();
+});
+
+test('return to the latest message after reading older replies', () => {
+  const { container } = render(
+    <StreamingChatPanel {...options} chatHistory={[{ role: 'assistant', content: '最近一次回复' }]} />,
+  );
+  const feed = container.querySelector<HTMLElement>('.cdx-chat-scroll')!;
+  Object.defineProperties(feed, { scrollHeight: { value: 800 }, clientHeight: { value: 200 } });
+  fireEvent.scroll(feed, { target: { scrollTop: 40 } });
+  fireEvent.click(screen.getByRole('button', { name: '回到最新消息' }));
+  expect(feed.scrollTop).toBe(800);
+  expect(screen.queryByRole('button', { name: '回到最新消息' })).toBeNull();
+});
+
+test('one mounted composer keeps independent drafts and inline references across sessions', () => {
+  const other = { ...session, session_id: 'other' };
+  sessionStorage.setItem('bih:draft:pid:other', 'review @sales.csv');
+  sessionStorage.setItem('bih:draft:pid:other:refs', JSON.stringify(['sales.csv']));
+  const view = render(<StreamingChatPanel {...options} />);
+  const content = getComposerContent();
+  setComposerText('draft A');
+  view.rerender(<StreamingChatPanel {...options} session={other} />);
+  expect(getComposerContent()).toBe(content);
+  expect(getComposerText()).toBe('review @sales.csv');
+  expect(screen.getByLabelText('移除引用 sales.csv')).toBeTruthy();
+  pressComposerKey('z', { ctrlKey: true });
+  expect(getComposerText()).toBe('review @sales.csv');
+  setComposerText('draft B');
+  view.rerender(<StreamingChatPanel {...options} />);
+  expect(getComposerText()).toBe('draft A');
+  expect(sessionStorage.getItem('bih:draft:pid:other')).toBe('draft B');
+});
+
+test('a new-chat draft survives ordinary navigation, without sharing text with the opened chat', () => {
+  const draft = { ...session, session_id: 'new' };
+  const view = render(<StreamingChatPanel {...options} session={draft} />);
+  setComposerText('not sent');
+  view.rerender(<StreamingChatPanel {...options} />);
+  expect(getComposerText()).toBe('');
+  setComposerText('other chat');
+  view.rerender(<StreamingChatPanel {...options} session={draft} />);
+  expect(getComposerText()).toBe('not sent');
+});
+
+test('a late start response cannot attach an old job or clear another chat with identical text', async () => {
+  let finish!: (r: Response) => void;
+  http.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const view = render(<StreamingChatPanel {...options} />);
+  setComposerText('same');
+  pressComposerKey('Enter');
+  view.rerender(<StreamingChatPanel {...options} session={{ ...session, session_id: 'other' }} />);
+  setComposerText('same');
+  finish(ok({ job: { job_id: 'stale' } }));
+  await waitFor(() => expect(options.onTurnFinished).toHaveBeenCalled());
+  expect(getComposerText()).toBe('same');
+  expect(sessionStorage.getItem('bih:draft:pid:sid')).toBeNull();
+  expect(http.mock.calls.some(([url]) => url.includes('/agent/stream'))).toBe(false);
+});
+
+test('uploaded images stay with the originating draft during session switches', async () => {
+  const view = render(<StreamingChatPanel {...options} />);
+  const input = view.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const file = new File(['image'], 'sales.png', { type: 'image/png' });
+  http.mockResolvedValueOnce(ok({ asset: { asset_id: 'sales', filename: 'sales.png', url: '/img/sales' } }));
+  fireEvent.change(input, { target: { files: [file] } });
+  const label = '移除附件 sales.png';
+  await screen.findByLabelText(label);
+  view.rerender(<StreamingChatPanel {...options} session={{ ...session, session_id: 'notes' }} />);
+  expect(screen.queryByLabelText(label)).toBeNull();
+  view.rerender(<StreamingChatPanel {...options} />);
+  expect(screen.getByLabelText(label)).toBeTruthy();
+});
+
+test('queued turns carry the dashboard filters in force when the user submitted', async () => {
+  mockRunningSession();
+  setCanvas({ filters: { region: 'west' } });
+  render(<StreamingChatPanel {...options} activeJob={runningJob} defaultSendMode="queue" documentId="board-a" />);
+  await screen.findByRole('button', { name: '停止生成' });
+  setComposerText('只看这个区域');
+  pressComposerKey('Enter');
+  await waitFor(() => expect(getComposerText()).toBe(''));
+  const queue = http.mock.calls.find(([url]) => url === sessionPath + '/queue');
+  expect(JSON.parse(String(queue?.[1]?.body))).toMatchObject({
+    document_id: 'board-a',
+    active_global_filters: { region: 'west' },
+  });
+});
+
+test.each(['queue', 'steer'] as const)('a delayed %s acknowledgement clears only the submitted draft', async (mode) => {
+  mockRunningSession();
+  const view = render(<StreamingChatPanel {...options} activeJob={runningJob} defaultSendMode={mode} />);
+  await screen.findByRole('button', { name: '停止生成' });
+  let finish!: (r: Response) => void;
+  http.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  setComposerText('same');
+  pressComposerKey('Enter');
+  expect(http.mock.calls.some(([url]) => url === sessionPath + '/' + mode)).toBe(true);
+  view.rerender(<StreamingChatPanel {...options} session={{ ...session, session_id: 'other' }} />);
+  setComposerText('same');
+  finish(ok({ ok: true }));
+  await waitFor(() => expect(sessionStorage.getItem('bih:draft:pid:sid')).toBeNull());
+  expect(getComposerText()).toBe('same');
+});

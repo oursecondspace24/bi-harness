@@ -265,7 +265,9 @@ async def test_mcp_stdio_handoff_between_processes(board):
             "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
         },
     )
-    async with asyncio.timeout(15):
+    # A cold interpreter imports the MCP SDK before it can answer initialize.
+    # Bound startup separately from the two cross-process operations.
+    async with asyncio.timeout(60):
         async with stdio_client(conf) as (rd, wr), ClientSession(rd, wr) as client:
             await client.initialize()
 
@@ -273,8 +275,9 @@ async def test_mcp_stdio_handoff_between_processes(board):
                 res = await client.call_tool(name, arguments={**args, **extra})
                 return json.loads(res.content[0].text)
 
-            revision = (await call("widget_get"))["revision"]
-            assert (await call("widget_patch", revision=revision, patch={"title": "stdio"}))["group_id"]
+            async with asyncio.timeout(15):
+                revision = (await call("widget_get"))["revision"]
+                assert (await call("widget_patch", revision=revision, patch={"title": "stdio"}))["group_id"]
     assert changes.get_widget(pm, "a")["widget"]["title"] == "stdio"
     changes.replay(pm)
     assert changes.get_widget(pm, "a")["widget"]["title"] == "a"

@@ -258,3 +258,30 @@ pub fn global_approval_broker() -> &'static ApprovalBroker {
     static BROKER: OnceLock<ApprovalBroker> = OnceLock::new();
     BROKER.get_or_init(ApprovalBroker::default)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_runner_cannot_leave_an_approval_or_change_session_preferences() {
+        let broker = ApprovalBroker::default();
+        let request =
+            || broker.create_request("p", "one", "widget_patch", "", json!({}), "", false);
+        let (stale, rx) = request();
+        drop(rx);
+        assert!(broker
+            .resolve(&stale.approval_id, "allow_category_session", "")
+            .is_err());
+        assert!(broker.needs_approval("p", "one", "widget_patch", "strict"));
+        let (_, rx) = request();
+        drop(rx);
+        let (active, mut rx) = request();
+        assert_eq!(broker.list_pending(None, None).len(), 1);
+        broker
+            .resolve(&active.approval_id, "allow_category_session", "")
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap()["decision"], "allow_category_session");
+        assert!(!broker.needs_approval("p", "one", "widget_patch", "strict"));
+    }
+}

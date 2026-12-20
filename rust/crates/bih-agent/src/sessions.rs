@@ -705,4 +705,183 @@ mod tests {
         assert_eq!(snap["meta"]["effort"], json!("high"));
         assert_eq!(snap["meta"]["permission_mode"], json!("auto_write"));
     }
+
+    #[test]
+    fn python_and_native_records_replay_together_without_rewriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(Some(tmp.path()));
+        let j = Journal::new(ws.init_project("mixed", None, "").unwrap(), "one");
+        fs::create_dir_all(j.session_dir()).unwrap();
+        let mut original = String::new();
+        for (kind, data) in [
+            (
+                "meta",
+                json!({"title":"旧会话","pinned":true, "planner":"claude::test"}),
+            ),
+            ("message", json!({"role":"user","content":"问题"})),
+            (
+                "message",
+                json!({"role":"assistant","content":"回答","tool_calls":[1]}),
+            ),
+            (
+                "checkpoint",
+                json!({"summary":{"role":"system","content":"摘要"},"count":2}),
+            ),
+            ("queued", json!({"id":"q1","message":"下一条"})),
+            ("queue_paused", json!({"ids":["q1"]})),
+            ("queue_promoted", json!({})),
+        ] {
+            original.push_str(&format!(
+                "{}\n",
+                json!({"session_id":"one","type":kind,"data":data,"turn_id":"q1","at":"today"})
+            ));
+        }
+        fs::write(j.events_file(), &original).unwrap();
+        assert_ne!(j.queued_item("q1").unwrap()["paused"], true);
+        j.update(json!({"archived":true}).as_object().unwrap())
+            .unwrap();
+        j.append(json!({"kind":"turn_start","message":"下一条","queue_id":"q1"}))
+            .unwrap();
+        let snap = j.snapshot();
+        assert_eq!(snap["meta"]["title"], "旧会话");
+        assert_eq!(snap["meta"]["planner"], "manual::test");
+        assert_eq!(snap["meta"]["pinned"], true);
+        assert_eq!(snap["meta"]["archived"], true);
+        assert_eq!(snap["messages"][1]["tool_calls"], json!([1]));
+        assert_eq!(snap["history"][0]["content"], "摘要");
+        assert_eq!(snap["history"][1]["content"], "下一条");
+        assert_eq!(snap["queued"], json!([]));
+        assert!(fs::read_to_string(j.events_file())
+            .unwrap()
+            .starts_with(&original));
+    }
+
+    #[test]
+    fn torn_utf8_tail_cannot_hide_later_writes_or_reuse_a_sequence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(Some(tmp.path()));
+        let j = Journal::new(ws.init_project("torn", None, "").unwrap(), "one");
+        fs::create_dir_all(j.session_dir()).unwrap();
+        let mut damaged = br#"{"seq":12,"kind":"meta","title":"old"}"#.to_vec();
+        damaged.extend_from_slice(b"\n{\"kind\":\"meta\",\"title\":\"\xe4\xb8");
+        fs::write(j.events_file(), &damaged).unwrap();
+        assert_eq!(
+            j.append(json!({"kind":"meta", "title":"恢复"})).unwrap(),
+            13
+        );
+        assert_eq!(j.events(12).len(), 1);
+        assert_eq!(j.snapshot()["meta"]["title"], "恢复");
+        assert!(fs::read(j.events_file()).unwrap().starts_with(&damaged));
+    }
+
+    #[test]
+    fn concurrent_writers_serialize_sequences_and_consume_a_queue_item_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(Some(tmp.path()));
+        let j = Journal::new(ws.init_project("concurrent", None, "").unwrap(), "one");
+        let q = j.enqueue_item(Map::new()).unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let attempts = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        j.append(json!({"kind":"meta","title":"update"})).unwrap();
+                        j.append(json!({"kind":"queue_remove","queue_id":q["id"]}))
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(attempts.iter().filter(|r| r.is_ok()).count(), 1);
+        let events = j.events(0);
+        assert_eq!(events.len(), 10);
+        for (idx, event) in events.iter().enumerate() {
+            assert_eq!(event["seq"], idx + 1);
+        }
+        assert_eq!(j.snapshot()["queued"], json!([]));
+    }
+
+    #[test]
+    fn stale_recovery_compaction_and_document_adoption_preserve_newer_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(Some(tmp.path()));
+        let j = Journal::new(ws.init_project("recover", None, "").unwrap(), "one");
+        j.append(json!({"kind":"turn_start","turn_id":"j1","message":"first"}))
+            .unwrap();
+        let unfinished = j.snapshot()["unfinished"].clone();
+        j.interrupt_unfinished(&unfinished).unwrap();
+        j.interrupt_unfinished(&unfinished).unwrap();
+        let before = j.history();
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[1]["status"], "interrupted");
+        assert!(j.adopt_document("", "board1").unwrap());
+        j.update(json!({"document_id":"board2"}).as_object().unwrap())
+            .unwrap();
+        assert!(!j.adopt_document("board1", "board3").unwrap());
+        j.append(json!({"kind":"turn_start","turn_id":"j2","message":"new"}))
+            .unwrap();
+        j.interrupt_unfinished(&unfinished).unwrap();
+        let summary = json!({"role":"assistant","content":"recap"});
+        assert_eq!(
+            j.checkpoint(summary.clone(), 2, &before, false)
+                .unwrap_err()
+                .status_code,
+            409
+        );
+        j.checkpoint(summary.clone(), 2, &before, true).unwrap();
+        assert_eq!(
+            j.checkpoint(summary, 2, &before, true)
+                .unwrap_err()
+                .status_code,
+            409
+        );
+        let snapshot = j.snapshot();
+        assert_eq!(snapshot["meta"]["document_id"], "board2");
+        assert_eq!(snapshot["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(snapshot["history"][0]["content"], "recap");
+        assert_eq!(snapshot["history"][1]["content"], "new");
+        assert_eq!(snapshot["unfinished"]["turn_id"], "j2");
+    }
+
+    #[test]
+    fn sidebar_matches_mixed_history_and_tracks_external_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(Some(tmp.path()));
+        let j = Journal::new(ws.init_project("sidebar", None, "").unwrap(), "one");
+        j.append(
+            json!({"session_id":"one","type":"message","data":{"role":"user","content":"旧标题"}}),
+        )
+        .unwrap();
+        j.append(json!({"kind":"meta","pinned":true})).unwrap();
+        j.append(json!({"kind":"turn_end","assistant_message":"正文"}))
+            .unwrap();
+        assert_eq!(j.list(None)[0], j.snapshot()["meta"]);
+        let mut cached = j.list(None);
+        cached[0]["title"] = json!("只修改当前副本");
+        assert_eq!(j.list(None)[0]["title"], "旧标题");
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(j.events_file())
+            .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"kind":"meta","title":"新标题","archived":true})
+        )
+        .unwrap();
+        assert_eq!(j.list(None)[0]["title"], "新标题");
+        assert_eq!(j.list(None)[0], j.snapshot()["meta"]);
+        fs::write(
+            j.events_file(),
+            json!({"kind":"turn_start","message":"新日志"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(j.list(None)[0]["title"], "新日志");
+        fs::remove_file(j.events_file()).unwrap();
+        assert!(j.list(None).is_empty());
+    }
 }

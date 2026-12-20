@@ -233,6 +233,7 @@ async def test_send_queued_now_dispatches_paused_item_when_session_is_idle(isola
 
     async def run(workspace, project, *, user_message, **kwargs):
         assert user_message == "paused message"
+        assert kwargs["active_global_filters"] == {"region": "华东"}
         started.set()
         yield {"type": "done", "assistant_message": "sent"}
 
@@ -240,6 +241,7 @@ async def test_send_queued_now_dispatches_paused_item_when_session_is_idle(isola
     journal = Journal(p, "s")
     record = {
         "id": "q-paused",
+        "active_global_filters": {"region": "华东"},
         "message": "paused message",
         "permission": "strict",
         "document_id": "",

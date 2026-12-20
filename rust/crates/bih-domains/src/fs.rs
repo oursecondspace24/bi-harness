@@ -1117,6 +1117,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finds_windows_python_executables_without_extensionless_stubs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().as_os_str();
+        let exe = dir.path().join("python.exe");
+        fs::write(&exe, []).unwrap();
+        assert_eq!(python_on_path(path, ".exe"), Some(exe));
+        let preferred = dir.path().join("python3.exe");
+        fs::write(&preferred, []).unwrap();
+        assert_eq!(python_on_path(path, ".exe"), Some(preferred));
+        assert_eq!(python_on_path(path, ""), None);
+    }
+
+    #[test]
     fn classify_file_detects_bihx_and_text_types() {
         assert_eq!(classify_file(Path::new("board.bihx")), "bihx");
         assert_eq!(classify_file(Path::new("REPORT.BIHX")), "bihx");

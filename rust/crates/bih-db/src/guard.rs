@@ -238,6 +238,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_query_resolves_only_literal_reader_paths() {
+        let mut paths = Vec::new();
+        let sql = file_query(
+            "WITH src AS (SELECT * FROM read_csv_auto('本期''s sales.csv')) SELECT 'other.csv' FROM src",
+            |raw| {
+                paths.push(raw.to_owned());
+                Ok(format!("/folder/{raw}"))
+            },
+        ).unwrap();
+        assert_eq!(paths, ["本期's sales.csv"]);
+        assert!(sql.contains("'/folder/本期''s sales.csv'") && sql.contains("'other.csv'"));
+        for query in [
+            "SELECT * FROM read_csv_auto(lower('x.csv'))",
+            "SELECT 1; SELECT 2",
+            "DROP TABLE x",
+            "SELECT * FROM glob('*.csv')",
+        ] {
+            assert!(file_query(query, |s| Ok(s.into())).is_err());
+        }
+    }
+
+    #[test]
     fn safe_expr_allows_aggregates_and_blocks_subqueries_and_io() {
         assert!(validate_safe_expr("SUM(net_cents) / 100.0", "measure").is_ok());
         assert!(validate_safe_expr("COUNT(DISTINCT company_key)", "measure").is_ok());
@@ -249,7 +271,8 @@ mod tests {
     #[test]
     fn readonly_query_allows_cte_and_blocks_dml_and_file_reads() {
         assert!(
-            validate_readonly_query("WITH t AS (SELECT 1 AS a) SELECT a FROM t WHERE a > 0").is_ok()
+            validate_readonly_query("WITH t AS (SELECT 1 AS a) SELECT a FROM t WHERE a > 0")
+                .is_ok()
         );
         assert!(validate_readonly_query("DROP TABLE users").is_err());
         assert!(validate_readonly_query("SELECT 1; DELETE FROM users").is_err());

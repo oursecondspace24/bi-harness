@@ -1067,6 +1067,19 @@ mod tests {
     }
 
     #[test]
+    fn studio_windows_preserve_folder_and_new_window_opens_empty() {
+        assert_eq!(
+            studio_window_target(None),
+            ("index.html".into(), "BI Harness Studio".into())
+        );
+        let path = "项目/报表 +#%.bihx";
+        let (target, title) = studio_window_target(Some(path));
+        let url = tauri::Url::parse(&format!("https://localhost/{target}")).unwrap();
+        assert_eq!(url.query_pairs().next().unwrap().1, path);
+        assert_eq!(title, "BI Harness Studio — 报表 +#%.bihx");
+    }
+
+    #[test]
     fn window_query_roundtrips_special_characters() {
         let name = "/含空格 路径/收入#预算+30%&费用.BIHX";
         let url = tauri::Url::parse(&format!(
@@ -1119,11 +1132,26 @@ mod tests {
     }
 
     #[test]
+    fn native_close_decision_is_single_use_and_invalidated_by_ack_or_new_request() {
+        let pending = Mutex::new(HashMap::new());
+        begin_close_ack(&pending, "main", 1);
+        begin_close_ack(&pending, "main", 2);
+        assert!(!take_close_ack(&pending, "main", 1));
+        assert!(take_close_ack(&pending, "main", 2));
+        assert!(!take_close_ack(&pending, "main", 2));
+        begin_close_ack(&pending, "main", 3);
+        clear_close_ack(&pending, "main");
+        assert!(!take_close_ack(&pending, "main", 3));
+    }
+
+    #[test]
     fn csp_allows_srcdoc_inline_scripts_without_auto_hashes() {
         let raw = include_str!("../tauri.conf.json");
         let cfg: serde_json::Value = serde_json::from_str(raw).unwrap();
         let security = &cfg["app"]["security"];
-        let csp = security["csp"].as_str().expect("explicit CSP must be configured");
+        let csp = security["csp"]
+            .as_str()
+            .expect("explicit CSP must be configured");
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("script-src 'self' 'unsafe-inline'"));
         assert!(csp.contains("object-src 'none'"));

@@ -581,8 +581,10 @@ async def test_queued_context_frozen_and_withdrawn_refs(isolated_workspace, monk
     j.update({"planner": "manual::gpt-5.2", "effort": "medium", "document_id": a})
     (p.root / "sales.csv").write_text("synthetic-only")
     runs = []
+    seen_filters = []
 
     async def run(_, project, **kw):
+        seen_filters.append(kw["active_global_filters"])
         runs.append(
             (project.document_id, kw["user_message"], kw["file_refs"], kw["effort"], kw["llm_override"]["model"])
         )
@@ -590,8 +592,12 @@ async def test_queued_context_frozen_and_withdrawn_refs(isolated_workspace, monk
 
     monkeypatch.setattr(runner, "run_agent_turn_stream", run)
     manager = AgentJobManager()
-    first = manager.start_job(ws, p, message="first")
-    q = manager.enqueue(ws, p, "default", "wait", file_refs=["sales.csv"], effort="high")
+    filters = {"region": ["华北"]}
+    first = manager.start_job(ws, p, message="first", filters=filters)
+    filters["region"].append("华南")
+    q = manager.enqueue(ws, p, "default", "wait", file_refs=["sales.csv"], effort="high", filters=filters)
+    filters["region"].clear()
+    assert j.view()["queued"][0]["active_global_filters"] == {"region": ["华北", "华南"]}
     copy = manager.enqueue(ws, p, "default", "withdraw", file_refs=["sales.csv"])
     assert manager.withdraw(p, "default", copy["id"])["file_refs"] == ["sales.csv"]
     j.update({"planner": "manual::new", "document_id": b, "effort": "low"})
@@ -599,6 +605,7 @@ async def test_queued_context_frozen_and_withdrawn_refs(isolated_workspace, monk
     second = manager.get_job(p.project_id)
     assert second.job_id == q["id"]
     await second.task
+    assert seen_filters == [{"region": ["华北"]}, {"region": ["华北", "华南"]}]
     assert runs == [(a, "first", [], "medium", "gpt-5.2"), (a, "wait", ["sales.csv"], "high", "gpt-5.2")]
     assert j.view()["meta"]["document_id"] == b
     assert "synthetic-only" not in j.path.read_text()
@@ -679,8 +686,15 @@ async def test_sessions_api_ignores_retired_agent_roles_and_keeps_queue_context(
         await asyncio.wait_for(started.wait(), 3)
         queue = root + "/sessions/" + sid + "/queue"
         pending = (
-            await api.post(queue, json={"message": "next", "file_refs": ["orders.md"], "effort": "xhigh"})
+            await api.post(
+                queue,
+                json={
+                    "message": "next", "file_refs": ["orders.md"], "effort": "xhigh",
+                    "active_global_filters": {"region": "华北"},
+                },
+            )
         ).json()
+        assert pending["active_global_filters"] == {"region": "华北"}
         assert pending["options"]["effort"] == "xhigh" and pending["document_id"] == did
         assert (await api.delete(queue + "/" + pending["id"])).json()["file_refs"] == ["orders.md"]
         assert (await api.delete(queue + "/" + pending["id"])).status_code == 409

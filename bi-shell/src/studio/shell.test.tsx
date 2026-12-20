@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { EditorView } from 'codemirror';
 import {
   apiFetch,
@@ -22,6 +22,11 @@ import {
 } from './composerTestUtils';
 
 installCodeMirrorPolyfills();
+
+// The shell loads real board, settings and editor chunks on first use. Allow for
+// cold transforms on busy builders, while still waiting on the actual UI state.
+configure({ asyncUtilTimeout: 5000 });
+vi.setConfig({ testTimeout: 15000 });
 
 // Exercise the real project navigation, settings, composer, picker, canvas store and shell.
 // No native process, API server or actual workstation files are required.
@@ -482,7 +487,7 @@ test('closing waits for project memory to finish saving', async () => {
   startNative('/tmp/销售看板.bihx');
   fireEvent.click(await screen.findByTitle('工作区操作'));
   fireEvent.click(screen.getByRole('button', { name: '记忆与口径' }));
-  fireEvent.change(screen.getByLabelText('指标名称'), { target: { value: '销售收入' } });
+  fireEvent.change(await screen.findByLabelText('指标名称'), { target: { value: '销售收入' } });
   let finish!: (response: Response) => void;
   intercept('/api/projects/demo/memory/calibers', () => new Promise((resolve) => (finish = resolve)));
   fireEvent.click(screen.getByText('保存口径'));
@@ -644,4 +649,92 @@ test('archiving the active session returns to empty chat; restoring it keeps its
     ['/api/projects/demo/sessions/sales', { archived: true }],
     ['/api/projects/demo/sessions/sales', { archived: false }],
   ]);
+});
+
+test('keyboard search filters project sessions and Escape restores the list and focus', async () => {
+  start();
+  await screen.findByTitle('销售分析');
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+  const field = screen.getByRole('textbox', { name: '搜索项目与聊天' });
+  expect(document.activeElement).toBe(field);
+  fireEvent.change(field, { target: { value: '销售' } });
+  expect(screen.queryByTitle('口径笔记')).toBeNull();
+  expect(screen.getByTitle('销售分析')).toBeTruthy();
+  fireEvent.keyDown(field, { key: 'Escape' });
+  expect(screen.getByTitle('口径笔记')).toBeTruthy();
+  expect(document.activeElement).toBe(screen.getByTitle('搜索项目与聊天'));
+});
+
+test('a failed first turn retains references under the created session and releases the new draft', async () => {
+  sessionStorage.setItem('bih:draft:demo:new', '@orders.csv');
+  sessionStorage.setItem('bih:draft:demo:new:refs', JSON.stringify(['orders.csv']));
+  start();
+  intercept('/api/projects/demo/agent/start', async () => ok({ error: 'failed', message: '启动失败' }));
+  await findComposerContent();
+  fireEvent.click(screen.getByRole('button', { name: '发送' }));
+  await screen.findByText('启动失败');
+  expect(sessionStorage.getItem('bih:draft:demo:new')).toBeNull();
+  expect(sessionStorage.getItem('bih:draft:demo:created')).toBe('@orders.csv');
+  expect(screen.getByLabelText('移除引用 orders.csv')).toBeTruthy();
+});
+
+test('renaming a different session does not change the approval mode of the current composer', async () => {
+  start();
+  await findComposerContent();
+  expect(screen.getByTitle('权限档位').textContent).toContain('请求审批');
+  intercept('/api/projects/demo/sessions/sales', async () =>
+    ok({ ...blank, session_id: 'sales', title: '年度销售', permission_mode: 'full' }),
+  );
+  fireEvent.click(screen.getByTitle('销售分析 的操作'));
+  fireEvent.click(screen.getByRole('button', { name: '重命名' }));
+  const dialog = within(await screen.findByRole('dialog', { name: '重命名聊天' }));
+  fireEvent.change(dialog.getByLabelText('聊天名称'), { target: { value: '年度销售' } });
+  fireEvent.click(dialog.getByRole('button', { name: '保存' }));
+  await screen.findByTitle('年度销售');
+  expect(screen.getByTitle('权限档位').textContent).toContain('请求审批');
+});
+
+test('a board selection cannot discard a concurrent queue refresh for the same chat', async () => {
+  let refresh!: () => void;
+  vi.stubGlobal(
+    'EventSource',
+    class {
+      onmessage?: (event: { data: string }) => void;
+      constructor(url: string) {
+        if (url.endsWith('session_id=sales')) {
+          const data = JSON.stringify({ type: 'session_changed', payload: { project_id: 'demo' } });
+          refresh = () => this.onmessage?.({ data });
+        }
+      }
+      close() {}
+    },
+  );
+  start();
+  fireEvent.click(await screen.findByTitle('销售分析'));
+  await screen.findByText('记录 sales');
+  const original = http.getMockImplementation()!;
+  const selection = '/api/projects/demo/documents/b2/overview?session_id=sales';
+  const overview = '/api/projects/demo/overview?session_id=sales';
+  let finishSelection!: () => void;
+  intercept(selection, async () => {
+    const snapshot = await original(selection);
+    await new Promise<void>((resolve) => {
+      finishSelection = resolve;
+    });
+    return snapshot;
+  });
+  intercept(overview, async () => {
+    const snapshot = await (await original(overview)).json();
+    return ok({ ...snapshot, queued: [{ id: 'q1', message: '对比区域' }] });
+  });
+
+  fireEvent.click(screen.getByTitle('切换绑定看板'));
+  fireEvent.click(screen.getByTitle('profit.bihx'));
+  await waitFor(() => expect(finishSelection).toBeDefined());
+  await act(async () => refresh());
+  await screen.findByText('排队 · 对比区域');
+  await act(async () => finishSelection());
+  await screen.findByRole('region', { name: '工作区' });
+  expect(screen.getByTitle('切换绑定看板').textContent).toContain('利润看板');
+  expect(await screen.findByText('排队 · 对比区域')).toBeTruthy();
 });

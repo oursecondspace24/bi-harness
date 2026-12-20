@@ -1,16 +1,19 @@
-"""Run against a bundled server with empty HOME and no Python on PATH."""
+"""Exercise a bundled server with isolated user directories and a minimal PATH."""
 
 import asyncio
 import io
 import json
 import os
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import zipfile
+from contextlib import closing
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import yaml
@@ -104,6 +107,9 @@ def check_mcp_client(api, config):
         assert api("settings/global")["settings"]["mcp_client"] is False
 
 
+if not __debug__:
+    raise SystemExit("The packaging smoke checks require Python assertions. Run without -O.")
+
 server = Path(sys.argv[1]).resolve()
 assets = Path(sys.argv[2]).resolve()
 with tempfile.TemporaryDirectory() as tmp:
@@ -113,6 +119,9 @@ with tempfile.TemporaryDirectory() as tmp:
         "BIH_DOCUMENTS_DIR": tmp + "/documents",
         "BIH_WORKSPACE": str(assets),
         "BIH_DATA_DIR": tmp,
+        # Windows has no Python on os.defpath. Use the interpreter running this
+        # check for the optional Python task, never as a backend entry point.
+        "BIH_PYTHON": sys.executable,
         "PATH": os.defpath,
         "USERPROFILE": tmp,
     }
@@ -161,9 +170,41 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not list(root.iterdir())
         (root / "orders.csv").write_text("n\n3\n4\n", encoding="utf-8")
         assert api(project + "/mentions?q=orders")["paths"][0]["path"] == "orders.csv"
+        def rejected(url, body):
+            try:
+                api(url, body)
+            except HTTPError as exc:
+                assert 400 <= exc.code < 500, (exc.code, exc.read())
+            else:
+                raise AssertionError(f"Server accepted invalid request {url}")
+
+        files = project + "/files/"
+        preview = api(files + "preview-data", {"path": "orders.csv", "limit": 1})
+        assert preview["name"] == "orders.csv" and preview["ext"] == ".csv"
+        assert preview["row_count"] == 2 and preview["rows"] == [{"n": 3}]
+        (root / "本期's sales.csv").write_text("n\n42\n", encoding="utf-8")
+        sql = "-- 当前文件\nSELECT * FROM read_csv_auto('本期''s sales.csv') LIMIT 100;"
+        assert api(files + "run-sql", {"sql": sql, "file_preview": True})["rows"] == [{"n": 42}]
+        limited = api(files + "run-sql", {"sql": "SELECT * FROM 'orders.csv'", "limit": 1, "file_preview": True})
+        assert limited["truncated"] and limited["row_count"] == 1 and limited["elapsed_ms"] >= 0
+        for sql in ["UPDATE x SET n = 0", "SELECT 1; SELECT 2", "SELECT * FROM read_csv_auto('../other.csv')"]:
+            rejected(files + "run-sql", {"sql": sql, "file_preview": True})
+        (root / "large.txt").write_bytes(b"a" * 600_000)
+        (root / "sample.bin").write_bytes(b"\x00\xff")
+        for name in ("large.txt", "sample.bin"):
+            result = api(files + "read?path=" + name)
+            assert not result["editable"] and not result["revision"]
+        with closing(sqlite3.connect(root / "sample.sqlite")) as db:
+            db.executescript('CREATE TABLE "daily + sales"(x, y); INSERT INTO "daily + sales" VALUES(0, NULL);')
+        info = api(files + "inspect-db?path=sample.sqlite")
+        assert info["size"] and info["relations"][0]["columns"][1]["name"] == "y"
+        sample_rows = api(files + "inspect-db?path=sample.sqlite&table=daily%20%2B%20sales")
+        assert sample_rows["columns"] == ["x", "y"] and sample_rows["rows"] == [[0, None]]
         sample = api(project + "/documents", {"title": "Monthly totals"})
         scoped = project + "/documents/" + sample["document_id"]
-        assert api(scoped + "/files/ingest-to-db", {"path": "orders.csv", "table_name": "orders"})["row_count"] == 2
+        create_orders = {"path": "orders.csv", "table_name": "orders", "mode": "create"}
+        assert api(scoped + "/files/ingest-to-db", create_orders)["row_count"] == 2
+        rejected(scoped + "/files/ingest-to-db", create_orders)
         binding = api(scoped + "/external")
         assert binding["sources"][0]["mode"] == "reference" and not binding["embedded"]
         api(
@@ -202,6 +243,18 @@ with tempfile.TemporaryDirectory() as tmp:
                 "widgets": [{"type": "data_table", "title": "Count", "query": {"view": "sales", "columns": ["n"]}}],
             },
         )
+        # Exercise the actual bundled export shell, including its three precompressed assets.
+        report = api(
+            "projects/smoke/documents/" + draft["document_id"] + "/export",
+            {"mode": "wasm", "wasm_runtime": "inline"},
+        )
+        html = Path(report["output_path"]).read_bytes()
+        assert len(html) == report["bytes"] and b"/*__BI_HARNESS_PAYLOAD__*/null" not in html
+        assert type(report["file_size_mb"]) in (int, float) and report["file_size_mb"] > 0
+        assert report["pruned_views"]["sales"] == ["n"]
+        for key in ("wasm_gzip_b64", "worker_gzip_b64", "parquet_gzip_b64"):
+            assert f'"{key}":"H4sI'.encode() in html, f"Missing compressed asset {key}"
+        del html
         # The MCP process opens the archive by a project-relative path in a different
         # project from the source draft, so it must import the BIHX, not reuse a cache.
         file = root / "收入 #50% 与预算.BIHX"
@@ -256,7 +309,7 @@ with tempfile.TemporaryDirectory() as tmp:
             api("settings/global", {"mcp_server": False})
             assert api("mcp/connection-config")["enabled"] is False
         print(
-            "PASS: clean startup, project, mentions, skill ZIP, Python, isolated BIHX v3 sources, save/open, "
+            "PASS: clean startup, file preview, SQL, SQLite, protected imports, project, mentions, skill ZIP, Python, inline WASM export, isolated BIHX v3 sources, save/open, "
             "widget query, MCP client discovery/disable and bundled MCP stdio "
             "(project_list, document_create, document_open, widget_get, card tree, hero patch -> detached display + HTTP + SSE)"
         )

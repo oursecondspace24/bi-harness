@@ -342,3 +342,25 @@ async def test_running_job_does_not_rebind_after_manual_navigation(studio, isola
     assert job.status == "done" and j.view()["meta"]["document_id"] == expected
     assert any(e["type"] == "document_created" and not e["adopted"] for e in job.events)
     assert client.get(f"/api/projects/{pid}/overview?session_id=work").json()["document_id"] == expected
+
+
+def test_sqlite_sample_and_create_only_import(studio):
+    import sqlite3
+    from contextlib import closing
+
+    client, docs = studio
+    pid = client.post("/api/studio/bootstrap").json()["project_id"]
+    root = docs / "BI Harness"
+    with closing(sqlite3.connect(root / "sources.sqlite")) as db:
+        db.executescript('CREATE TABLE "月度 记录"(n INT, m TEXT); INSERT INTO "月度 记录" VALUES(0, NULL);')
+    base = f"/api/projects/{pid}"
+    info = client.get(base + "/files/inspect-db", params={"path": "sources.sqlite"}).json()
+    assert info["relations"][0]["row_count"] == 1
+    sample = client.get(base + "/files/inspect-db", params={"path": "sources.sqlite", "table": "月度 记录"}).json()
+    assert sample["rows"] == [[0, None]]
+    (root / "input.csv").write_text("n\n42\n", encoding="utf-8")
+    did = client.post(base + "/documents", json={"title": "test"}).json()["document_id"]
+    url = base + f"/documents/{did}/files/ingest-to-db"
+    source = {"path": "input.csv", "table_name": "orders", "mode": "create"}
+    assert client.post(url, json=source).json()["row_count"] == 1
+    assert 400 <= client.post(url, json=source).status_code < 500

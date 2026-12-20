@@ -1207,17 +1207,49 @@ mod tests {
     use crate::compiler::execute_widget_query;
 
     #[test]
-    fn opens_real_enterprise_deal_bihx_and_queries_duckdb() {
-        let bihx = PathBuf::from(
-            "/Users/v_xiechengan/Code/SQL/企业版新官网链路分析/outputs/企业版成交分析看板.bihx",
-        );
-        if !bihx.is_file() {
-            return;
-        }
+    fn reopens_only_selected_datasets_and_queries_duckdb() {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::new(Some(dir.path()));
-        let proj = ws.init_project("bihx_probe", Some("Probe"), "").unwrap();
+        assert_eq!(ws.root, dir.path().canonicalize().unwrap());
+        assert_eq!(ws.data_dir, ws.root);
+        // Exercise archive membership, checksums and the embedded DuckDB tables
+        // without requiring a frontend build. Packaging smoke uses the real assets.
+        let shell = ws.root.join("bi-shell");
+        for (name, content) in [
+            ("dist/export/shell.html", r#"<style>body{}</style><script type="module">export {}</script>"#),
+            ("node_modules/@duckdb/duckdb-wasm/dist/duckdb-mvp.wasm", "wasm"),
+            ("node_modules/@duckdb/duckdb-wasm/dist/duckdb-browser-mvp.worker.js", "worker"),
+            ("node_modules/parquet-wasm/esm/parquet_wasm_bg.wasm", "parquet"),
+        ] {
+            let file = shell.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, content).unwrap();
+        }
+        let origin = ws.init_project("source", Some("Source"), "").unwrap();
+        {
+            let con = open_project_db(&origin, false).unwrap();
+            con.execute_batch(
+                "CREATE TABLE orders_fact AS SELECT 7 AS order_id, DATE '2026-12-14' AS pay_date,
+                 'east' AS dept_l3, 420 AS net_yuan;
+                 CREATE TABLE deal_snapshot AS SELECT 1 AS internal_total;",
+            )
+            .unwrap();
+        }
+        let draft = create_draft(
+            &ws,
+            &origin,
+            Some("订单快照"),
+            &["orders_fact".into()],
+            None,
+            false,
+        )
+        .unwrap();
+        let source = document(&origin, draft["document_id"].as_str().unwrap()).unwrap();
+        let bihx = origin.root.join("订单快照.bihx");
+        save(&ws, &source, Some(&bihx), None).unwrap();
 
+        // A different project requires reconstructing the snapshot from the archive.
+        let proj = ws.init_project("bihx_probe", Some("Probe"), "").unwrap();
         let opened = open_file(&ws, &bihx, Some(&proj)).unwrap();
         let did = opened["document_id"].as_str().unwrap();
         assert_eq!(opened["format_version"], 3);
@@ -1241,6 +1273,8 @@ mod tests {
             Some("2026-12-14"),
         )
         .unwrap();
-        assert!(res["row_count"].as_u64().unwrap() > 0);
+        assert_eq!(res["row_count"], 1);
+        assert_eq!(res["rows"][0]["order_id"], 7);
+        assert_eq!(res["rows"][0]["net_yuan"], 420);
     }
 }

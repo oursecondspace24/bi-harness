@@ -112,3 +112,35 @@ def test_export_pii_guard_blocks_email_column_and_succeeds_after_pruning(saas_pr
     # 4. Size circuit breaker triggers cleanly on tight max_data_mb
     with pytest.raises(SizeCircuitBreakerError):
         export_page(ws, proj, mode="wasm", wasm_runtime="cdn", max_data_mb=0.0001)
+
+
+def test_wasm_count_only_does_not_copy_source_columns(saas_project, tmp_path):
+    import base64
+    import json
+
+    import duckdb
+
+    ws, proj, _ = saas_project
+    StateManager(proj).approve_gate(skipped=True)
+    pm = PageManager(ws, proj)
+    pm.init_page(template="monitor", theme="exec_brief", title="账号统计")
+    pm.upsert_widget(
+        widget_id="counts",
+        spec={
+            "type": "data_table",
+            "title": "账号数量",
+            "query": {"view": "raw_accounts", "measures": [{"op": "count", "alias": "total"}]},
+        },
+    )
+    result = export_page(ws, proj, mode="wasm", wasm_runtime="cdn")
+    assert result["pruned_views"] == {"raw_accounts": []}
+    html = Path(result["output_path"]).read_text(encoding="utf-8")
+    body = html.split("window.__BI_HARNESS_EXPORT__ = ", 1)[1]
+    payload, _ = json.JSONDecoder().raw_decode(body)
+    parquet = tmp_path / "counts.parquet"
+    parquet.write_bytes(base64.b64decode(payload["wasm_parquets"]["raw_accounts"]["parquet_b64"]))
+    with duckdb.connect(":memory:") as db:
+        table = db.read_parquet(str(parquet))
+        assert table.columns == ["__bih_row"]
+        count = db.execute("SELECT count(*) FROM read_parquet(?)", [str(parquet)]).fetchone()[0]
+        assert count == payload["snapshots"]["counts"]["rows"][0]["total"] > 0

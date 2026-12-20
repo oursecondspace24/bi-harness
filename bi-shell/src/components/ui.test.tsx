@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Checkbox, Combobox, DatePicker, Dialog, Dropdown, Radio, Select, Slider, Switch } from './ui';
+import { StudioDesign } from '../studio/StudioDesign';
 import { UnifiedSettingsModal } from '../studio/UnifiedSettingsModal';
 import { BoardDialog, ModelCenter } from '../studio/Harness';
 import { apiFetch } from '../platform/bridge';
@@ -129,10 +130,25 @@ const props = {
 
 test('settings is a separate page, theme is independent from board theme, reset restores layout', async () => {
   http.mockResolvedValueOnce(ok({ settings: {} }));
-  render(<UnifiedSettingsModal {...props} initialSection="layout" />);
+  const { container } = render(
+    <StudioDesign>
+      <UnifiedSettingsModal {...props} initialSection="layout" />
+    </StudioDesign>,
+  );
+  const provider = container.querySelector<HTMLElement>('[data-pd-root]')!;
+  expect(screen.getByText('重置外观').getAttribute('data-pd-component')).toBe('Button');
+  expect(screen.getByRole('slider', { name: '界面字号' }).dataset.pdComponent).toBe('Slider');
+  expect(screen.getByRole('switch', { name: '展开左侧项目列表' }).dataset.pdComponent).toBe('Switch');
+  fireEvent.click(screen.getByRole('radio', { name: '紧凑' }));
+  expect(provider.dataset.pdDensity).toBe('compact');
+  fireEvent.click(screen.getByLabelText('青绿'));
+  fireEvent.change(screen.getByRole('slider', { name: '界面字号' }), { target: { value: '17' } });
+  expect(provider.style.getPropertyValue('--pd-base-font-size')).toBe('17px');
   expect(screen.queryByRole('dialog')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '深色' }));
   expect(document.documentElement.dataset.uiTheme).toBe('dark');
+  expect(provider.dataset.pdMode).toBe('dark');
+  expect(provider.style.getPropertyValue('--pd-dark-accent')).toBe('#6ed6c7');
   expect(document.documentElement.dataset.theme).toBeUndefined();
   fireEvent.click(screen.getByText('重置分栏'));
   expect(props.updateLayout).toHaveBeenCalledWith(

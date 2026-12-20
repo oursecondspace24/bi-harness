@@ -838,3 +838,174 @@ pub fn global_job_manager() -> &'static JobManager {
     static JM: OnceLock<JobManager> = OnceLock::new();
     JM.get_or_init(JobManager::default)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_turn_keeps_model_board_filters_and_widget_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(Some(tmp.path()));
+        let p = ws.init_project("frozen", None, "").unwrap();
+        let widgets = [json!({"id":"w_text", "type":"text", "title":"销售", "text":"原始"})];
+        let board =
+            bih_page::documents::create_draft(&ws, &p, None, &[], Some(&widgets), false).unwrap();
+        let j = Journal::new(p.clone(), "one");
+        let manager = JobManager::default();
+        let send = |id: &str| manager.send_queued_now(ws.clone(), p.clone(), "one", id);
+        let first = j
+            .enqueue_item(json!({"message":"first"}).as_object().unwrap().clone())
+            .unwrap();
+        send(first["id"].as_str().unwrap()).unwrap();
+        j.update(
+            json!({
+                "document_id":board["document_id"], "planner":"manual::alpha",
+                "effort":"high","permission_mode":"auto_write"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        let filters = json!({"region":["华北"]});
+        let enqueue = |revision| {
+            manager.enqueue(
+                &ws,
+                &p,
+                "one",
+                "second",
+                None,
+                vec![],
+                None,
+                Some("w_text".into()),
+                None,
+                revision,
+                filters.as_object().unwrap().clone(),
+            )
+        };
+        assert_eq!(enqueue(Some("stale".into())).unwrap_err().status_code, 409);
+        let second = enqueue(None).unwrap();
+        let qid = second["queued"]["id"].as_str().unwrap();
+        j.update(json!({
+            "document_id":null, "planner":"manual::beta", "effort":"low","permission_mode":"strict"
+        }).as_object().unwrap()).unwrap();
+        manager.cancel_job("frozen", "one", None).unwrap();
+        let frozen = j.queued_item(qid).unwrap();
+        assert_eq!(frozen["active_global_filters"], filters);
+        assert_eq!(frozen["permission"], "auto_write");
+        assert_eq!(frozen["options"]["planner"], "manual::alpha");
+        assert!(frozen["revision"].is_string());
+        let job = &send(qid).unwrap()["job"];
+        assert_eq!(job["document_id"], board["document_id"]);
+        assert_eq!(job["model"], "manual::alpha");
+        let user = &j.history()[2];
+        assert_eq!(user["job_id"], job["job_id"]);
+        assert_eq!(user["options"], frozen["options"]);
+        assert_eq!(user["target_widget_id"], "w_text");
+        manager.cancel_job("frozen", "one", None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn event_cursors_survive_receiver_lag_and_terminal_event_is_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(Some(tmp.path()));
+        let p = ws.init_project("cursor", None, "").unwrap();
+        let j = Journal::new(p.clone(), "one");
+        let manager = JobManager::default();
+        let first = j
+            .enqueue_item(json!({"message":"hello"}).as_object().unwrap().clone())
+            .unwrap();
+        manager
+            .send_queued_now(ws, p, "one", first["id"].as_str().unwrap())
+            .unwrap();
+        let job = manager.get_job("cursor", "one").unwrap();
+        let mut rx = job.subscribe();
+        job.push_event(json!({"type":"approval_required"}));
+        assert_eq!(job.to_summary()["status"], "waiting_approval");
+        assert!(job.is_running());
+        assert_eq!(rx.try_recv().unwrap().0, 1);
+        job.push_event(json!({"type":"approval_resolved"}));
+        for _ in 0..10000 {
+            job.push_event(json!({"type":"assistant_delta","delta":"x"}));
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        manager.cancel_job("cursor", "one", None).unwrap();
+        job.push_event(json!({"type":"late"}));
+        let mut cursor = 0;
+        loop {
+            let (batch, more) = job.events_slice(cursor, 128);
+            for ev in batch {
+                cursor += 1;
+                assert_eq!(ev["seq"], cursor);
+                assert_eq!(ev["job_id"], job.job_id);
+            }
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(cursor, 10003);
+        assert_eq!(job.last_event().unwrap()["type"], "done");
+        assert_eq!(j.history()[1]["status"], "cancelled");
+        assert!(!job.is_running());
+    }
+
+    // The single-thread runtime never yields to a model request in this test.
+    #[tokio::test]
+    async fn dispatch_and_withdraw_only_consume_the_requested_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(Some(tmp.path()));
+        let p = ws.init_project("scheduler", None, "").unwrap();
+        let j = Journal::new(p.clone(), "one");
+        let manager = JobManager::default();
+        let queue = |message: &str| {
+            let mut item = Map::new();
+            item.insert("message".into(), json!(message));
+            let record = j.enqueue_item(item).unwrap();
+            assert_eq!(record["id"], record["queue_id"]);
+            record["id"].as_str().unwrap().to_owned()
+        };
+        let first = queue("first");
+        let second = queue("second");
+        let send = |id: &str| manager.send_queued_now(ws.clone(), p.clone(), "one", id);
+        assert_eq!(send("undefined").unwrap_err().status_code, 409);
+        assert_eq!(send(&second).unwrap()["queued"], false);
+        assert_eq!(j.history()[0]["content"], "second");
+        assert_eq!(j.snapshot()["queued"][0]["id"], first);
+        assert_eq!(send(&second).unwrap_err().status_code, 409);
+
+        let third = manager
+            .enqueue(
+                &ws,
+                &p,
+                "one",
+                "third",
+                None,
+                vec!["sales.csv".into()],
+                None,
+                None,
+                None,
+                None,
+                Map::new(),
+            )
+            .unwrap()["queued"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(send(&first).unwrap()["queued"], true);
+        let job = manager.get_job("scheduler", "one").unwrap();
+        assert_eq!(job.state.lock().unwrap().pending.front(), Some(&first));
+        let item = manager.withdraw(&p, "one", &third).unwrap();
+        assert_eq!(item["file_refs"], json!(["sales.csv"]));
+        assert_eq!(
+            manager.withdraw(&p, "one", &third).unwrap_err().status_code,
+            409
+        );
+        assert_eq!(job.state.lock().unwrap().pending.len(), 1);
+        manager.cancel_job("scheduler", "one", None).unwrap();
+        assert_eq!(j.snapshot()["queued"][0]["paused"], true);
+        assert!(j.snapshot()["unfinished"].is_null());
+    }
+}

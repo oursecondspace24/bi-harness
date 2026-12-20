@@ -93,6 +93,20 @@ mod tests {
     }
 
     #[test]
+    fn failed_stream_preserves_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        replace_text(&path, "previous").unwrap();
+        let result: HarnessResult<()> = replace_with(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(HarnessError::new("interrupted"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn atomic_replace_json_roundtrips() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("state.json");

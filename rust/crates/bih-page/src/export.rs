@@ -1,6 +1,8 @@
 //! Offline standalone HTML export (`snapshot` & `wasm` modes) mirroring `bi_harness.export.exporter`.
 
 mod data;
+#[cfg(test)]
+mod regression;
 
 use crate::macros::{resolve_filter_defaults, resolve_project_data_date};
 use crate::{external, CatalogManager, PageManager};
@@ -337,4 +339,29 @@ fn render_html(mut out: impl Write, shell: &str, payload: &Value) -> HarnessResu
     ))?;
     out.write_all(tail.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_replaces_the_single_initializer() {
+        let template = include_str!("../../../../bi-shell/export.html");
+        for mode in ["snapshot", "wasm"] {
+            let payload = json!({"mode":mode,"title<":"</script><中文>","n":42});
+            let mut buf = Vec::new();
+            render_html(&mut buf, template, &payload).unwrap();
+            let html = String::from_utf8(buf).unwrap();
+            let data = html
+                .split_once("window.__BI_HARNESS_EXPORT__ = ")
+                .unwrap()
+                .1;
+            let data = data.split_once(';').unwrap().0;
+            assert!(!data.contains('<'));
+            assert_eq!(serde_json::from_str::<Value>(data).unwrap(), payload);
+        }
+        assert!(render_html(io::sink(), "", &Value::Null).is_err());
+        assert!(render_html(io::sink(), &template.repeat(2), &Value::Null).is_err());
+    }
 }

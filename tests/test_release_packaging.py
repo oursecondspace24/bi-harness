@@ -84,6 +84,8 @@ def test_unsigned_build_is_fresh_and_keeps_only_current_installer(tmp_path, monk
     [installer] = output.iterdir()
     assert installer.name == platform + "-" + filename.replace(" ", "-")
     assert installer.read_text() == "current"
+    if filename.endswith(".AppImage") and os.name == "posix":
+        assert os.access(installer, os.X_OK)
     if filename.endswith(".dmg"):
         assert (tmp_path / "releases" / filename.replace(" ", "-")).read_text() == "current"
 
@@ -166,14 +168,16 @@ def test_manifest_rejects_mixed_downloads_before_writing_latest(tmp_path, monkey
     assert not (output / "latest.json").exists()
 
 
-@pytest.mark.parametrize("defect", ["empty", "version"])
+@pytest.mark.parametrize("defect", ["empty", "version", "server-version"])
 def test_manifest_cli_checks_survive_python_optimization(tmp_path, defect):
     output, _ = signed_matrix(tmp_path)
     config = json.dumps({"productName": PRODUCT, "version": VERSION})
     write(tmp_path / "src-tauri/tauri.conf.json", config)
     write(tmp_path / "bi-shell/package.json", config)
     write(tmp_path / "src-tauri/Cargo.toml", f'[package]\nversion = "{VERSION}"')
-    pyversion = VERSION if defect == "empty" else "0.0.1"
+    server_version = "0.0.1" if defect == "server-version" else VERSION
+    write(tmp_path / "rust/Cargo.toml", f'[workspace.package]\nversion = "{server_version}"')
+    pyversion = "0.0.1" if defect == "version" else VERSION
     write(tmp_path / "pyproject.toml", f'[project]\nversion = "{pyversion}"')
     script = write(tmp_path / "packaging/release.py", SCRIPT.read_text(encoding="utf-8"))
     if defect == "empty":
@@ -190,3 +194,38 @@ def test_manifest_cli_checks_survive_python_optimization(tmp_path, defect):
     error = "empty release artifact" if defect == "empty" else "versions do not match"
     assert result.returncode != 0 and error in result.stderr
     assert not (output / "latest.json").exists()
+
+def test_sidecar_uses_cargo_reported_path_for_custom_target(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("sidecar_build", SCRIPT.with_name("build.py"))
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    expected = tmp_path / "custom target" / "release" / "bih-server"
+    messages = [
+        {"reason": "compiler-artifact", "target": {"name": "dep"}, "executable": None},
+        {"reason": "compiler-artifact", "target": {"name": "bih-server"}, "executable": str(expected)},
+        {"reason": "build-finished", "success": True},
+    ]
+
+    def cargo(command, **kwargs):
+        assert "--locked" in command and "--message-format=json-render-diagnostics" in command
+        return b"\n".join(json.dumps(item).encode() for item in messages)
+
+    monkeypatch.setattr(build.subprocess, "check_output", cargo)
+    assert build.compile_server() == expected
+    del messages[1]
+    with pytest.raises(RuntimeError, match="executable"):
+        build.compile_server()
+
+
+def test_macos_looks_up_the_current_cargo_target_directory(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("local_macos", SCRIPT.with_name("macos.py"))
+    macos = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(macos)
+    target = tmp_path / "custom target"
+
+    def cargo(command, **kwargs):
+        assert command[:2] == ["cargo", "metadata"] and kwargs["cwd"] == macos.TAURI
+        return json.dumps({"target_directory": str(target)}).encode()
+
+    monkeypatch.setattr(macos.subprocess, "check_output", cargo)
+    assert macos.app_path() == target / "release/bundle/macos" / macos.APP
