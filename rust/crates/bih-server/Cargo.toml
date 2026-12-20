@@ -1,4 +1,5 @@
 [package]
+default-run = "bih-server"
 name = "bih-server"
 version.workspace = true
 edition.workspace = true
@@ -7,6 +8,14 @@ license.workspace = true
 [[bin]]
 name = "bih-server"
 path = "src/main.rs"
+
+[features]
+workbench = []
+
+[[bin]]
+name = "bih-workbench"
+path = "src/workbench.rs"
+required-features = ["workbench"]
 
 [dependencies]
 axum.workspace = true

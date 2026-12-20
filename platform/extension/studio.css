@@ -1,0 +1,142 @@
+.bi {
+  font: inherit;
+  color: var(--text-primary);
+  font-size: 13px;
+  min-width: 0;
+}
+.bi.bi-page {
+  padding: 16px;
+  overflow: auto;
+  flex: 1;
+  background: var(--bg-canvas);
+}
+.bi.bi-link {
+  margin: 0 12px 10px;
+}
+.bi-link button {
+  width: 100%;
+}
+.bi-home {
+  display: flex;
+  justify-content: center;
+  padding-top: 18px;
+}
+.bi .bi-row,
+.bi.bi-ref,
+.bi button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bi button,
+.bi input,
+.bi select,
+.bi textarea {
+  font: inherit;
+  color: inherit;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  padding: 7px 10px;
+  background: var(--bg-surface);
+  min-height: 32px;
+  min-width: 0;
+  max-width: 100%;
+}
+.bi button {
+  cursor: pointer;
+  justify-content: center;
+}
+.bi button:hover,
+.bi button[aria-pressed="true"] {
+  color: var(--accent-sky);
+  background: var(--bg-hover);
+}
+.bi button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.bi select,
+.bi input,
+.bi textarea {
+  width: 100%;
+  flex: 1;
+}
+.bi textarea {
+  font-family: monospace;
+  min-height: 90px;
+  resize: vertical;
+}
+.bi section {
+  display: grid;
+  gap: 12px;
+  border-radius: 14px;
+  padding: 14px;
+  margin: 14px 0;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  grid-template-columns: minmax(0, 1fr);
+}
+.bi section.picked {
+  border-color: var(--accent-sky);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-sky) 12%, transparent);
+}
+.bi h2,
+.bi h3 {
+  font-weight: 600;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.bi h2 {
+  font-size: 16px;
+}
+.bi p,
+.bi summary,
+.bi-ref {
+  color: var(--text-secondary);
+  line-height: 1.65;
+  margin: 8px 0;
+}
+.bi summary {
+  cursor: pointer;
+}
+.bi [role="alert"] {
+  color: var(--accent-rose);
+}
+.bi pre,
+.bi-table {
+  overflow: auto;
+  max-height: 300px;
+}
+.bi-table table {
+  width: 100%;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.bi-table td,
+.bi-table th {
+  padding: 6px;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.bi-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-sidebar);
+}
+.bi-bar {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 25% 1fr 20%;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.bi-bar i {
+  height: 18px;
+  background: linear-gradient(90deg, #5466db, #428cbf);
+  border-radius: 0 4px 4px 0;
+}
+.bi-bar b {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

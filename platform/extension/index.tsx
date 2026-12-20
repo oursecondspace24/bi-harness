@@ -1,0 +1,535 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  Button,
+  Input,
+  Select,
+  Textarea,
+} from "@crackrammer/prism-design-react";
+import {
+  ChartNoAxesCombined,
+  Database,
+  FolderInput,
+  Play,
+  RefreshCw,
+  Save,
+  Table2,
+} from "lucide-react";
+import type {
+  Extension,
+  Props,
+  Frame,
+  State,
+} from "@prism-rover/extension-api";
+import "./studio.css";
+type Table = {
+  table_name: string;
+  sheet_name?: string;
+  source_table?: string;
+  source_schema?: string;
+};
+type Rows = { columns: string[]; rows: State[] };
+type Board = {
+  documentId: string;
+  path: string;
+  title: string;
+  revision: string;
+  dirty: boolean;
+  filters: State[];
+  widgets: {
+    id: string;
+    title: string;
+    type: string;
+    label: string;
+    value: string;
+    data: Rows;
+  }[];
+};
+const active = new Map<string, State>();
+const listeners = new Set<() => void>();
+const key = (api: Frame) =>
+  JSON.stringify([api.workspace?.hostId, api.workspace?.id, api.path]);
+function update(api: Frame, value?: State) {
+  if (value) active.set(key(api), value);
+  else active.delete(key(api));
+  listeners.forEach((fn) => fn());
+}
+function subscribe(fn: () => void) {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+}
+const refresh = new EventTarget();
+const project = (f: Frame) =>
+  !!f.workspace && !f.workspace.remote && !f.readOnly;
+function Sidebar({ api }: Props) {
+  return (
+    <div className="bi bi-link">
+      <Button onClick={() => api.open("数据分析.bisql")}>
+        <Database size={16} />
+        数据与查询
+      </Button>
+    </div>
+  );
+}
+function Home({ api }: Props) {
+  return (
+    <div className="bi bi-home">
+      <Button onClick={() => api.open("数据分析.bisql")}>
+        <Table2 size={17} /> 导入数据或打开看板
+      </Button>
+    </div>
+  );
+}
+function Results({ data }: { data: Rows }) {
+  if (!data?.columns) return null;
+  return (
+    <div className="bi-table">
+      <table>
+        <thead>
+          <tr>
+            {data.columns.map((k) => (
+              <th key={k}>{k}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {data.rows.map((row, i) => (
+            <tr key={i}>
+              {data.columns.map((k) => (
+                <td key={k}>{String(row[k] ?? "—")}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+function Data({ api }: Props) {
+  const [files, setFiles] = useState<string[]>([]),
+    [schema, setSchema] = useState<State[]>([]);
+  const [file, choose] = useState(""),
+    [tables, setTables] = useState<Table[]>([]),
+    [index, pick] = useState(0),
+    [table, rename] = useState("");
+  const [error, fail] = useState(""),
+    [busy, work] = useState(false);
+  const [sql, edit] = useState(String(api.state.get("sql")?.text ?? "")),
+    [data, show] = useState<Rows>();
+  const [offset, page] = useState(0);
+  const task = async (fn: () => Promise<void>) => {
+    work(true);
+    fail("");
+    try {
+      await fn();
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      work(false);
+    }
+  };
+  async function list() {
+    const [names, fields] = await Promise.all([
+      api.call<string[]>("bi.sources"),
+      api.call<State[]>("bi.schema"),
+    ]);
+    setFiles(names);
+    setSchema(fields);
+  }
+  useEffect(() => {
+    void task(list);
+  }, []);
+  function select(name: string) {
+    choose(name);
+    setTables([]);
+    pick(0);
+    if (!name) return;
+    if (name.toLowerCase().endsWith(".bihx")) {
+      api.open(name);
+      return;
+    }
+    void task(async () => {
+      const r = await api.call<{ tables: Table[] }>("bi.inspect", {
+        path: name,
+      });
+      if (!r.tables?.length) throw Error("文件中没有可导入的数据表");
+      setTables(r.tables);
+      rename(r.tables[0].table_name);
+    });
+  }
+  function query(start: number) {
+    void task(async () => {
+      show(await api.call<Rows>("bi.query", { sql, offset: start, limit: 40 }));
+      page(start);
+    });
+  }
+  return (
+    <div className="bi bi-page">
+      <div className="bi-row">
+        <h2>数据与查询</h2>
+        <Button
+          aria-label="刷新数据"
+          disabled={busy}
+          onClick={() => task(list)}
+        >
+          <RefreshCw size={15} />
+        </Button>
+      </div>
+      <section>
+        <h3>工作区文件</h3>
+        <Select
+          disabled={busy}
+          value={file}
+          aria-label="选择数据文件"
+          onChange={(e) => select(e.target.value)}
+        >
+          <option value="">选择数据文件或 BIHX 看板</option>
+          {files.map((f) => (
+            <option key={f}>{f}</option>
+          ))}
+        </Select>
+        {!files.length && !busy && (
+          <p>将 CSV、Excel、DuckDB 或 Parquet 放入当前文件夹后刷新。</p>
+        )}
+        {tables.length > 0 && (
+          <>
+            <div className="bi-row">
+              <Select
+                aria-label="工作表"
+                value={index}
+                onChange={(e) => {
+                  const i = Number(e.target.value);
+                  pick(i);
+                  rename(tables[i].table_name);
+                }}
+              >
+                {tables.map((t, i) => (
+                  <option key={i} value={i}>
+                    {t.sheet_name ?? t.source_table ?? t.table_name}
+                  </option>
+                ))}
+              </Select>
+              <Input
+                aria-label="目标表名"
+                value={table}
+                onChange={(e) => rename(e.target.value)}
+              />
+            </div>
+            <Button
+              disabled={busy || !table}
+              onClick={() =>
+                task(async () => {
+                  const { sheet_name, source_table, source_schema } =
+                    tables[index];
+                  await api.call("bi.import", {
+                    path: file,
+                    table,
+                    sheet_name,
+                    source_table,
+                    source_schema,
+                  });
+                  await list();
+                  select("");
+                  edit('SELECT * FROM "' + table + '" LIMIT 40');
+                  api.notify("导入成功");
+                })
+              }
+            >
+              <FolderInput size={15} />
+              导入本地快照
+            </Button>
+          </>
+        )}
+      </section>
+      {error && <p role="alert">{error}</p>}
+      {schema.length > 0 && (
+        <section>
+          <h3>已导入的表</h3>
+          {schema.map((s, i) => (
+            <details key={i}>
+              <summary>
+                {String(s.name ?? s.table_name ?? s.view ?? "数据表")}
+              </summary>
+              <pre>{JSON.stringify(s.columns ?? s, null, 2)}</pre>
+            </details>
+          ))}
+        </section>
+      )}
+      <section>
+        <h3>只读 SQL</h3>
+        <Textarea
+          disabled={busy}
+          aria-label="SQL"
+          value={sql}
+          placeholder="SELECT …"
+          onChange={(e) => {
+            edit(e.target.value);
+            api.state.set("sql", { text: e.target.value });
+            show(undefined);
+          }}
+        />
+        <div className="bi-row">
+          <Button disabled={busy || !sql} onClick={() => query(0)}>
+            <Play size={14} />
+            运行查询
+          </Button>
+          {data && (
+            <>
+              <Button
+                disabled={busy || offset === 0}
+                onClick={() => query(offset - 40)}
+              >
+                上一页
+              </Button>
+              <Button
+                disabled={busy || data.rows.length < 40}
+                onClick={() => query(offset + 40)}
+              >
+                下一页
+              </Button>
+            </>
+          )}
+        </div>
+        {data && <Results data={data} />}
+      </section>
+    </div>
+  );
+}
+function Dashboard({ api, editor }: Props) {
+  const doc = editor!;
+  const [board, set] = useState<Board>(),
+    [error, fail] = useState(""),
+    [selected, select] = useState(""),
+    [filters, filter] = useState<State>({}),
+    [as, saveAs] = useState("");
+  const generation = useRef(0);
+  const load = useCallback(async () => {
+    const n = ++generation.current;
+    try {
+      const b = await api.call<Board>("bi.open", { path: doc.path, filters });
+      if (n !== generation.current) return;
+      set(b);
+      fail("");
+      if (b.dirty)
+        doc.change({ documentId: b.documentId, revision: b.revision });
+      else doc.change();
+    } catch (e) {
+      if (n === generation.current) {
+        set(undefined);
+        fail(String(e));
+      }
+    }
+  }, [doc.path, filters, api.threadId]);
+  useEffect(() => {
+    void load();
+    const listener = () => void load();
+    refresh.addEventListener(key(api), listener);
+    const off = doc.onChange(listener);
+    return () => {
+      generation.current++;
+      off();
+      refresh.removeEventListener(key(api), listener);
+    };
+  }, [load]);
+  useEffect(
+    () =>
+      doc.onSave(async (saveAs) => {
+        const target = board ?? (saveAs && doc.draft ? doc.draft : undefined);
+        if (!target) throw Error("请先打开看板");
+        const { documentId, revision } = target;
+        const path = doc.path;
+        await api.call("bi.save", { path, revision, documentId, saveAs });
+        api.notify("已保存 BIHX");
+        if (saveAs) api.open(saveAs);
+        else await load();
+      }),
+    [board, load, doc.draft],
+  );
+  useEffect(() => {
+    if (board && selected && board.widgets.some((w) => w.id === selected)) {
+      const { documentId, revision, path } = board;
+      update(api, { documentId, revision, path, widgetId: selected, filters });
+    }
+    return () => update(api);
+  }, [selected, board, filters]);
+  return (
+    <div className="bi bi-page">
+      <div className="bi-row">
+        <ChartNoAxesCombined size={19} />
+        <h2>{board?.title ?? doc.path}</h2>
+        <Button title="刷新看板" onClick={load}>
+          <RefreshCw size={14} />
+        </Button>
+        <Button disabled={!board || doc.saving} onClick={() => doc.save()}>
+          <Save size={15} />
+          {doc.saving ? "保存中" : "保存"}
+        </Button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {board && (
+        <>
+          <p>
+            {board.dirty ? "草稿尚未保存 · " : ""}
+            点选图表，将当前版本与筛选条件带入对话。
+          </p>
+          {board.filters.map((f, i) => {
+            const id = String(f.id ?? f.key ?? i);
+            return (
+              <Input
+                key={id}
+                placeholder={String(f.label ?? id)}
+                value={String(filters[id] ?? "")}
+                onChange={(e) => {
+                  select("");
+                  filter({ ...filters, [id]: e.target.value });
+                }}
+              />
+            );
+          })}
+          {board.widgets.map((w) => {
+            const rows = w.data.rows ?? [],
+              max = Math.max(
+                1,
+                ...rows.map((r) => Math.abs(Number(r[w.value]) || 0)),
+              );
+            return (
+              <section key={w.id} className={selected === w.id ? "picked" : ""}>
+                <Button
+                  aria-pressed={selected === w.id}
+                  onClick={() => select(selected === w.id ? "" : w.id)}
+                >
+                  {w.title || w.id}
+                </Button>
+                {w.type === "horizontal_bar" ? (
+                  rows.map((r, i) => (
+                    <div key={i} className="bi-bar">
+                      <span>{String(r[w.label])}</span>
+                      <i
+                        style={{
+                          width:
+                            (Math.abs(Number(r[w.value])) / max) * 100 + "%",
+                        }}
+                      />
+                      <b>{String(r[w.value])}</b>
+                    </div>
+                  ))
+                ) : (
+                  <Results data={w.data} />
+                )}
+              </section>
+            );
+          })}
+        </>
+      )}
+      {(board || doc.draft) && (
+        <details open={!board || undefined}>
+          <summary>另存为</summary>
+          <div className="bi-row">
+            <Input
+              value={as}
+              placeholder="副本.bihx"
+              onChange={(e) => saveAs(e.target.value)}
+            />
+            <Button
+              disabled={!as.endsWith(".bihx") || doc.saving}
+              onClick={() => doc.save(as)}
+            >
+              另存为
+            </Button>
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+function Reference({ api }: Props) {
+  const item = useSyncExternalStore(subscribe, () => active.get(key(api)));
+  return item ? (
+    <small className="bi bi-ref">
+      <ChartNoAxesCombined size={14} />
+      {api.path} · {String(item.widgetId)}
+    </small>
+  ) : null;
+}
+function Resource({ api, event }: Props) {
+  const p = (
+    event as { payload: { toolName: string; ok: boolean; filePath?: string } }
+  ).payload;
+  const path = p.filePath;
+  useEffect(() => {
+    if (path) refresh.dispatchEvent(new Event(key({ ...api, path })));
+  }, [event, path]);
+  if (!p.ok || !p.toolName.startsWith("bi__") || !path) return null;
+  return (
+    <div className="bi">
+      <Button onClick={() => api.open(path)}>
+        <ChartNoAxesCombined size={16} />
+        {p.toolName === "bi__patch" ? "查看草稿" : "打开看板"} · {path}
+      </Button>
+    </div>
+  );
+}
+export default {
+  manifest: {
+    id: "bi",
+    name: "BI Harness",
+    version: "1.0.0",
+    engines: { rover: "^1.0.0" },
+    activationEvents: ["onStartup"],
+    surfaces: ["desktop"],
+    commands: [{ id: "bi.data", title: "数据与查询", shortcut: "Mod+Shift+D" }],
+  },
+  activate(ctx) {
+    ctx.commands.register("bi.data", (api) => {
+      if (project(api)) api.open("数据分析.bisql");
+    });
+    ctx.views.register({
+      id: "bi.sidebar",
+      location: "sidebar",
+      component: Sidebar,
+      when: project,
+    });
+    ctx.views.register({
+      id: "bi.home",
+      location: "home",
+      component: Home,
+      when: project,
+    });
+    ctx.views.register({
+      id: "bi.result",
+      location: "chat",
+      component: Resource,
+      when: project,
+    });
+    ctx.views.register({
+      id: "bi.reference",
+      location: "composer",
+      component: Reference,
+      when: project,
+    });
+    ctx.documents.registerEditor({
+      id: "bi.dashboard",
+      extensions: [".bihx"],
+      component: Dashboard,
+      when: project,
+      discard: async (api, path, draft) => {
+        await api.call("bi.discard", { path, ...draft });
+      },
+    });
+    ctx.documents.registerEditor({
+      id: "bi.sql",
+      extensions: [".bisql"],
+      component: Data,
+      when: project,
+    });
+    ctx.context.register("bi.selection", (f) => active.get(key(f)));
+    ctx.cleanup(() => active.clear());
+  },
+} satisfies Extension;

@@ -1,4 +1,8 @@
-# BI Harness Studio 0.2.10
+# BI Harness
+
+[工作台预览版 0.3.0](platform/README.md) 使用锁定版本的 PrismRover Platform，提供独立桌面入口、数据分析师、只读审计、SQL 查询与 BIHX 看板。构建命令为 `python3 platform/build.py`。与原 Studio 独立安装，保留现有项目与配置。
+
+## BI Harness Studio 0.2.10
 
 一个以对话为主的本地项目助手。打开文件夹就能开始工作；需要分析数据时，再创建可编辑、可分享的 BI 看板。桌面版使用 Tauri，后端已切换为原生 Rust 单二进制 `bih-server`（静态链接 DuckDB，提供 HTTP/SSE、MCP stdio 与核心 CLI；旧 Python 后端暂时保留用于过渡对照与回归测试）。
 

@@ -766,6 +766,27 @@ pub fn save_with_datasets(
     revision: Option<&str>,
     datasets_override: Option<&[String]>,
 ) -> HarnessResult<Value> {
+    save_archive(ws, d, target_path, revision, datasets_override, false)
+}
+
+/// Create a new archive without overwriting a concurrently created file.
+pub fn save_new(
+    ws: &Workspace,
+    d: &ProjectPaths,
+    target: &Path,
+    revision: Option<&str>,
+) -> HarnessResult<Value> {
+    save_archive(ws, d, Some(target), revision, None, true)
+}
+
+fn save_archive(
+    ws: &Workspace,
+    d: &ProjectPaths,
+    target_path: Option<&Path>,
+    revision: Option<&str>,
+    datasets_override: Option<&[String]>,
+    create_only: bool,
+) -> HarnessResult<Value> {
     let mut meta = read_json_file(&d.document_dir().join("local.json"))?;
     let raw_page = read_json_file(&d.page_path())?;
     let rev = compute_revision(&raw_page, &meta)?;
@@ -1035,7 +1056,22 @@ await import('./runtime/dashboard.js');</script></html>"#,
     }
 
     let digest = sha256_file(&pkg_tmp)?;
-    fs::rename(&pkg_tmp, &target)?;
+    // A second editor may have saved while this archive was being built.
+    if create_only {
+        tempfile::TempPath::try_from_path(pkg_tmp)?
+            .persist_noclobber(&target)
+            .map_err(|e| HarnessError::from(e.error))?;
+    } else {
+        if revision.is_some()
+            && meta["path"].as_str().map(Path::new) == Some(target.as_path())
+            && (!target.is_file() || meta["digest"].as_str() != Some(sha256_file(&target)?.as_str()))
+        {
+            return Err(HarnessError::revision_conflict(
+                "文件已改变，请重新打开或另存为新文件",
+            ));
+        }
+        fs::rename(&pkg_tmp, &target)?;
+    }
 
     if let Some(mobj) = meta.as_object_mut() {
         mobj.insert("path".into(), json!(target.to_string_lossy()));
