@@ -1,3 +1,5 @@
+import { StudioHistory } from "./history";
+import { Professional } from "./professional";
 import {
   useCallback,
   useEffect,
@@ -113,6 +115,9 @@ function Results({ data }: { data: Rows }) {
   );
 }
 function Data({ api }: Props) {
+  const [legacy, includeLegacy] = useState(false);
+  const [name, setName] = useState(""),
+    [datasets, embed] = useState<string[]>([]);
   const [files, setFiles] = useState<string[]>([]),
     [schema, setSchema] = useState<State[]>([]);
   const [file, choose] = useState(""),
@@ -182,7 +187,59 @@ function Data({ api }: Props) {
           <RefreshCw size={15} />
         </Button>
       </div>
+      <details>
+        <summary>新建看板</summary>
+        <Input
+          aria-label="看板名称"
+          placeholder="名称（自动添加 .bihx）"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+        />
+        <label>
+          <input
+            type="checkbox"
+            checked={legacy}
+            onChange={(e) => includeLegacy(e.target.checked)}
+          />
+          复制当前项目旧版 page.json 的布局与组件
+        </label>
+        <p>选择要嵌入的数据副本，留空可创建空白看板。</p>
+        {schema.map((row) => {
+          const t = String(row.name ?? row.table_name ?? row.view);
+          return (
+            <label key={t}>
+              <input
+                type="checkbox"
+                checked={datasets.includes(t)}
+                onChange={(e) =>
+                  embed(
+                    e.target.checked
+                      ? [...datasets, t]
+                      : datasets.filter((v) => v !== t),
+                  )
+                }
+              />
+              {t}
+            </label>
+          );
+        })}
+        <Button
+          disabled={busy || !name.trim()}
+          onClick={() =>
+            task(async () => {
+              const title = name.trim().replace(/\.bihx$/i, ""),
+                path = title + ".bihx";
+              await api.call("bi.new", { path, title, datasets, legacy });
+              api.state.set("view:" + path, { mode: "studio" });
+              api.open(path);
+            })
+          }
+        >
+          创建看板
+        </Button>
+      </details>
       <section>
+        <StudioHistory api={api} />
         <h3>工作区文件</h3>
         <Select
           disabled={busy}
@@ -302,7 +359,52 @@ function Data({ api }: Props) {
     </div>
   );
 }
-function Dashboard({ api, editor }: Props) {
+function Dashboard(props: Props) {
+  const [pro, show] = useState(
+    props.api.state.get("view:" + props.editor!.path)?.mode === "studio",
+  );
+  if (pro)
+    return (
+      <div
+        className="bi"
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          flex: 1,
+          minHeight: 0,
+          overflow: "hidden",
+        }}
+      >
+        <Professional
+          {...props}
+          update={update}
+          topic={key(props.api)}
+          refresh={refresh}
+        />
+        <button
+          style={{ alignSelf: "flex-start", margin: 4 }}
+          onClick={() => {
+            props.api.state.set("view:" + props.editor!.path, {
+              mode: "quick",
+            });
+            show(false);
+          }}
+        >
+          快速查看
+        </button>
+      </div>
+    );
+  return (
+    <Quick
+      {...props}
+      advanced={() => {
+        props.api.state.set("view:" + props.editor!.path, { mode: "studio" });
+        show(true);
+      }}
+    />
+  );
+}
+function Quick({ api, editor, advanced }: Props & { advanced: () => void }) {
   const doc = editor!;
   const [board, set] = useState<Board>(),
     [error, fail] = useState(""),
@@ -315,6 +417,16 @@ function Dashboard({ api, editor }: Props) {
     try {
       const b = await api.call<Board>("bi.open", { path: doc.path, filters });
       if (n !== generation.current) return;
+      if (
+        api.state.get("view:" + doc.path)?.mode !== "quick" &&
+        (!b.widgets.length ||
+          b.widgets.some(
+            (w) => !["horizontal_bar", "data_table"].includes(w.type),
+          ))
+      ) {
+        advanced();
+        return;
+      }
       set(b);
       fail("");
       if (b.dirty)
@@ -364,6 +476,7 @@ function Dashboard({ api, editor }: Props) {
       <div className="bi-row">
         <ChartNoAxesCombined size={19} />
         <h2>{board?.title ?? doc.path}</h2>
+        <Button onClick={advanced}>专业编辑</Button>
         <Button title="刷新看板" onClick={load}>
           <RefreshCw size={14} />
         </Button>
@@ -454,7 +567,7 @@ function Reference({ api }: Props) {
   return item ? (
     <small className="bi bi-ref">
       <ChartNoAxesCombined size={14} />
-      {api.path} · {String(item.widgetId)}
+      {api.path} · {String(item.subcardId || item.widgetId || "看板")}
     </small>
   ) : null;
 }
@@ -480,8 +593,8 @@ export default {
   manifest: {
     id: "bi",
     name: "BI Harness",
-    version: "1.0.0",
-    engines: { rover: "^1.0.0" },
+    version: "1.1.0",
+    engines: { rover: "^1.1.0" },
     activationEvents: ["onStartup"],
     surfaces: ["desktop"],
     commands: [{ id: "bi.data", title: "数据与查询", shortcut: "Mod+Shift+D" }],

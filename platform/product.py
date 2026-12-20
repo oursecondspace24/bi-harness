@@ -19,17 +19,21 @@ def profile():
     ):
         fields = {}
         for key in (required + " " + optional).split():
-            fields[key] = (
-                {"type": "integer", "minimum": 0, "maximum": 1000000}
-                if key in ("offset", "limit")
-                else {"type": "object"}
-                if key == "filters"
-                else {
+            if key == "legacy":
+                spec = {"type": "boolean"}
+            elif key in ("offset", "limit"):
+                spec = {"type": "integer", "minimum": 0, "maximum": 1000000}
+            elif key in ("filters", "request", "spec", "patch", "settings"):
+                spec = {"type": "object"}
+            elif key == "datasets":
+                spec = {"type": "array", "items": {"type": "string"}, "maxItems": 128}
+            else:
+                spec = {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 8192 if key == "sql" else 256,
                 }
-            )
+            fields[key] = spec
         schema = {
             "type": "object",
             "properties": fields,
@@ -48,7 +52,11 @@ def profile():
                 "agent": agent,
                 "write": risk != "read",
                 "risk": risk,
-                "approvalFields": ["path", "table"] if name == "create" else [],
+                "approvalFields": (
+                    ["path", "table"]
+                    if name == "create"
+                    else ["path"] if name == "report" else []
+                ),
                 "timeoutSec": 55,
             }
         )
@@ -113,6 +121,75 @@ def profile():
         ui=False,
         agent=True,
     )
+    method(
+        "history",
+        "浏览当前项目中的 Studio 会话",
+        "data.read",
+        optional="session offset",
+    )
+    method("studio", "专业编辑器操作", "studio.edit", "request", risk="write")
+    method(
+        "new",
+        "创建空白 BIHX，嵌入选中表",
+        "document.save",
+        "path title datasets",
+        "legacy",
+        risk="write",
+    )
+
+    def expert(name, desc, fields="", write=False):
+        method(
+            name,
+            desc,
+            "dashboard.modify" if write else "data.read",
+            fields,
+            risk="write" if write else "read",
+            ui=False,
+            agent=True,
+        )
+
+    expert("model", "查看当前看板模型、字段、SQL 视图和依赖血缘")
+    expert("inspect_board", "查看当前看板所有组件、布局、筛选和查询定义")
+    expert("board_query", "对当前看板的本地数据和视图运行只读 SQL", "sql")
+    expert(
+        "view", "为当前看板建立或更新命名 SQL 视图，自动重建下游视图", "name sql", True
+    )
+    expert(
+        "edit",
+        "仅修改用户选中图表的属性、布局、查询或 HTML。patch 为属性对象",
+        "patch",
+        True,
+    )
+    expert("insert", "插入新组件，spec 是完整的 BIHX 组件定义", "spec", True)
+    expert(
+        "tree",
+        "修改选中组件的树形结构，spec 包含 action、parent_id、index",
+        "spec",
+        True,
+    )
+    expert(
+        "configure", "设置看板主题、筛选、指标树、章节控件或元数据", "settings", True
+    )
+    expert("skill", "读取指定内置 BI 技能，name 为技能短名", "name")
+    expert("widget_schema", "获取指定组件的 JSON 结构和最简示例", "name")
+    expert("catalog", "读取当前看板和项目的主题、模板、模块及组件")
+    expert(
+        "library",
+        "保存项目库项目，name 为 theme、template、module 或 component",
+        "name spec",
+        True,
+    )
+    expert("memory", "读取本项目的笔记和已确认口径")
+    expert("note", "将用户确认的简短笔记追加到项目记忆", "title content", True)
+    method(
+        "report",
+        "将当前看板按所选筛选条件导出静态 HTML，path 为新的 .html 文件名",
+        "export.sensitive",
+        "path",
+        risk="high",
+        ui=False,
+        agent=True,
+    )
     agents = []
     for key, label, prompt in [
         ("analyst", "数据分析师", "根据用户需求分析数据并创建看板。"),
@@ -135,7 +212,7 @@ def profile():
     return {
         "productId": "bi-harness-workbench",
         "name": "BI Harness",
-        "version": "0.3.0",
+        "version": "0.4.0",
         "identifier": "com.oursecondspace.bihworkbench",
         "description": "Local data analysis and interactive dashboards",
         "category": "Business",
@@ -143,7 +220,14 @@ def profile():
         "defaultWorkspace": "bi.data",
         "workspaceKinds": ["bi.data"],
         "defaultAgent": "bi.analyst",
-        "platform": "1.0.0",
+        "platform": "1.1.0",
+        "viewAssets": {
+            "business": {
+                "professional.html": str(
+                    root.parent / "bi-shell/dist/professional/professional.html"
+                )
+            }
+        },
         "icons": str(root.parent / "src-tauri/icons"),
         "features": {
             "git": False,

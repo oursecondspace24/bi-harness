@@ -5,7 +5,7 @@ import { apiFetch } from '../platform/bridge';
 import type { PageSpec, WidgetSpec } from '../types';
 import { clearCanvas, initCanvas, refreshViews, useCanvas } from './canvasStore';
 
-vi.mock('../platform/bridge', () => ({ apiFetch: vi.fn(), apiUrl: (url: string) => url }));
+vi.mock('../platform/bridge', () => ({ embedded: undefined, apiFetch: vi.fn(), apiUrl: (url: string) => url }));
 const http = vi.mocked(apiFetch);
 const state = useCanvas.getState;
 const ok = (value: unknown) => new Response(JSON.stringify(value));

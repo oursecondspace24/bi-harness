@@ -403,7 +403,32 @@ pub(crate) fn publish_snapshot(
 }
 
 /// Open and verify a `.bihx` v1/v2/v3 package into project runtime documents.
-pub fn open_file(ws: &Workspace, path: &Path, project: Option<&ProjectPaths>) -> HarnessResult<Value> {
+pub fn open_file(
+    ws: &Workspace,
+    path: &Path,
+    project: Option<&ProjectPaths>,
+) -> HarnessResult<Value> {
+    load_file(ws, path, project, None)
+}
+
+/// Re-import every packaged component into a staged directory. Only discard
+/// the exact draft the editor confirmed, and never override a disk conflict.
+pub fn discard_file(
+    ws: &Workspace,
+    path: &Path,
+    project: &ProjectPaths,
+    document_id: &str,
+    revision: &str,
+) -> HarnessResult<Value> {
+    load_file(ws, path, Some(project), Some((document_id, revision)))
+}
+
+fn load_file(
+    ws: &Workspace,
+    path: &Path,
+    project: Option<&ProjectPaths>,
+    discard: Option<(&str, &str)>,
+) -> HarnessResult<Value> {
     let file = if path.is_absolute() {
         fs::canonicalize(path)
     } else if let Some(p) = project {
@@ -438,6 +463,13 @@ pub fn open_file(ws: &Workspace, path: &Path, project: Option<&ProjectPaths>) ->
             let did = entry["document_id"].as_str().unwrap_or("");
             let d = document(&owned_project, did)?;
             let meta = read_json_file(&d.document_dir().join("local.json"))?;
+            if let Some((expected, revision)) = discard {
+                if did != expected || entry["revision"] != revision || meta["digest"] != digest {
+                    return Err(HarnessError::revision_conflict("看板已更改，请保留草稿"));
+                }
+                existing_id = Some(did.to_owned());
+                break;
+            }
             if meta.get("digest").and_then(Value::as_str) == Some(digest.as_str())
                 && d.duckdb_path().is_file()
             {
@@ -457,6 +489,9 @@ pub fn open_file(ws: &Workspace, path: &Path, project: Option<&ProjectPaths>) ->
         }
     }
 
+    if discard.is_some() && existing_id.is_none() {
+        return Err(HarnessError::new("找不到原看板"));
+    }
     let zfile = File::open(&file)?;
     let mut archive = ZipArchive::new(zfile)
         .map_err(|e| HarnessError::new(format!("看板损坏或不兼容: {e}")))?;

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useState } from 'react';
-import { apiFetch, isTauriRuntime } from '../platform/bridge';
+import { embedded, apiFetch, isTauriRuntime } from '../platform/bridge';
 import type { WidgetSpec } from '../types';
 import { path, request, setCanvas, useCanvas } from './canvasStore';
 
@@ -457,6 +457,10 @@ export async function uploadAndAttachCardPng({
   subcardTitle?: string;
   cropped?: boolean;
 }) {
+  if (embedded) {
+    embedded.send('attach', { png, widgetId, subcardTitle });
+    return;
+  }
   const current = chat,
     currentView = view;
   if (!current || !matches(current)) throw Error('请先打开当前看板的对话。');

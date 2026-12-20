@@ -1,4 +1,5 @@
 // Usage: node platform/browser.mjs <prepared SDK> <path to packaged host>
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
@@ -68,8 +69,11 @@ const mock = createServer(async (req, res) => {
     }),
   );
 });
-mock.listen(0, "127.0.0.1");
-await once(mock, "listening");
+const live = process.env.BI_LIVE_MODEL === "1";
+if (!live) {
+  mock.listen(0, "127.0.0.1");
+  await once(mock, "listening");
+}
 const startHost = (host) =>
   spawn(resolve(host), ["--direct-only", "--listen", "127.0.0.1:0"], {
     cwd: home,
@@ -162,9 +166,11 @@ try {
   await assert.rejects(rpc("thread.create", { provider: "codex", worktreeId }));
   const { profile } = await rpc("provider.upsertProfile", {
     protocol: "openai_compat",
-    name: "Fixture",
-    baseUrl: "http://127.0.0.1:" + mock.address().port + "/v1",
-    model: "fixture-model",
+    name: live ? "Local live" : "Fixture",
+    baseUrl: live
+      ? "http://127.0.0.1:18376/v1"
+      : "http://127.0.0.1:" + mock.address().port + "/v1",
+    model: live ? "qwen3:4b-instruct" : "fixture-model",
     apiKey: "fake",
   });
   const { thread } = await rpc("thread.create", {
@@ -217,10 +223,30 @@ try {
   );
   await assert.rejects(call("patch", { title: "bypass" }));
   await assert.rejects(call("query", { sql: "delete from orders" }));
+  const cfg = JSON.parse(
+    await readFile(join(sdk, "apps/native/src-tauri/tauri.conf.json"), "utf8"),
+  );
+  const index = await readFile(
+    join(sdk, "apps/web/dist-desktop/index.html"),
+    "utf8",
+  );
+  const hashes = Array.from(
+    index.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi),
+    (m) =>
+      "'sha256-" + createHash("sha256").update(m[1]).digest("base64") + "'",
+  );
+  const policy = cfg.app.security.csp.replace(
+    "script-src ",
+    "script-src " + hashes.join(" ") + " ",
+  );
   server = await preview({
     root: join(sdk, "apps/web"),
     build: { outDir: "dist-desktop" },
-    preview: { host: "127.0.0.1", port: 0 },
+    preview: {
+      host: "127.0.0.1",
+      port: 0,
+      headers: { "Content-Security-Policy": policy },
+    },
     logLevel: "error",
   });
   browser = await chromium.launch({ headless: true });
@@ -235,6 +261,7 @@ try {
     console.error(e.message);
   });
   await page.addInitScript(({ localHttpUrl, authToken }) => {
+    if (window !== window.top) return;
     localStorage.setItem("prismrover.locale", "zh");
     localStorage.setItem("prismrover.secure.live_primary_url", localHttpUrl);
     localStorage.setItem("prismrover.secure.token.primary", authToken);
@@ -282,85 +309,265 @@ try {
     }
     throw Error("Missing permission " + tool);
   }
-  await send("按地区汇总订单销售额并创建看板");
-  for (const tool of ["bi.schema", "bi.query", "bi.create"])
-    await approve(tool);
-  await page.getByText("看板已创建").first().waitFor();
-  assert(
-    !history.some((h) =>
-      h.tools.some((t) => !t.function.name.startsWith("bi__")),
-    ),
+  if (live) {
+    async function turn(text, tools) {
+      const start = (await rpc("thread.get", { threadId: thread.id })).thread
+        .turnCount;
+      await send(text);
+      let seen = [];
+      for (let i = 0; i < 600; i++) {
+        await delay(250);
+        const state = await rpc("thread.get", { threadId: thread.id });
+        for (const perm of state.pendingPermissions) {
+          assert(
+            tools.includes(perm.toolName) && seen.length < 7,
+            perm.toolName,
+          );
+          seen.push(perm.toolName);
+          console.log("model requested", perm.toolName);
+          await rpc("permission.resolve", {
+            permissionId: perm.id,
+            decision: "allow_once",
+          });
+        }
+        if (
+          state.thread.turnCount > start &&
+          ["idle", "error"].includes(state.thread.status)
+        ) {
+          console.log(
+            "turn",
+            state.thread.status,
+            state.thread.inputTokens,
+            state.thread.outputTokens,
+            state.events
+              .slice(-2)
+              .map((e) => [e.kind, JSON.stringify(e.payload).slice(0, 180)]),
+          );
+          assert.equal(state.thread.status, "idle");
+          for (const name of tools) assert(seen.includes(name), name);
+          return;
+        }
+      }
+      throw Error("Model timed out");
+    }
+    await turn(
+      "请实际调用 bi__schema 查表，然后调用 bi__query 执行 SELECT sum(amount) AS revenue FROM orders，回复销售总额。只调用这两个工具。",
+      ["bi.schema", "bi.query"],
+    );
+    await turn(
+      '我确认允许嵌入完整 orders 表。只调用一次 bi__create 新建看板，参数为 {"path":"report.bihx","table":"orders","label":"region","value":"amount","title":"分区销售额"}。',
+      ["bi.create"],
+    );
+    await click("打开看板 · report.bihx");
+    await page
+      .locator(".bi section")
+      .getByRole("button", { name: "分区销售额" })
+      .first()
+      .click();
+    await page.locator(".bi-ref").waitFor();
+    await turn("仅使用一次 bi__patch 工具把已选中图表标题改为 分区收入。", [
+      "bi.patch",
+    ]);
+    await page.getByText("分区收入", { exact: true }).last().waitFor();
+    await click("保存");
+    await page.getByText("已保存 BIHX").first().waitFor();
+    const saved = await call("open", { path: "report.bihx" });
+    assert(!saved.dirty && saved.widgets[0].title === "分区收入");
+    await turn(
+      '在刚才选中的看板内只调用一次 bi__view。参数为 {"name":"live_total","sql":"SELECT sum(amount) AS revenue FROM orders"}。不要调用其他工具。',
+      ["bi.view"],
+    );
+    const snapshot = await call("studio", {
+      request: { route: "snapshot", method: "GET", path: "report.bihx" },
+    });
+    assert(snapshot.data.model.views.some((v) => v.view === "live_total"));
+    assert.equal(
+      (
+        await call("studio", {
+          request: {
+            route: "sql",
+            method: "POST",
+            path: "report.bihx",
+            body: { sql: "SELECT revenue FROM live_total" },
+          },
+        })
+      ).data.rows[0].revenue,
+      16,
+    );
+    await page.getByText(/草稿尚未保存/).waitFor();
+    await click("保存");
+    await page.getByText("已保存 BIHX").first().waitFor();
+    await shot("real-model");
+    console.log("PASS real model", profile.model);
+  } else {
+    await send("按地区汇总订单销售额并创建看板");
+    for (const tool of ["bi.schema", "bi.query", "bi.create"])
+      await approve(tool);
+    await page.getByText("看板已创建").first().waitFor();
+    assert(
+      !history.some((h) =>
+        h.tools.some((t) => !t.function.name.startsWith("bi__")),
+      ),
+    );
+    assert(history[2].messages.at(-1).content.includes("16"));
+    await click("打开看板 · report.bihx");
+    await page
+      .locator(".bi section")
+      .getByRole("button", { name: "分区销售额" })
+      .first()
+      .click();
+    await page.locator(".bi-ref").waitFor();
+    await shot("dashboard");
+    await send("将选中图表标题改为分区收入");
+    await approve("bi.patch");
+    await page.getByText("已更新标题").first().waitFor();
+    assert(history[4].messages.at(-1).content.includes('"widgetId":"chart"'));
+    await page.getByText("分区收入", { exact: true }).last().waitFor();
+    await click("保存");
+    await page.getByText("已保存 BIHX").first().waitFor();
+    const result = await call("open", { path: "report.bihx" });
+    assert.equal(result.dirty, false);
+    assert.equal(result.widgets[0].title, "分区收入");
+    assert.deepEqual(errors, []);
+    await shot("saved");
+    // Queue under an active request, then switch the visible document before
+    // the next turn is allowed to start.
+    await send("检查数据结构");
+    for (let i = 0; i < 50 && history.length < 7; i++) await delay(80);
+    await send("只改已选图表标题为原始看板");
+    for (let i = 0; i < 60; i++) {
+      const { desk } = await rpc("thread.list");
+      if (desk.sessions[thread.id]?.queue?.length) break;
+      await delay(80);
+    }
+    assert.equal(
+      (await rpc("thread.list")).desk.sessions[thread.id].queue.length,
+      1,
+    );
+    await click("数据与查询");
+    gate.resolve();
+    await approve("bi.schema");
+    await approve("bi.patch");
+    for (let i = 0; i < 50 && history.length < 10; i++) await delay(100);
+    assert(history[8].messages.at(-1).content.includes('"path":"report.bihx"'));
+    assert.equal(
+      (await call("open", { path: "report.bihx" })).widgets[0].title,
+      "原始看板",
+    );
+    await shot("queue");
+    await click("查看草稿 · report.bihx");
+    await page
+      .locator(".bi section")
+      .getByRole("button", { name: "原始看板" })
+      .waitFor();
+    const target = join(path, "report.bihx");
+    await writeFile(target, "external version");
+    await page.getByTitle("刷新看板").click();
+    await page.locator(".bi-page [role=alert]").waitFor();
+    await page.getByPlaceholder("副本.bihx").fill("rescued.bihx");
+    await page
+      .locator(".bi-page details")
+      .getByRole("button", { name: "另存为" })
+      .click();
+    await page
+      .locator(".bi section")
+      .getByRole("button", { name: "原始看板" })
+      .waitFor();
+    assert.equal(
+      (await call("open", { path: "rescued.bihx" })).widgets[0].title,
+      "原始看板",
+    );
+    assert.equal(await readFile(target, "utf8"), "external version");
+    console.log("PASS save as after an external edit, original preserved");
+  }
+  await click("专业编辑");
+  const f = page.frameLocator('iframe[title="专业看板"]');
+  const press = (name) =>
+    f.getByRole("button", { name, exact: true }).first().click();
+  await press("数据建模");
+  async function view(name, sql) {
+    await f.getByTitle("新建 SQL 视图").click();
+    await f.getByPlaceholder("例如 sales_summary").fill(name);
+    await f.getByLabel("SQL 查询").fill(sql);
+    await press("验证并保存");
+    await f.getByPlaceholder("例如 sales_summary").waitFor({ state: "hidden" });
+    await f
+      .getByText(name, { exact: true })
+      .first()
+      .waitFor({ state: "attached" });
+  }
+  await view(
+    "by_region",
+    "select region,sum(amount) as revenue from orders group by region",
   );
-  assert(history[2].messages.at(-1).content.includes("16"));
-  await click("打开看板 · report.bihx");
-  await page
-    .locator(".bi section")
-    .getByRole("button", { name: "分区销售额" })
+  await view("overall", "select sum(revenue) as total from by_region");
+  await shot("model");
+  await press("SQL");
+  await f.getByLabel("看板 SQL").fill("select * from overall");
+  await press("运行查询");
+  await f.locator("td").getByText("16", { exact: true }).first().waitFor();
+  await press("返回看板");
+  await press("看板信息");
+  await f.getByLabel("看板标题").fill("经营周报");
+  await f
+    .locator("button.cdx-btn-dark")
+    .filter({ hasText: "保存" })
     .first()
     .click();
-  await page.locator(".bi-ref").waitFor();
-  await shot("dashboard");
-  await send("将选中图表标题改为分区收入");
-  await approve("bi.patch");
-  await page.getByText("已更新标题").first().waitFor();
-  assert(history[4].messages.at(-1).content.includes('"widgetId":"chart"'));
-  await page.getByText("分区收入", { exact: true }).last().waitFor();
-  await click("保存");
+  await f.getByText("经营周报", { exact: true }).first().waitFor();
+  await press("撤销");
+  await press("重做");
+  await f.getByText("经营周报", { exact: true }).first().waitFor();
+  await press("保存");
   await page.getByText("已保存 BIHX").first().waitFor();
-  const result = await call("open", { path: "report.bihx" });
-  assert.equal(result.dirty, false);
-  assert.equal(result.widgets[0].title, "分区收入");
-  assert.deepEqual(errors, []);
-  await shot("saved");
-  // Queue under an active request, then switch the visible document before
-  // the next turn is allowed to start.
-  await send("检查数据结构");
-  for (let i = 0; i < 50 && history.length < 7; i++) await delay(80);
-  await send("只改已选图表标题为原始看板");
-  for (let i = 0; i < 60; i++) {
-    const { desk } = await rpc("thread.list");
-    if (desk.sessions[thread.id]?.queue?.length) break;
-    await delay(80);
+  await press("导出");
+  await press("导出 HTML");
+  await f.getByText(/已导出 report/).waitFor();
+  assert((await readFile(join(path, "report.html"), "utf8")).length > 5000);
+  await press("返回看板");
+  const popup = page.waitForEvent("popup");
+  await press("独立展示");
+  const display = await popup;
+  await display
+    .frameLocator("iframe")
+    .getByText("经营周报", { exact: true })
+    .first()
+    .waitFor({ timeout: 12000 });
+  await display.close();
+  await press("编辑布局");
+  await f.getByLabel("卡片层级").waitFor();
+  await shot("advanced");
+  await press("组件");
+  await f.locator("label.prop input[placeholder]").first().fill("明细");
+  await press("添加并配置");
+  await f.getByText("属性", { exact: true }).first().waitFor();
+  await press("返回看板");
+  for (const title of ["记忆", "探查", "组件库", "设置", "技能"]) {
+    await press(title);
+    await delay(400);
+    assert.equal(await f.locator(".pro>[role=status]").count(), 0, title);
   }
-  assert.equal(
-    (await rpc("thread.list")).desk.sessions[thread.id].queue.length,
-    1,
+  await press("趋势分析");
+  await page
+    .locator(".prompt-box")
+    .getByText(/bi__skill/)
+    .first()
+    .waitFor();
+  await box.fill("");
+  console.log(
+    "PASS chained SQL views / canvas edit / undo+redo / HTML / presentation",
   );
   await click("数据与查询");
-  gate.resolve();
-  await approve("bi.schema");
-  await approve("bi.patch");
-  for (let i = 0; i < 50 && history.length < 10; i++) await delay(100);
-  assert(history[8].messages.at(-1).content.includes('"path":"report.bihx"'));
-  assert.equal(
-    (await call("open", { path: "report.bihx" })).widgets[0].title,
-    "原始看板",
-  );
-  await shot("queue");
-  await click("查看草稿 · report.bihx");
-  await page
-    .locator(".bi section")
-    .getByRole("button", { name: "原始看板" })
+  await click("新建看板");
+  await page.getByLabel("看板名称").fill("fresh");
+  await click("创建看板");
+  await page.getByText("fresh.bihx", { exact: true }).first().waitFor();
+  await f
+    .getByRole("button", { name: "数据建模", exact: true })
+    .first()
     .waitFor();
-  const target = join(path, "report.bihx");
-  await writeFile(target, "external version");
-  await page.getByTitle("刷新看板").click();
-  await page.locator(".bi-page [role=alert]").waitFor();
-  await page.getByPlaceholder("副本.bihx").fill("rescued.bihx");
-  await page
-    .locator(".bi-page details")
-    .getByRole("button", { name: "另存为" })
-    .click();
-  await page
-    .locator(".bi section")
-    .getByRole("button", { name: "原始看板" })
-    .waitFor();
-  assert.equal(
-    (await call("open", { path: "rescued.bihx" })).widgets[0].title,
-    "原始看板",
-  );
-  assert.equal(await readFile(target, "utf8"), "external version");
-  console.log("PASS save as after an external edit, original preserved");
+  assert.equal((await call("open", { path: "fresh.bihx" })).dirty, false);
+  console.log("PASS new blank BIHX in professional editor");
   if (rover) assert.equal(rover.exitCode, null);
   assert.deepEqual(errors, []);
   console.log("PASS Chromium / RPC / permission / agent / DuckDB / BIHX");
@@ -370,13 +577,23 @@ try {
     history.map((x) => x.messages.at(-1)?.content?.slice(0, 160)),
   );
   if (page) console.error((await page.locator("body").innerText()).slice(-850));
+  for (const frame of page?.frames().slice(1) || [])
+    console.error(
+      "frame",
+      (
+        await frame
+          .locator("body")
+          .innerText({ timeout: 1500 })
+          .catch(() => "?")
+      ).slice(-600),
+    );
   await shot("bi-error");
   throw e;
 } finally {
   ws?.close();
   await browser?.close();
   await server?.close();
-  mock.close();
+  if (!live) mock.close();
   rover?.kill();
   daemon.kill();
   if (daemon.exitCode === null)

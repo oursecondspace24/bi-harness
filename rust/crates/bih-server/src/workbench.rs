@@ -1,4 +1,6 @@
 //! Private JSON-RPC over inherited pipes. No HTTP listener, account or agent loop.
+#[path = "workbench/studio.rs"]
+mod studio;
 use bih_core::{HarnessError as Error, HarnessResult as Result, ProjectPaths, Workspace};
 use bih_db::{external, open_project_db, query_json, validate_readonly_query};
 use bih_page::{documents, PageManager};
@@ -20,6 +22,7 @@ struct Session {
     ws: Workspace,
     project: ProjectPaths,
     workspace: String,
+    studio: studio::Studio,
 }
 fn runtime(root: &Path) -> Result<()> {
     macro_rules! resource {
@@ -37,6 +40,9 @@ fn runtime(root: &Path) -> Result<()> {
         };
     }
     resource!("dist/export/shell.html");
+    resource!("dist/export/duckdb.wasm.gz");
+    resource!("dist/export/duckdb.worker.js.gz");
+    resource!("dist/export/parquet.wasm.gz");
     resource!("node_modules/@duckdb/duckdb-wasm/dist/duckdb-mvp.wasm");
     resource!("node_modules/@duckdb/duckdb-wasm/dist/duckdb-browser-mvp.worker.js");
     resource!("node_modules/parquet-wasm/esm/parquet_wasm_bg.wasm");
@@ -65,8 +71,12 @@ impl Session {
             return Err(Error::new("工作区无效"));
         }
         fs::create_dir_all(dir.join("shared"))?;
-        fs::File::create(dir.join("shared/INDEX.md"))?;
-        let ws = Workspace::new(Some(&dir));
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("shared/INDEX.md"))?;
+        let mut ws = Workspace::new(Some(&dir));
+        ws.source_root = Some(root.clone());
         if ws.root != dir || ws.data_dir != dir {
             return Err(Error::new("工作区配置冲突"));
         }
@@ -74,6 +84,7 @@ impl Session {
             .get_project("studio")
             .or_else(|_| ws.init_project("studio", Some("BI Harness"), ""))?;
         Ok(Self {
+            studio: studio::Studio::new(ws.clone())?,
             root,
             project,
             ws,
@@ -143,6 +154,12 @@ impl Session {
     fn call(&self, method: &str, p: &Value) -> Result<Value> {
         let a = &p["args"];
         match method {
+            "history" => studio::history(self, a),
+            "studio" => self.studio.call(self, a),
+            "model" | "view" | "edit" | "insert" | "tree" | "board_query" | "inspect_board"
+            | "configure" | "skill" | "catalog" | "widget_schema" | "memory" | "note"
+            | "library" | "report" => studio::agent(self, method, p),
+            "new" => studio::create(self, a),
             "sources" => {
                 let mut items = Vec::new();
                 for f in fs::read_dir(&self.root)?.flatten().take(10000) {
@@ -254,15 +271,14 @@ impl Session {
                 {
                     return Err(Error::revision_conflict("看板已变更，请重新打开确认"));
                 }
-                let baseline = d.document_dir().join("workbench-original.json");
                 if method == "discard" {
-                    let original: Value = serde_json::from_slice(&fs::read(&baseline)?)?;
-                    let meta: Value =
-                        serde_json::from_slice(&fs::read(d.document_dir().join("local.json"))?)?;
-                    if documents::compute_revision(&original, &meta)? != field(&meta, "saved")? {
-                        return Err(Error::revision_conflict("原始版本已更改，请保留草稿"));
-                    }
-                    bih_core::replace_json(&d.page_path(), &original)?;
+                    documents::discard_file(
+                        &self.ws,
+                        &path,
+                        &self.project,
+                        &d.document_id,
+                        field(target, "revision")?,
+                    )?;
                     return Ok(json!({"discarded":true}));
                 }
                 if method == "save" {
@@ -280,6 +296,9 @@ impl Session {
                     }
                     return Ok(json!({"resource":a["saveAs"].as_str().unwrap_or(name)}));
                 }
+                if method == "patch" && frozen["subcardId"].is_string() {
+                    return Err(Error::new("请先选择完整组件"));
+                }
                 let widget = field(frozen, "widgetId")?;
                 let mut pm = PageManager::new(&self.ws, d.clone());
                 if method == "selected" {
@@ -290,10 +309,6 @@ impl Session {
                         None,
                         None,
                     );
-                }
-                if info["dirty"] == false {
-                    let original: Value = serde_json::from_slice(&fs::read(d.page_path())?)?;
-                    bih_core::replace_json(&baseline, &original)?;
                 }
                 pm.patch_widget(
                     widget,

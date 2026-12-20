@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { confirmAction, apiFetch, apiUrl } from '../platform/bridge';
+import { embedded, confirmAction, apiFetch, apiUrl } from '../platform/bridge';
 import type { HtmlSubcardInfo } from '../blocks/HtmlCard';
 import { diffFilterKeys, getWidgetFilterDependencies, resolveFilterDefaults } from '../runtime/queryCompiler';
 import type { GlobalFilterSpec, PageSpec, WidgetQueryResult, WidgetSpec } from '../types';
@@ -183,7 +183,7 @@ export async function checkDisk(pid: string) {
   );
 }
 let epoch = 0;
-let changes: EventSource | undefined;
+let changes: Pick<EventSource, 'onmessage' | 'close'> | undefined;
 let bulk: AbortController | undefined;
 const pending = new Map<string, AbortController>();
 function abort(id: string) {
@@ -226,7 +226,7 @@ export function initCanvas(s: CanvasSnapshot, reload: () => void) {
         }
       : {}),
   });
-  changes = new EventSource(
+  changes = embedded?.changes(s.change_cursor || 0) ?? new EventSource(
     apiUrl(`${path(s.project_id, s.document_id)}/changes/stream?after=${s.change_cursor || 0}`),
   );
   let chain = Promise.resolve();
@@ -264,7 +264,7 @@ export function initCanvas(s: CanvasSnapshot, reload: () => void) {
           }
           if (ev.order) sortLocal(ev.order);
         }
-        setCanvas({ history: batch.history, cursor: batch.cursor });
+        setCanvas({ history: batch.history ?? get().history, cursor: batch.cursor });
       })
       .catch(() => {
         if (epoch === token) reload();

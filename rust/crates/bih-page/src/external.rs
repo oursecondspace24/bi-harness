@@ -37,8 +37,17 @@ fn placeholder_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\{\{[^{}]+\}\}").unwrap())
 }
 
-pub fn resolve_path(_ws: &Workspace, d: &ProjectPaths, raw: &str) -> HarnessResult<PathBuf> {
+pub fn resolve_path(ws: &Workspace, d: &ProjectPaths, raw: &str) -> HarnessResult<PathBuf> {
     let trimmed = raw.trim();
+    if let Some(root) = &ws.source_root {
+        let candidate = root.join(trimmed);
+        let resolved = fs::canonicalize(&candidate)?;
+        if trimmed.is_empty() || !resolved.starts_with(root) || resolved != candidate
+            || trimmed.contains(['*','?','[',']']) {
+            return Err(HarnessError::sandbox_violation("只允许使用当前工作区内的数据文件"));
+        }
+        return Ok(resolved);
+    }
     if trimmed.is_empty() {
         return Err(HarnessError::new("请选择数据文件或目录"));
     }

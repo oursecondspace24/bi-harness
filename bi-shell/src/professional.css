@@ -1,0 +1,121 @@
+.pro {
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--ui-bg, #f8f9fb);
+  color: var(--ui-fg, #212328);
+  font-size: 13px;
+}
+.pro > header,
+.pro .section,
+.pro > [role="status"] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 7px 10px;
+  background: var(--ui-bg, #fff);
+  border-bottom: 1px solid var(--ui-border, #ddd);
+}
+.pro .spacer {
+  flex: 1;
+}
+.pro :is(header, .section, .form, [role="status"]) button {
+  border: 0;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+.pro
+  :is(header, .section, .form, [role="status"])
+  button:is(:hover, [aria-pressed="true"]),
+.pro .form button {
+  background: var(--hover, #edf1f7);
+}
+.pro button.primary {
+  background: var(--ui-primary, #375be5);
+  color: white;
+}
+.pro button:disabled {
+  opacity: 0.52;
+}
+.pro .space {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  position: relative;
+}
+.pro main.cdx-center-scroll,
+.pro aside {
+  overflow: auto;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+}
+.pro aside {
+  background: var(--ui-bg, #fff);
+  border-left: 1px solid var(--ui-border, #ddd);
+}
+.pro aside.side {
+  flex: 0 0 clamp(310px, 35%, 440px);
+}
+.pro .form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+}
+.pro .form :is(input:not([type="checkbox"]), textarea, select) {
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--ui-border, #ddd);
+  padding: 9px;
+  border-radius: 7px;
+  min-width: 0;
+}
+.pro .form :is(pre, textarea) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 13px/1.6 monospace;
+}
+.pro .results {
+  overflow: auto;
+}
+.pro table :is(th, td) {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--ui-border, #ddd);
+  text-align: left;
+}
+@media (max-width: 720px) {
+  .pro aside.side {
+    position: absolute;
+    inset: 0;
+    z-index: 8;
+  }
+}
+
+.pro .hs-resources .hs-view {
+  width: 100%;
+  padding: 8px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pro .hs-resources .hs-view small {
+  display: block;
+  color: var(--muted);
+}
+.pro > header {
+  row-gap: 4px;
+  column-gap: 2px;
+  font-size: 13px;
+}
+.pro > header button[aria-pressed="true"] {
+  color: var(--ui-primary);
+  font-weight: 600;
+}
+.pro .section > b {
+  font-size: 14px;
+}

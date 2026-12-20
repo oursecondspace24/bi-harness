@@ -104,6 +104,7 @@ def build(archive, work):
     run(NPM, "ci", "--prefer-offline", "--no-audit", "--no-fund", cwd=shell)
     run(NPM, "run", "design:check", cwd=shell)
     run(NPM, "run", "build:export", cwd=shell)
+    run(NPM, "run", "build:professional", cwd=shell)
     run(
         "cargo",
         "build",

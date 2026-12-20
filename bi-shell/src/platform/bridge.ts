@@ -69,7 +69,18 @@ export async function initPlatformConnection(): Promise<BackendConnection> {
   return _initPromise;
 }
 
+export interface EmbeddedStudio {
+  fetch(path: string, init?: RequestInit): Promise<Response>;
+  changes(after: number): Pick<EventSource, 'onmessage' | 'close'>;
+  send(action: string, value?: unknown): void;
+}
+export let embedded: EmbeddedStudio | undefined;
+export function installStudio(adapter: EmbeddedStudio) {
+  embedded = adapter;
+}
+
 export function apiUrl(path: string): string {
+  if (embedded && path.startsWith('data:image/')) return path;
   const normalized = path.startsWith('/') ? path : `/${path}`;
   const full = `${_conn.baseUrl}${normalized}`;
   if (!_conn.token) return full;
@@ -78,6 +89,7 @@ export function apiUrl(path: string): string {
 }
 
 export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  if (embedded) return embedded.fetch(path, init);
   if (isTauriRuntime() && !_initialized) {
     await initPlatformConnection();
   }

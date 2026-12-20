@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --port 5173",
     "build:studio": "npm run design:check && tsc --noEmit && vite build",
+    "build:professional": "tsc --noEmit && vite build --config vite.professional.config.ts",
     "build:export": "vite build --config vite.export.config.ts && node scripts/build-export.mjs",
     "build": "npm run build:studio && npm run build:export",
     "test": "vitest run",

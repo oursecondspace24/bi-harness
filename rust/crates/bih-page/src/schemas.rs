@@ -127,6 +127,9 @@ pub fn get_block_schema(block_type: &str) -> HarnessResult<Value> {
     }
     Ok(json!({
         "type": block_type,
+        // Keep the CLI and Studio schema contracts in sync.
+        "minimal_example": example,
+        "json_schema": {"type":"object", "properties":props},
         "example": example,
         "schema": {
             "type": "object",

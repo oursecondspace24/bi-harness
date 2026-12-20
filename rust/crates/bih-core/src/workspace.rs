@@ -576,6 +576,8 @@ pub struct Workspace {
     pub prompts_dir: PathBuf,
     pub active_project_file: PathBuf,
     pub server_meta_file: PathBuf,
+    /// Restrict external document sources when embedded in a Platform workspace.
+    pub source_root: Option<PathBuf>,
     folder_registry: Arc<RwLock<HashMap<String, PathBuf>>>,
 }
 
@@ -616,6 +618,7 @@ impl Workspace {
             prompts_dir,
             active_project_file,
             server_meta_file,
+            source_root: None,
             folder_registry: Arc::new(RwLock::new(HashMap::new())),
         }
     }

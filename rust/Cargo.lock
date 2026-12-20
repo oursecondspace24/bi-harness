@@ -522,6 +522,7 @@ name = "bih-server"
 version = "0.2.10"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bih-agent",
  "bih-core",
  "bih-db",

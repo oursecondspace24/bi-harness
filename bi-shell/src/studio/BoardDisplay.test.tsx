@@ -5,7 +5,7 @@ import { apiFetch } from '../platform/bridge';
 import { BoardDisplay } from './BoardDisplay';
 import { useCanvas } from './canvasStore';
 
-vi.mock('../platform/bridge', () => ({ apiFetch: vi.fn(), apiUrl: (url: string) => url }));
+vi.mock('../platform/bridge', () => ({ embedded: undefined, apiFetch: vi.fn(), apiUrl: (url: string) => url }));
 const http = vi.mocked(apiFetch);
 const did = 'a'.repeat(32);
 const snapshot = {
