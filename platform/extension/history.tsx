@@ -4,6 +4,8 @@ import type { Props } from "@prism-rover/extension-api";
 
 type Page = {
   total: number;
+  revision: string;
+  completed: boolean;
   messages: { role: string; text: string; truncated: boolean }[];
 };
 export function StudioHistory({ api }: Props) {
@@ -26,6 +28,51 @@ export function StudioHistory({ api }: Props) {
       choose(id);
       move(start);
       load(result);
+    } catch (e) {
+      api.notify(String(e), true);
+    } finally {
+      block(false);
+    }
+  }
+  // Keep the imported transcript local until a new message is sent.
+  async function continueSession() {
+    if (!page || !api.importConversation) return;
+    block(true);
+    try {
+      if (page.total > 256)
+        throw Error("超过 256 条消息，请改为引用需要的片段。");
+      const items: Page["messages"] = [];
+      while (items.length < page.total) {
+        const batch = await api.call<Page>("bi.history", {
+          session,
+          offset: items.length,
+        });
+        if (
+          !batch.completed ||
+          batch.revision !== page.revision ||
+          batch.total !== page.total ||
+          !batch.messages.length
+        )
+          throw Error("旧会话已变化，请重新打开核对。");
+        items.push(...batch.messages);
+      }
+      if (items.some((m) => m.truncated))
+        throw Error("有消息过长，请改用选段引用。");
+      const messages: { role: "user" | "assistant"; text: string }[] = [];
+      for (const m of items) {
+        if (m.role !== "user" && m.role !== "assistant")
+          throw Error("不支持的会话记录。");
+        if (m.text.trim()) messages.push({ role: m.role, text: m.text });
+      }
+      if (messages[0]?.role !== "user" || messages.at(-1)?.role !== "assistant")
+        throw Error("请等待原会话完成，或选取片段引用。");
+      if (
+        new TextEncoder().encode(messages.map((m) => m.text).join("")).length >
+        512 * 1024
+      )
+        throw Error("会话超过 512 KiB，请改为引用需要的片段。");
+      await api.importConversation("Studio · " + session, messages);
+      api.notify("已创建会话，发送下一条消息时将使用近期对话作为上下文。");
     } catch (e) {
       api.notify(String(e), true);
     } finally {
@@ -56,6 +103,27 @@ export function StudioHistory({ api }: Props) {
               <option key={id}>{id}</option>
             ))}
           </Select>
+          {page && api.importConversation && (
+            <details>
+              <summary>导入并继续对话</summary>
+              <p>
+                复制全部 {page.total}{" "}
+                条对话到新会话，保留原记录。发送后近期内容会提供给模型。不会沿用旧授权、执行命令或接管旧任务。
+              </p>
+              {!page.completed && (
+                <p>会话尚未正常结束，请等待任务完成，或选取片段引用。</p>
+              )}
+              <Button
+                disabled={
+                  busy || !api.threadId || !page.total || !page.completed
+                }
+                onClick={() => void continueSession()}
+              >
+                创建独立会话
+              </Button>
+              {!api.threadId && <p>请先选择接收对话的 BI 助手会话。</p>}
+            </details>
+          )}
           {page?.messages.map((m, i) => (
             <section key={offset + i}>
               <b>{m.role === "assistant" ? "助手" : "用户"}</b>

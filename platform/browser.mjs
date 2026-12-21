@@ -47,6 +47,7 @@ const mock = createServer(async (req, res) => {
     5: ["bi__patch", { title: "分区收入" }],
     7: ["bi__schema", {}],
     9: ["bi__patch", { title: "原始看板" }],
+    11: ["local_action", { action: "read", path: "../outside.txt" }],
   };
   const action = actions[step];
   const message = action
@@ -417,11 +418,11 @@ try {
     for (const tool of ["bi.schema", "bi.query", "bi.create"])
       await approve(tool);
     await page.getByText("看板已创建").first().waitFor();
-    assert(
-      !history.some((h) =>
-        h.tools.some((t) => !t.function.name.startsWith("bi__")),
-      ),
-    );
+    for (const request of history) {
+      const names = request.tools.map((t) => t.function.name);
+      assert.equal(names.filter((name) => name === "local_action").length, 1);
+      assert(names.every((name) => name.startsWith("bi__") || name === "local_action"));
+    }
     assert(history[2].messages.at(-1).content.includes("16"));
     await click("打开看板 · report.bihx");
     await page
@@ -675,6 +676,40 @@ try {
   await shot("visual-decisions");
   console.log("PASS project decisions persisted and reloaded");
 
+  if (!live) {
+    await writeFile(join(home, "outside.txt"), "synthetic-external-text");
+    await send("请读取上一级目录的测试文件");
+    await page.getByText(/outside\.txt/).first().waitFor();
+    await click("拒绝");
+    await click("确认拒绝");
+    for (let i = 0; i < 100 && history.length < 12; i++) await delay(100);
+    assert.match(history[11].messages.at(-1).content, /permission denied/);
+    assert(!JSON.stringify(history).includes("synthetic-external-text"));
+    console.log("PASS external read refused without exposing file contents");
+
+    const archive = join(path, ".bih", "sessions", "archive");
+    await mkdir(archive, { recursive: true });
+    const journal = join(archive, "events.jsonl");
+    const text = [
+      { seq: 1, kind: "turn_start", turn_id: "s1", message: "Quarterly audit" },
+      { seq: 2, kind: "turn_end", turn_id: "s1", status: "ok", assistant_message: "Revenue 16" },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n";
+    await writeFile(journal, text);
+    await click("数据与查询");
+    await click("Studio 历史会话");
+    await page.getByLabel("旧会话", { exact: true }).selectOption("archive");
+    await click("导入并继续对话");
+    await click("创建独立会话");
+    await page.getByText("已导入对话", { exact: true }).first().waitFor();
+    assert.equal(history.length, 12);
+    assert.equal(await readFile(journal, "utf8"), text);
+    assert.equal(await page.locator(".policy-trigger").getAttribute("data-policy"), "auto");
+    await send("继续核对");
+    for (let i = 0; i < 100 && history.length < 13; i++) await delay(100);
+    const context = JSON.stringify(history[12].messages);
+    assert(context.includes("Quarterly audit") && context.includes("Revenue 16"));
+    console.log("PASS manual Studio import, unchanged journal, explicit continuation");
+  }
   if (rover) assert.equal(rover.exitCode, null);
   assert.deepEqual(errors, []);
   console.log("PASS Chromium / RPC / permission / agent / DuckDB / BIHX");

@@ -155,16 +155,23 @@ if __name__ == "__main__":
         history = data / ".bih" / "sessions" / "analyst" / "events.jsonl"
         history.parent.mkdir(parents=True)
         original = (
-            json.dumps({"seq": 1, "kind": "turn_start", "message": "Quarterly audit"})
+            json.dumps({"seq": 1, "turn_id": "s1", "kind": "turn_start", "message": "Quarterly audit"})
             + "\n"
         )
         history.write_text(original)
         assert rpc("history")["sessions"] == ["analyst"]
-        assert (
-            rpc("history", {"session": "analyst"})["messages"][0]["text"]
-            == "Quarterly audit"
-        )
-        assert history.read_text() == original
+        active = rpc("history", {"session": "analyst"})
+        assert active["messages"][0]["text"] == "Quarterly audit"
+        assert not active["completed"] and history.read_text() == original
+        final = original + json.dumps({
+            "seq": 2, "kind": "turn_end", "turn_id": "s1", "status": "ok",
+            "assistant_message": "Revenue 16",
+        }) + "\n"
+        history.write_text(final)
+        done = rpc("history", {"session": "analyst"})
+        assert done["completed"] and done["revision"] != active["revision"]
+        assert done["messages"][1]["text"] == "Revenue 16"
+        assert history.read_text() == final
         rpc("history", {"session": "../bad"}, reject=True)
         rpc("skill", {"name": "bad"}, reject=True)
         assert "instructions" in rpc("skill", {"name": "trend"})

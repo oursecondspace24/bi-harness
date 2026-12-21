@@ -596,7 +596,12 @@ pub(super) fn history(s: &Session, args: &Value) -> Result<Value> {
     if let Ok(src) = file(id) {
         copy(src, p.root.join("sessions").join(id).join("events.jsonl"))?
     }
-    let items=bih_agent::Journal::new(p,id).history().into_iter().filter_map(|v|{
+    let history=bih_agent::Journal::new(p,id).history();
+    let completed = history.last().is_some_and(|v| v["role"]=="assistant" &&
+        v["status"].as_str().unwrap_or("ok")=="ok" &&
+        v["content"].as_str().is_some_and(|text| !text.trim().is_empty()));
+    let revision=changes::metadata_revision(Some(&json!({"dialogue": history})))?;
+    let items=history.into_iter().filter_map(|v|{
         let role=v["role"].as_str()?;
         if !matches!(role,"user"|"assistant"){return None}
         let text=v["content"].as_str()?;
@@ -605,6 +610,6 @@ pub(super) fn history(s: &Session, args: &Value) -> Result<Value> {
     }).collect::<Vec<_>>();
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
     Ok(
-        json!({"total":items.len(),"messages":items.iter().skip(offset).take(20).collect::<Vec<_>>()}),
+        json!({"completed":completed,"revision":revision,"total":items.len(),"messages":items.iter().skip(offset).take(20).collect::<Vec<_>>()}),
     )
 }

@@ -201,6 +201,7 @@ def profile():
                 "id": "bi." + key,
                 "name": label,
                 "instructions": prompt,
+                "localActions": key == "analyst",
                 "skills": [str(root / "workbench-skill.md")],
                 "contexts": ["bi.selection"],
                 "tools": [
@@ -213,7 +214,7 @@ def profile():
     return {
         "productId": "bi-harness-workbench",
         "name": "BI Harness",
-        "version": "0.5.0",
+        "version": "0.6.0",
         "identifier": "com.oursecondspace.bihworkbench",
         "description": "Local data analysis and interactive dashboards",
         "category": "Business",
@@ -221,7 +222,7 @@ def profile():
         "defaultWorkspace": "bi.data",
         "workspaceKinds": ["bi.data"],
         "defaultAgent": "bi.analyst",
-        "platform": "1.2.0",
+        "platform": "1.3.0",
         "viewAssets": {
             "business": {
                 "professional.html": str(
