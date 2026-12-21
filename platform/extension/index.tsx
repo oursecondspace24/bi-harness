@@ -673,8 +673,8 @@ export default {
   manifest: {
     id: "bi",
     name: "BI Harness",
-    version: "1.3.0",
-    engines: { rover: "^1.3.0" },
+    version: "1.4.0",
+    engines: { rover: "^1.4.0" },
     prompts: Object.entries({
       breakdown: "维度拆解",
       dashboard: "设计看板",

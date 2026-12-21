@@ -1,4 +1,4 @@
-# BI Harness 工作台预览版 0.6.0
+# BI Harness 工作台预览版 0.7.0
 
 这个独立桌面入口用 PrismRover Platform 管理模型、对话、排队、权限、文件、桌面窗口与后台主机。BI 仓库维护产品清单、助手技能、数据工具和看板引擎。原 Studio 0.2.10 的项目、模型密钥和历史会话均保留。预览版采用独立的安装标识 com.oursecondspace.bihworkbench。两个版本不会同步配置或自动迁移数据。
 
@@ -8,7 +8,23 @@ PrismRover 和 BI Harness 共用核心代码，分别打包、运行和升级。
 
 打开本地数据目录，点击「数据与查询」或按 Ctrl/Cmd + Shift + D。选择工作表和目标表名，导入为当前工作区的私有快照。导入不会修改源文件，重名表会被拒绝。查询结果按 40 行分页。打开已有 BIHX 和手工执行只读 SQL 无需模型。
 
-在预览版设置里配置支持工具调用的 API 模型，选择数据分析师或数据质量审计师。分析师可建模和编辑看板，审计师仅能读取。示例数据可以放在 orders.csv 中。
+在「设置 → 助手」查看本机可执行程序。使用 Codex 时先在官方 CLI 登录，然后在输入框右侧选择 OpenAI Codex 和模型。无需另填 API Key。也可以在设置里单独配置支持工具调用的 API 模型。左侧角色菜单可切换数据分析师和数据质量审计师。切换角色会保留助手和模型并恢复自动审批。审计师无法使用写入、本机命令或完全访问模式。存在未发送的排队消息时，先处理队列再切换。
+
+### 助手与工具
+
+| 选择 | 工作台如何提供工具 | 使用条件 |
+| --- | --- | --- |
+| OpenAI Codex | 官方 app-server 隔离线程及动态工具 | 需要支持 isolatedDynamicTools 的版本。初始化未确认隔离时停止。 |
+| 原生 API | 由工作台执行工具循环 | 在本产品内配置支持工具调用的模型。 |
+| Claude Code | 以非交互模式启动，关闭内置工具并注入当前会话的 MCP | 需要 CLI 已登录并支持对应参数。 |
+| Pi | 加载当前角色的临时扩展 | 需要已配置的模型及支持禁用默认工具的 CLI。 |
+| OpenCode、自定义 ACP | 会话 MCP，另有助手自身的原生能力 | 只供可写角色显式开启完全访问后使用。第三方程序可自行执行命令或联网，请只选可信程序。 |
+
+工作台使用官方 CLI 自身的登录状态。两个产品没有共享后台、密钥存储、授权或跨产品配对。同一系统用户启动的同一官方 CLI 可能使用相同的外部账号。没有验证工具隔离的 agy 和通用终端助手不可用于 BI 角色。临时会话不提供原生终端。重启后从工作台最近对话恢复，上下文长度受限。长期只读授权仅限同一会话、角色、助手和服务版本。
+
+### 订单示例
+
+示例数据可以放在 orders.csv 中。
 
 ```csv
 region,amount
@@ -67,11 +83,11 @@ python3 platform/build.py --work-dir /tmp/bih-preview
 
 --work-dir 指向尚不存在的目录，可省略以使用临时工作区。也可用 --archive 指定符合 platform.lock.json 摘要的 SDK。构建脚本用 npm ci 重建 bi-shell 依赖，请避免同时启动依赖这些文件的构建。首次从固定提交生成归档后缓存到用户缓存目录。若要升级，先验证新的平台提交和 SDK 摘要，再一起更新锁文件。回退时还原锁文件和对应版本的安装包。不得关闭摘要检查。
 
-脚本从 bi-shell 生成离线导出资源，用 workbench 功能构建 bih-server 包的独立入口 bih-workbench。主机按需通过私有 stdio 调用该服务，服务自身不启动 HTTP 监听、代理模型或接管会话。产品关闭 Git、终端、远程、CLI Agent 和桌面自动化。工作空间中的配置不能更换服务。Linux 打包后再次检查 deb 与 AppImage 内部的服务摘要，再输出到 releases。
+脚本从 bi-shell 生成离线导出资源，用 workbench 功能构建 bih-server 包的独立入口 bih-workbench。主机按需通过私有 stdio 调用该服务，服务自身不启动 HTTP 监听、代理模型或接管会话。产品关闭 Git、终端、远程和桌面自动化。工作空间中的配置不能更换服务。Linux 打包后再次检查 deb 与 AppImage 内部的服务摘要，再输出到 releases。
 
 ## 回归
 
-[查看 0.6.0 功能审查、验收记录与验证范围](ACCEPTANCE.md)
+[查看 0.7.0 功能审查、验收记录与验证范围](ACCEPTANCE.md)
 
 从平台构建保留的目录运行。浏览器测试在临时用户目录运行，需将 PLAYWRIGHT_PATH 设为已经安装 Chromium 的 Playwright 模块路径。可额外传入 PrismRover 的 proverd 路径以同时验证两个主机。完整格式测试需要 openpyxl 和 duckdb。
 
@@ -91,6 +107,8 @@ OLLAMA_HOST=127.0.0.1:18376 OLLAMA_CONTEXT_LENGTH=16384 ollama serve
 # 在测试终端执行
 OLLAMA_HOST=127.0.0.1:18376 ollama pull qwen3:4b-instruct
 BI_LIVE_MODEL=1 node platform/browser.mjs "$sdk" "$bin/bi-harness-workbench-host"
+# 官方 Codex 已登录时，可另用实际模型验收。测试会消耗账号额度。
+BI_LIVE_MODEL=codex BI_CODEX_MODEL=gpt-6-luna node platform/browser.mjs "$sdk" "$bin/bi-harness-workbench-host"
 ```
 
-平台以 1.3.0 的源码提交和摘要锁定。私有编辑器单独编译为 HTML，通过受限消息通道连接 Rust 服务，展示窗口只能请求查看和查询。构建时校验编辑器资源，运行时由主机和服务核对来源路径、工具权限与版本条件。预览版未开启自动分发或跨设备访问。不要同时用两个产品写入同一文件。
+平台以 1.4.0 的源码提交和摘要锁定。私有编辑器单独编译为 HTML，通过受限消息通道连接 Rust 服务，展示窗口只能请求查看和查询。构建时校验编辑器资源，运行时由主机和服务核对来源路径、工具权限与版本条件。预览版未开启自动分发或跨设备访问。不要同时用两个产品写入同一文件。

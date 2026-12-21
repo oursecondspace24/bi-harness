@@ -70,7 +70,8 @@ const mock = createServer(async (req, res) => {
     }),
   );
 });
-const live = process.env.BI_LIVE_MODEL === "1";
+const codex = process.env.BI_LIVE_MODEL === "codex";
+const live = codex || process.env.BI_LIVE_MODEL === "1";
 if (!live) {
   mock.listen(0, "127.0.0.1");
   await once(mock, "listening");
@@ -80,6 +81,7 @@ const startHost = (host) =>
     cwd: home,
     env: {
       HOME: home,
+      ...(codex ? { CODEX_HOME: process.env.CODEX_HOME || join(process.env.HOME, ".codex") } : {}),
       PATH: process.env.PATH,
       XDG_DATA_HOME: join(home, "data"),
       XDG_CONFIG_HOME: join(home, "config"),
@@ -158,14 +160,16 @@ try {
     "pty.create",
     "git.status",
     "engine.setRemote",
-    "agent.saveProvider",
+
   ])
     await assert.rejects(
       rpc(method, { worktreeId }),
       /method|unknown|not found/i,
     );
-  await assert.rejects(rpc("thread.create", { provider: "codex", worktreeId }));
-  const { profile } = await rpc("provider.upsertProfile", {
+  await assert.rejects(rpc("thread.create", { provider: "codex", roleId:"unknown", worktreeId }));
+  await assert.rejects(rpc("thread.create", { provider: "codex", roleId:"bi.audit", policy:"turbo", worktreeId }));
+  await assert.rejects(rpc("thread.create", { provider: "agy", worktreeId }));
+  const { profile } = codex ? { profile: {model: process.env.BI_CODEX_MODEL || "gpt-6-luna"} } : await rpc("provider.upsertProfile", {
     protocol: "openai_compat",
     name: live ? "Local live" : "Fixture",
     baseUrl: live
@@ -176,7 +180,7 @@ try {
   });
   const { thread } = await rpc("thread.create", {
     title: "经营分析",
-    provider: "bi.analyst",
+    provider: codex ? "codex" : "api", roleId: "bi.analyst",
     worktreeId,
     profileId: profile.id,
     model: profile.model,
@@ -274,6 +278,23 @@ try {
   );
   const click = (text) => page.getByText(text, { exact: true }).first().click();
   await click("经营分析");
+  const rolePicker=page.locator(".role-trigger");
+  await rolePicker.click();
+  await shot("roles");
+  await click("数据质量审计师");
+  await page.locator(".role-trigger[title=数据质量审计师]").waitFor();
+  assert.equal(await page.locator(".policy-trigger").count(),0);
+  assert.equal((await rpc("thread.get",{threadId:thread.id})).thread.roleId,"bi.audit");
+  await assert.rejects(access("bi.create","remember"));
+  await rolePicker.click();
+  await click("数据分析师");
+  await page.locator(".role-trigger[title=数据分析师]").waitFor();
+  const switched=(await rpc("thread.get",{threadId:thread.id})).thread;
+  assert.equal(switched.roleId,"bi.analyst");
+  assert.equal(switched.provider,thread.provider);
+  assert.equal(switched.model,thread.model);
+  console.log("PASS role switch preserves agent and model, auditor has no write policy");
+
   await click("数据与查询");
   await page.getByLabel("选择数据文件").selectOption("orders.csv");
   await page.getByLabel("目标表名").fill("orders");
@@ -354,6 +375,7 @@ try {
         !["idle", "error"].includes(state.thread.status)
       )
         continue;
+      if (state.thread.status === "error") console.error(state.events.slice(-3).map(e=>[e.kind,e.payload.message?.slice(0,350)]));
       assert.equal(state.thread.status, "idle");
       const events = state.events.slice(before.events.length);
       const response = events.findLast(
@@ -441,6 +463,10 @@ try {
     await click("保存");
     await page.getByText("已保存 BIHX").first().waitFor();
     await shot("real-model");
+    if (codex) {
+      await turn('只调用一次 bi__skill，参数 {"name":"trend"}，用一句话概括该技能的用途。', ["bi.skill"]);
+      console.log("PASS live BI skill retrieval");
+    }
     console.log("PASS real model", profile.model);
   } else {
     await send("按地区汇总订单销售额并创建看板");
@@ -607,7 +633,7 @@ try {
   await click("数据与查询");
   await click("新建看板");
   await page.getByLabel("看板名称").fill("fresh");
-  await click("创建看板");
+  await page.locator(".bi-page").getByRole("button", {name:"创建看板",exact:true}).click();
   await page.getByText("fresh.bihx", { exact: true }).first().waitFor();
   await f
     .getByRole("button", { name: "数据建模", exact: true })
@@ -791,7 +817,7 @@ try {
   if (live) {
     const { thread: audit } = await rpc("thread.create", {
       title: "独立复核",
-      provider: "bi.audit",
+      provider: codex ? "codex" : "api", roleId: "bi.audit",
       worktreeId,
       profileId: profile.id,
       model: profile.model,
