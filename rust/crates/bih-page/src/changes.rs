@@ -439,7 +439,12 @@ pub fn log_page(
                 .iter()
                 .all(|k| DISPLAY_FIELDS.contains(&k.as_str()));
 
-        if old.is_some() && !diff_keys.is_empty() && (all_display || anchor_change) {
+        // Settings participate in undo as a unit. Unlike a title or a theme,
+        // they require reloading filter defaults, widget queries and the tree.
+        let settings = diff_keys.iter().all(|k| DISPLAY_FIELDS.contains(&k.as_str()) ||
+            matches!(k.as_str(), "metric_tree" | "global_filters" | "section_controls" |
+              "nav_groups" | "section_meta" | "header_links" | "nav_links" | "insights"));
+        if old.is_some() && !diff_keys.is_empty() && settings {
             let mut old_fields = Map::new();
             let mut new_fields = Map::new();
             for k in &diff_keys {
@@ -465,10 +470,11 @@ pub fn log_page(
                     &con,
                     &gid,
                     wid,
-                    &json!({"display": old_fields}),
-                    &json!({"display": new_fields}),
+                    &json!({"display": old_fields,"absent":diff_keys.iter().filter(|k|old_val.get(*k).is_none()).collect::<Vec<_>>()}),
+                    &json!({"display": new_fields,"absent":diff_keys.iter().filter(|k|new.get(*k).is_none()).collect::<Vec<_>>()}),
                 )?;
             }
+            if all_display || anchor_change {
             record_event(
                 &con,
                 &json!({
@@ -477,6 +483,9 @@ pub fn log_page(
                     "metadata_revision": metadata_revision(Some(new))?,
                 }),
             )?;
+            } else {
+                record_event(&con, &json!({"kind":"page"}))?;
+            }
         } else {
             record_event(&con, &json!({"kind": "page"}))?;
         }
@@ -648,7 +657,11 @@ pub fn replay(pm: &mut PageManager, redo: bool, group: Option<&str>) -> HarnessR
                 desired.get("display").and_then(Value::as_object),
             ) {
                 for (k, v) in des_disp {
-                    pobj.insert(k.clone(), v.clone());
+                    if desired["absent"].as_array().is_some_and(|keys| keys.iter().any(|s| s == k)) {
+                        pobj.remove(k);
+                    } else {
+                        pobj.insert(k.clone(), v.clone());
+                    }
                 }
             }
             continue;

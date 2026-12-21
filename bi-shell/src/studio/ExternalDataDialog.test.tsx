@@ -5,7 +5,7 @@ import { apiFetch, confirmAction } from '../platform/bridge';
 import { ExternalDataDialog } from './ExternalDataDialog';
 import { BoardDialog } from './Harness';
 
-vi.mock('../platform/bridge', () => ({ apiFetch: vi.fn(), confirmAction: vi.fn(), isTauriRuntime: () => false }));
+vi.mock('../platform/bridge', () => ({ embedded: false, apiFetch: vi.fn(), confirmAction: vi.fn(), isTauriRuntime: () => false }));
 const http = vi.mocked(apiFetch);
 const ok = (data: unknown) => new Response(JSON.stringify(data));
 const board = {

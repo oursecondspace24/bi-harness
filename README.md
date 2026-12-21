@@ -1,6 +1,6 @@
 # BI Harness
 
-[工作台预览版 0.4.0](platform/README.md) 使用锁定版本的 PrismRover Platform，提供分析与审计助手、DuckDB 建模、BIHX 专业编辑、独立展示和 HTML 导出。构建命令为 `python3 platform/build.py`。与原 Studio 独立安装，保留现有项目与配置。
+[工作台预览版 0.5.0](platform/README.md) 使用锁定版本的 PrismRover Platform，提供分析与审计助手、DuckDB 建模、BIHX 专业编辑、可视化筛选与指标树、独立展示和 HTML 导出。构建命令为 `python3 platform/build.py`。与原 Studio 独立安装，保留现有项目与配置。
 
 ## BI Harness Studio 0.2.10
 

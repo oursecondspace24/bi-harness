@@ -1,3 +1,7 @@
+import { BoardSettings } from "./studio/BoardSettings";
+import { LibraryEditor, Decisions } from "./studio/LibraryEditor";
+import { setFormDirty } from "./platform/port";
+import { confirmInApp } from "./components/confirm";
 import { useState, useEffect, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import { initializeAppearance } from "./components/appearance";
@@ -60,6 +64,7 @@ const sections = [
   "SQL",
   "探查",
   "记忆",
+  "口径",
   "组件库",
   "设置",
   "导出",
@@ -78,6 +83,116 @@ const skills = {
   trend: "趋势分析",
   "saas-revenue-audit": "SaaS 收入审计",
 };
+type DecisionRecord = {
+  decisions: Record<string, unknown>;
+  note: string;
+  approved_at: string;
+};
+function ProjectDecisions({ mark }: { mark: (v: boolean) => void }) {
+  const [record, load] = useState<DecisionRecord | null>();
+  const [decisions, decide] = useState<Record<string, unknown>>({});
+  const [note, annotate] = useState("");
+  const [message, say] = useState("");
+  const [busy, block] = useState(false);
+  function adopt(current: DecisionRecord | null) {
+    load(current);
+    decide(current?.decisions || {});
+    annotate(current?.note || "");
+    mark(false);
+  }
+  useEffect(() => {
+    let alive = true;
+    void call("decisions")
+      .then(({ data }) => {
+        if (alive) adopt(data.record);
+      })
+      .catch((e) => {
+        if (alive) say(String(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  async function save() {
+    if (
+      !(await confirmInApp(
+        "确认项目口径并进入分析阶段？此操作同步到项目记忆，影响当前项目的所有看板。",
+      ))
+    )
+      return;
+    block(true);
+    try {
+      const { data } = await call("decisions", "POST", {
+        previous: record,
+        confirmed: true,
+        decisions,
+        note,
+      });
+      adopt(data.record);
+      say(data.synced ? "已确认项目口径" : "口径已保存，项目记忆同步失败");
+    } catch (e) {
+      say(String(e));
+    } finally {
+      block(false);
+    }
+  }
+  return (
+    <div className="form vf">
+      <div className="vf-line">
+        <strong>项目口径</strong>
+        <small>
+          {record
+            ? "上次确认 · " + new Date(record.approved_at).toLocaleString()
+            : record === null
+              ? "暂未确认"
+              : "正在读取"}
+        </small>
+      </div>
+      <span>适用于当前项目的所有看板，单独保存。</span>
+      {record !== undefined && (
+        <fieldset className="vf" disabled={busy}>
+          <Decisions
+            value={decisions}
+            set={(v) => {
+              decide(v);
+              say("");
+              mark(true);
+            }}
+          />
+          <label className="vf-cell">
+            决策备注
+            <textarea
+              rows={3}
+              placeholder="记录口径依据或需要注意的例外情况"
+              aria-label="决策备注"
+              value={note}
+              onChange={(e) => {
+                annotate(e.target.value);
+                say("");
+                mark(true);
+              }}
+            />
+          </label>
+          <div className="vf-line">
+            <span />
+            <button
+              onClick={() => {
+                adopt(record);
+                say("");
+              }}
+            >
+              重置
+            </button>
+            <button className="primary" onClick={save}>
+              确认并进入分析阶段
+            </button>
+          </div>
+        </fieldset>
+      )}
+      {message && <div role="status">{message}</div>}
+    </div>
+  );
+}
 function Editor() {
   const [snap, set] = useState<Snapshot>(),
     [project, show] = useState<Project>(),
@@ -90,14 +205,9 @@ function Editor() {
   const [filename, name] = useState("report.html"),
     [mode, select] = useState("snapshot"),
     [lineage, include] = useState(false);
-  const [field, selectField] = useState("global_filters"),
-    [draft, type] = useState(""),
-    [copy, saveAs] = useState("");
-  const [kind, library] = useState("theme"),
-    [catalogSpec, specify] = useState("");
-  const [file, pick] = useState(""),
-    [decisions, decide] = useState("{}"),
-    [unlock, gate] = useState(false);
+  const [copy, saveAs] = useState("");
+  const [file, pick] = useState("");
+  const [files, listFiles] = useState<string[]>([]);
   const [tables, change] = useState<
     {
       source_id: string;
@@ -161,44 +271,23 @@ function Editor() {
     });
     send("compose", "");
   };
-  function configure(key: string) {
-    selectField(key);
-    const value =
-      key === "metric_tree"
-        ? snap?.metric_tree
-        : key === "meta"
-          ? Object.fromEntries(
-              [
-                "title",
-                "subtitle",
-                "data_range",
-                "org_badge",
-                "caliber_note",
-                "section_meta",
-                "nav_groups",
-              ].map((k) => [k, (page as any)?.[k]]),
-            )
-          : (page as any)?.[key];
-    type(
-      JSON.stringify(value ?? (key === "global_filters" ? [] : {}), null, 2),
-    );
-  }
-  const visit = (next: Section) => {
+  const visit = async (next: Section) => {
+    if (next === panel || busy) return;
     if (
-      panel === "记忆" &&
-      dirty &&
-      next !== panel &&
-      !confirm("放弃尚未保存的记忆草稿？")
+      document.querySelector("[data-vf-pending=true]") &&
+      !(await confirmInApp("放弃尚未应用的属性？"))
     )
       return;
+    if (dirty && !(await confirmInApp("放弃尚未应用的编辑？"))) return;
     mark(false);
     choose(next);
     say("");
-    if (next === "设置") configure(field);
+
     if (next === "记忆" || next === "探查" || next === "导入")
       void run(async () => {
         await loadProject();
         if (next === "记忆") await review();
+        if (next === "导入") listFiles((await call("data-files")).data);
       });
   };
   async function review() {
@@ -249,12 +338,22 @@ function Editor() {
         filters,
       });
   }, [documentId, filters, target, targetSubcard, selected]);
+  useEffect(() => {
+    setFormDirty(dirty);
+    return () => setFormDirty(false);
+  }, [dirty]);
   const onDirty = useCallback((_: string, value: boolean) => mark(value), []);
   const custom = Object.fromEntries(
     (snap?.catalog.components || []).map((c) => [c.id, c]),
   );
   const full =
-    panel === "记忆" || panel === "探查" || panel === "SQL" || panel === "导入";
+    panel === "记忆" ||
+    panel === "探查" ||
+    panel === "SQL" ||
+    panel === "导入" ||
+    panel === "设置" ||
+    panel === "口径" ||
+    panel === "组件库";
   return (
     <div className="cdx-app-root hs-shell pro">
       {!focus && (
@@ -269,15 +368,31 @@ function Editor() {
             </button>
           ))}
           <span className="spacer" />
-          {history.undo && <button onClick={() => void restore()}>撤销</button>}
-          {history.redo && (
-            <button onClick={() => void restore(true)}>重做</button>
+          {history.undo && (
+            <button disabled={dirty} onClick={() => void restore()}>
+              撤销
+            </button>
           )}
-          <button onClick={refresh}>刷新</button>
+          {history.redo && (
+            <button disabled={dirty} onClick={() => void restore(true)}>
+              重做
+            </button>
+          )}
+          <button disabled={dirty || busy} onClick={refresh}>
+            刷新
+          </button>
+          {panel === "看板" && (
+            <button
+              onClick={() => setCanvas({ focus: true })}
+              title="按 Esc 返回编辑"
+            >
+              原始看板
+            </button>
+          )}
           <button onClick={() => send("display")}>独立展示</button>
           <button
             className="primary"
-            disabled={busy || !page}
+            disabled={busy || !page || dirty}
             onClick={() => send("save")}
           >
             保存
@@ -286,7 +401,7 @@ function Editor() {
       )}
       {status && (
         <div role="status">
-          {status}
+          <span>{status}</span>
           <button onClick={() => say("")}>关闭</button>
         </div>
       )}
@@ -456,40 +571,21 @@ function Editor() {
               )}
               {panel === "组件库" && (
                 <>
-                  <details className="form">
-                    <summary>添加或更新项目资源</summary>
-                    <select
-                      aria-label="资源类型"
-                      value={kind}
-                      onChange={(e) => library(e.target.value)}
-                    >
-                      <option value="theme">主题</option>
-                      <option value="template">模板</option>
-                      <option value="module">模块</option>
-                      <option value="component">组件</option>
-                    </select>
-                    <textarea
-                      aria-label="资源定义"
-                      rows={7}
-                      value={catalogSpec}
-                      onChange={(e) => specify(e.target.value)}
-                      placeholder="输入包含 id 的 JSON，已有同名资源会更新"
-                    />
-                    <button
-                      disabled={busy || !catalogSpec}
-                      onClick={() =>
-                        void run(async () => {
-                          await act("library", {
-                            name: kind,
-                            spec: JSON.parse(catalogSpec),
-                          });
-                          say("已保存到项目库");
-                        })
+                  <LibraryEditor
+                    page={page}
+                    catalog={snap.catalog}
+                    busy={busy}
+                    dirty={mark}
+                    save={async (data) => {
+                      block(true);
+                      try {
+                        await act("library", data);
+                        say("已保存到项目库");
+                      } finally {
+                        block(false);
                       }
-                    >
-                      保存到项目库
-                    </button>
-                  </details>
+                    }}
+                  />
                   <CatalogSidePanel
                     projectId={pid}
                     documentId={documentId}
@@ -506,41 +602,40 @@ function Editor() {
               )}
               {panel === "设置" && (
                 <div className="form">
-                  <select
-                    aria-label="看板设置"
-                    value={field}
-                    onChange={(e) => configure(e.target.value)}
-                  >
-                    <option value="global_filters">全局筛选</option>
-                    <option value="section_controls">分区控件</option>
-                    <option value="metric_tree">指标树</option>
-                    <option value="meta">页面与导航</option>
-                  </select>
-                  <textarea
-                    aria-label="设置定义"
-                    rows={14}
-                    value={draft}
-                    onChange={(e) => type(e.target.value)}
-                  />
-                  <button
-                    className="primary"
-                    disabled={busy}
-                    onClick={() =>
-                      void run(async () => {
-                        await act("configure", { [field]: JSON.parse(draft) });
+                  <BoardSettings
+                    page={page}
+                    tree={snap.metric_tree}
+                    busy={busy}
+                    dirty={mark}
+                    fields={Array.from(
+                      new Set(
+                        snap.model.relations
+                          .flatMap((r: any) =>
+                            (r.columns || r.schema || []).map((c: any) =>
+                              typeof c === "string" ? c : c.name,
+                            ),
+                          )
+                          .filter(Boolean),
+                      ),
+                    )}
+                    legacy={async () => (await call("legacy-tree")).data}
+                    apply={async (data) => {
+                      block(true);
+                      try {
+                        await act("configure", data);
                         say("已更新草稿");
-                      })
-                    }
-                  >
-                    应用设置
-                  </button>
+                      } finally {
+                        block(false);
+                      }
+                    }}
+                  />
                   <input
                     placeholder="副本.bihx"
                     value={copy}
                     onChange={(e) => saveAs(e.target.value)}
                   />
                   <button
-                    disabled={!copy.endsWith(".bihx")}
+                    disabled={dirty || !copy.endsWith(".bihx")}
                     onClick={() => send("save", copy)}
                   >
                     另存为
@@ -595,11 +690,13 @@ function Editor() {
                   </button>
                 </div>
               )}
+              {panel === "口径" && <ProjectDecisions mark={mark} />}
               {panel === "导入" && (
                 <div className="form">
                   <div>
                     <input
                       aria-label="项目数据路径"
+                      list="project-files"
                       placeholder="项目内文件，如 sales.csv"
                       value={file}
                       onChange={(e) => pick(e.target.value)}
@@ -615,6 +712,11 @@ function Editor() {
                     >
                       添加数据源
                     </button>{" "}
+                    <datalist id="project-files">
+                      {files.map((n) => (
+                        <option key={n} value={n} />
+                      ))}
+                    </datalist>
                     <button onClick={() => visit("探查")}>上传与预览</button>
                   </div>
                   {tables.map((row, i) => (
@@ -663,22 +765,11 @@ function Editor() {
                       </select>
                     </div>
                   ))}
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={unlock}
-                      onChange={(e) => gate(e.target.checked)}
-                    />{" "}
-                    确认指标口径并进入分析阶段
-                  </label>
-                  {unlock && (
-                    <textarea
-                      aria-label="口径决策"
-                      rows={6}
-                      value={decisions}
-                      onChange={(e) => decide(e.target.value)}
-                    />
-                  )}
+                  <div>
+                    如需确认全项目的指标口径，可单独打开{" "}
+                    <button onClick={() => visit("口径")}>项目口径</button>
+                    。导入不会更改口径。
+                  </div>
                   <button
                     className="primary"
                     disabled={busy || !tables.some((t) => t.enabled)}
@@ -693,9 +784,7 @@ function Editor() {
                               table_name,
                               mode,
                             })),
-                          unlock_phase_2: unlock,
-                          decisions: unlock ? JSON.parse(decisions) : {},
-                          note: "",
+                          unlock_phase_2: false,
                         });
                         visit("数据建模");
                       })
@@ -775,6 +864,26 @@ window.addEventListener(
     connect(e.ports[0], () =>
       window.dispatchEvent(new Event("bih-board-changed")),
     );
+    // A sandboxed editor cannot open windows. Only forward explicit user
+    // navigation from the editor, never links sent by a nested card.
+    if (!e.data.display)
+      document.addEventListener(
+        "click",
+        (event) => {
+          const link =
+            event.target instanceof Element ? event.target.closest("a") : null;
+          const href = link?.getAttribute("href")?.trim();
+          if (!href) return;
+          event.preventDefault();
+          if (href.startsWith("#")) {
+            document.getElementById(href.slice(1))?.scrollIntoView();
+            return;
+          }
+          if (event.isTrusted && /^https?:\/\//i.test(href))
+            send("browse", href);
+        },
+        true,
+      );
     initializeAppearance();
     const root = createRoot(document.getElementById("root")!);
     if (e.data.display) {

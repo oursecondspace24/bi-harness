@@ -1,3 +1,4 @@
+import { Buffered, Controls, Fields, ChartOptions } from './VisualFields';
 import { Checkbox } from '@crackrammer/prism-design-react';
 import { cardPath, hasMinimumPadding, isContainer } from '../components/CardNodes';
 import { Select as UiSelect } from '../components/ui';
@@ -331,7 +332,7 @@ function Text({
   value,
   save,
   multiline = false,
-  json = false,
+
   number = false,
   min,
   max,
@@ -339,12 +340,12 @@ function Text({
   value: unknown;
   save: (v: any) => void;
   multiline?: boolean;
-  json?: boolean;
+
   number?: boolean;
   min?: number;
   max?: number;
 }) {
-  const original = json ? JSON.stringify(value ?? null, null, 2) : String(value ?? '');
+  const original = String(value ?? '');
   const [text, set] = useState(original);
   const [err, error] = useState('');
   const fieldRef = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
@@ -366,10 +367,10 @@ function Text({
     clearTimeout(timer.current);
     if (!pending.current || composing.current) return;
     try {
-      const parsed = json ? JSON.parse(v) : number ? (v.trim() ? Number(v) : null) : v;
+      const parsed = number ? (v.trim() ? Number(v) : null) : v;
       if (
         number &&
-        parsed !== null &&
+        typeof parsed === 'number' &&
         (!Number.isFinite(parsed) || parsed < (min ?? -Infinity) || parsed > (max ?? Infinity))
       )
         throw Error('数值超出范围');
@@ -377,7 +378,7 @@ function Text({
       error('');
       save(parsed);
     } catch {
-      error(json ? '请检查 JSON 格式' : '数值超出范围');
+      error('数值超出范围');
     }
   }
   const flushRef = useRef(flush);
@@ -412,8 +413,8 @@ function Text({
   );
   return (
     <>
-      {json || multiline ? (
-        <textarea {...props} rows={json ? 7 : 5} spellCheck={false} />
+      {multiline ? (
+        <textarea {...props} rows={5} spellCheck={false} />
       ) : (
         <input {...props} type={number ? 'number' : 'text'} min={min} max={max} />
       )}
@@ -485,115 +486,6 @@ function LineEditor({ lines, save }: { lines: Line[]; save: (lines: Line[]) => v
       })}
       <button className="cdx-btn" onClick={() => save([...lines, { value: 0, label: '目标' }])}>
         ＋ 添加参考线
-      </button>
-    </div>
-  );
-}
-function ControlEditor({ controls, save }: { controls: GlobalFilterSpec[]; save: (v: GlobalFilterSpec[]) => void }) {
-  return (
-    <div className="prop">
-      筛选控件
-      {controls.map((c, i) => {
-        const change = (p: Partial<GlobalFilterSpec>) => save(controls.map((v, n) => (i === n ? { ...v, ...p } : v)));
-        return (
-          <div className="prop-group" key={i}>
-            <div className="st-inline">
-              <b>{c.label}</b>
-              <button onClick={() => save(controls.filter((_, n) => i !== n))}>移除</button>
-            </div>
-            <label>
-              名称
-              <Text value={c.label} save={(label) => change({ label })} />
-            </label>
-            <label>
-              筛选 ID
-              <Text value={c.id} save={(id) => change({ id })} />
-            </label>
-            <label>
-              类型
-              <UiSelect
-                value={c.type}
-                onChange={(e) => change({ type: e.target.value as GlobalFilterSpec['type'], default: null })}
-              >
-                <option value="select">单选</option>
-                <option value="multi_select">多选</option>
-                <option value="toggle">切换</option>
-                <option value="date_range">日期范围</option>
-              </UiSelect>
-            </label>
-            {c.type === 'select' && (
-              <label>
-                展示
-                <UiSelect
-                  value={c.display || 'auto'}
-                  onChange={(e) => change({ display: e.target.value as GlobalFilterSpec['display'] })}
-                >
-                  <option value="auto">自动</option>
-                  <option value="pills">按钮</option>
-                  <option value="dropdown">下拉</option>
-                </UiSelect>
-              </label>
-            )}
-            {c.type !== 'date_range' && (
-              <>
-                {(c.options || []).map((o, j) => {
-                  const set = (p: Partial<typeof o>) =>
-                    change({ options: c.options!.map((x, k) => (j === k ? { ...x, ...p } : x)) });
-                  return (
-                    <div className="st-inline" key={j}>
-                      <Text value={o.label} save={(label) => set({ label })} />
-                      <Text value={o.value} number={typeof o.value === 'number'} save={(value) => set({ value })} />
-                      <button
-                        title="删除选项"
-                        onClick={() => change({ options: c.options!.filter((_, k) => j !== k) })}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  );
-                })}
-                <button
-                  onClick={() =>
-                    change({
-                      options: [
-                        ...(c.options || []),
-                        { label: '新选项', value: `option_${(c.options?.length || 0) + 1}` },
-                      ],
-                    })
-                  }
-                >
-                  ＋ 选项（名称 / 值）
-                </button>
-              </>
-            )}
-            {c.type === 'select' || c.type === 'toggle' ? (
-              <label>
-                默认值
-                <UiSelect
-                  value={String(c.default ?? '')}
-                  onChange={(e) =>
-                    change({ default: c.options?.find((o) => String(o.value) === e.target.value)?.value ?? null })
-                  }
-                >
-                  <option value="">不筛选</option>
-                  {c.options?.map((o) => (
-                    <option key={String(o.value)} value={String(o.value)}>
-                      {o.label}
-                    </option>
-                  ))}
-                </UiSelect>
-              </label>
-            ) : (
-              <>
-                默认值（JSON）
-                <Text value={c.default} json save={(v) => change({ default: v })} />
-              </>
-            )}
-          </div>
-        );
-      })}
-      <button className="cdx-btn" onClick={() => save([...controls, newFilter()])}>
-        ＋ 添加控件
       </button>
     </div>
   );
@@ -789,7 +681,7 @@ function QueryEditor({
                   }
                 />
                 {!f.op.includes('null') && (
-                  <Text value={f.value} json={Array.isArray(f.value)} save={(value) => filter(i, { value })} />
+                  <Buffered value={f.value} save={(value) => filter(i, { value })}/>
                 )}
               </div>
             ))}
@@ -950,6 +842,11 @@ function Inspector({
           </UiSelect>
         </label>
       );
+    if (k==='option') return <div key={k} className="prop">{labels[k]}<Buffered value={val||{}} save={save}>{(v,set)=><ChartOptions value={v} set={set}/>}</Buffered></div>
+    if (['object','array'].includes(def.type||'')||k==='fold_group'||(val&&typeof val==='object'))
+      return <div key={k} className="prop">{labels[k]||k}<Buffered value={val??(def.type==='array'?[]:{})} save={save}>
+      {k==='fold_group'?(o,set)=><><Fields obj={o||{}} set={set} defs={{id:'折叠组标识',summary:'摘要',default_open:['默认展开','check']}}/><button onClick={()=>set(null)}>清除折叠组</button></>:undefined}
+      </Buffered></div>
     const options = k === 'component_id' ? componentIds : def.enum;
     return (
       <label key={k} className="prop">
@@ -972,7 +869,7 @@ function Inspector({
             min={def.minimum}
             max={def.maximum}
             number={['integer', 'number'].includes(def.type || '')}
-            json={['object', 'array'].includes(def.type || '') || k === 'fold_group'}
+
             multiline={['markdown', 'text', 'html'].includes(k)}
           />
         )}
@@ -1219,8 +1116,8 @@ function Inspector({
               </details>
             )}
             <details>
-              <summary>高级配置 · JSON</summary>
-              <Text json value={w} save={(v) => void saveWidget(w, v, true, rev)} />
+              <summary>全部属性</summary>
+              <Buffered value={w} save={(v) => void saveWidget(w, v, true, rev)} />
             </details>
           </>
         )}
@@ -1296,10 +1193,7 @@ function Inspector({
         {tab === '交互' && (
           <>
             {w.type === 'control_bar' && (
-              <ControlEditor
-                controls={(w.controls as GlobalFilterSpec[]) || []}
-                save={(items) => change('controls', items)}
-              />
+              <Buffered value={w.controls||[]} save={items=>change('controls',items)}>{(items,set)=><Controls items={items} set={set} fields={fields} globals={page.global_filters?.map(c=>c.id)} anchors={page.widgets.map(c=>c.id)}/>}</Buffered>
             )}
             {schema.download_filename && field('download_filename')}
             {q && (

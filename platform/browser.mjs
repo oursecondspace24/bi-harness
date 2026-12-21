@@ -287,6 +287,19 @@ try {
   const box = page
     .locator(".prompt-box [role=textbox][contenteditable=true]")
     .first();
+  await box.pressSequentially("/tre");
+  await page
+    .getByRole("option")
+    .filter({ hasText: "趋势分析" })
+    .first()
+    .click();
+  await box
+    .getByText(/bi__skill.*trend/)
+    .first()
+    .waitFor();
+  assert.equal(history.length, 0);
+  await box.fill("");
+  console.log("PASS slash skill inserts an editable unsent draft");
   async function send(text) {
     await box.fill(text);
     await box.press("Enter");
@@ -568,6 +581,100 @@ try {
     .waitFor();
   assert.equal((await call("open", { path: "fresh.bihx" })).dirty, false);
   console.log("PASS new blank BIHX in professional editor");
+  const checkBoard = async () =>
+    (
+      await call("studio", {
+        request: { route: "snapshot", method: "GET", path: "fresh.bihx" },
+      })
+    ).data;
+  const field = (name) => f.getByLabel(name, { exact: true }).first();
+  const add = async (name) => press("＋ 添加" + name);
+  async function apply() {
+    await press("应用设置");
+    await f.getByText("当前看板", { exact: true }).first().waitFor();
+  }
+  await press("设置");
+  await add("筛选");
+  await field("显示名称").fill("地区");
+  await field("筛选 ID").fill("region");
+  await field("控件类型").selectOption("multi_select");
+  await add("选项");
+  await field("选项名称").fill("华东");
+  await field("选项值").fill("East");
+  await field("华东").check();
+  await shot("visual-filters");
+  await apply();
+  assert.deepEqual((await checkBoard()).page.global_filters[0].default, [
+    "East",
+  ]);
+  await press("分区控件");
+  await field("分区标识").fill("00");
+  await add("分区");
+  await add("筛选");
+  await field("控件类型").selectOption("date_range");
+  await field("日期范围").selectOption("last_7d");
+  await apply();
+  assert.equal(
+    (await checkBoard()).page.section_controls["00"][0].default,
+    "last_7d",
+  );
+  await press("指标树");
+  await field("指标标识").fill("revenue");
+  await add("指标");
+  await field("指标名称").fill("销售收入");
+  await field("公式").fill("sum(amount)");
+  await field("不可加").check();
+  await add("指标组");
+  await add("指标族");
+  await field("销售收入 · revenue").check();
+  await shot("visual-metrics");
+  await apply();
+  const tree = (await checkBoard()).metric_tree;
+  assert.equal(tree.meta.non_additive, 1);
+  assert.deepEqual(tree.groups[0].families[0].ids, ["revenue"]);
+  await press("页面与导航");
+  await field("副标题").fill("月度趋势");
+  await add("导航链接");
+  await field("链接名称").fill("查看明细");
+  await field("地址").fill("#section-00");
+  await apply();
+  assert.equal((await checkBoard()).page.nav_links[0].label, "查看明细");
+  await press("保存");
+  await page.getByText("已保存 BIHX").first().waitFor();
+  await press("组件库");
+  await f.getByText("添加或更新项目资源", { exact: true }).click();
+  await field("资源标识").fill("spring");
+  await field("资源名称").fill("春日");
+  await shot("visual-library");
+  await press("保存到项目库");
+  await f
+    .getByRole("status")
+    .filter({ hasText: "已保存到项目库" })
+    .first()
+    .waitFor();
+  assert(
+    (await checkBoard()).catalog.custom_themes.some((t) => t.id === "spring"),
+  );
+  console.log("PASS visual filters, dates, metrics, navigation and theme");
+  await press("口径");
+  await press("＋ 排除测试账号");
+  await field("决策备注").fill("test scope");
+  await press("确认并进入分析阶段");
+  await press("确认");
+  await f.getByText("已确认项目口径", { exact: true }).first().waitFor();
+  await press("看板");
+  await press("口径");
+  await f.getByText(/上次确认/).first().waitFor();
+  assert.equal(await field("决策备注").inputValue(), "test scope");
+  const decisionState = (
+    await call("studio", {
+      request: { route: "decisions", method: "GET", path: "fresh.bihx" },
+    })
+  ).data;
+  assert.equal(decisionState.record.decisions.exclude_test_accounts, true);
+  await shot("visual-decisions");
+  console.log("PASS project decisions persisted and reloaded");
+
   if (rover) assert.equal(rover.exitCode, null);
   assert.deepEqual(errors, []);
   console.log("PASS Chromium / RPC / permission / agent / DuckDB / BIHX");

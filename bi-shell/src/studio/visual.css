@@ -1,0 +1,167 @@
+.vf {
+  --vf-b: var(--ui-border, #dadee7);
+  --vf-accent: var(--ui-primary, #345be7);
+  font-size: 13px;
+  line-height: 1.5;
+  color: inherit;
+  min-width: 0;
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+.vf :is(fieldset, nav, footer),
+.vf-list,
+.vf-card,
+.vf-value,
+.vf details[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.vf fieldset {
+  padding: 12px 0;
+}
+.vf .vf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 154px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.vf .vf-card {
+  border: 1px solid var(--vf-b);
+  border-radius: 11px;
+  padding: 12px;
+  background: color-mix(in srgb, var(--vf-accent) 2%, transparent);
+}
+.vf .vf-card .vf-card {
+  border-width: 0 0 0 2px;
+  border-radius: 0;
+  padding: 3px 0 3px 10px;
+  background: transparent;
+}
+.vf :is(summary, button) {
+  cursor: pointer;
+}
+.vf summary {
+  font-weight: 600;
+  padding-block: 7px;
+}
+.vf .vf-line,
+.vf nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-direction: row;
+  flex-wrap: wrap;
+}
+.vf .vf-line > :is(span, strong) {
+  flex: 1;
+  min-width: 4em;
+}
+.vf .vf-line > .vf-cell {
+  flex: 1;
+  min-width: min(120px, 100%);
+}
+.vf .vf-line:has(.vf-cell) {
+  align-items: end;
+}
+.vf .vf-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+}
+.vf .vf-check {
+  display: flex;
+  align-items: center;
+  flex-direction: row;
+  gap: 7px;
+  min-height: 30px;
+}
+.vf input:is([type="checkbox"], [type="radio"]) {
+  accent-color: var(--vf-accent);
+  width: 15px;
+  height: 15px;
+}
+.vf.vf .vf-cell :is(input:not([type="checkbox"]), textarea, select) {
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  background: var(--ui-bg, #fff);
+  color: inherit;
+  border: 1px solid var(--vf-b);
+  border-radius: 7px;
+  padding: 6px 8px;
+  min-height: 33px;
+  font: inherit;
+  font-size: 13px;
+}
+.vf.vf .vf-cell input[type="color"] {
+  padding: 2px;
+}
+.vf.vf button {
+  border: 0;
+  border-radius: 7px;
+  padding: 6px 9px;
+  color: inherit;
+  font: inherit;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+.vf.vf button:not(:disabled):hover,
+.vf.vf button[aria-pressed="true"] {
+  color: var(--vf-accent);
+  background: color-mix(in srgb, var(--vf-accent) 11%, transparent);
+}
+.vf.vf button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.vf.vf button.primary:not(:hover) {
+  background: var(--vf-accent);
+  color: white;
+}
+.vf [role="alert"] {
+  color: var(--danger, #c34845);
+}
+.vf nav {
+  background: var(--ui-bg, #fff);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--vf-b);
+}
+.vf footer {
+  background: var(--ui-bg, #fff);
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding: 10px 0;
+  border-top: 1px solid var(--vf-b);
+}
+.pro aside.wide > .form {
+  max-width: 900px;
+  margin: auto;
+}
+.pro aside > details.vf {
+  padding: 10px 14px;
+}
+.pro aside:has(> details.vf[open]) .cdx-sidepanel-inner {
+  display: none;
+}
+@container (max-width:300px) {
+  .vf .vf-card {
+    padding: 7px;
+  }
+  .vf.vf button {
+    padding: 5px 7px;
+  }
+  .vf .vf-grid {
+    grid-template-columns: 1fr;
+  }
+}

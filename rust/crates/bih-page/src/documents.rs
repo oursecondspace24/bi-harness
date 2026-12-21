@@ -1026,6 +1026,7 @@ await import('./runtime/dashboard.js');</script></html>"#,
     replace_json(
         &folder.join("snapshot.json"),
         &json!({
+            "metric_tree": page.get("metric_tree"),
             "default_filters": resolved_defaults,
             "snapshots": snaps,
             "custom_theme": Value::Null,

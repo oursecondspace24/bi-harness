@@ -342,6 +342,7 @@ impl<'a> PageManager<'a> {
         caliber_note: Option<&str>,
         section_meta: Option<Value>,
         nav_groups: Option<Value>,
+        extra: Option<&Value>,
     ) -> HarnessResult<Value> {
         self.state_mgr.enforce_patch_scope_for_page_init()?;
         let mut page = self.load_page()?;
@@ -358,6 +359,22 @@ impl<'a> PageManager<'a> {
                 if let Some(val) = v {
                     obj.insert(k.into(), json!(val));
                     updated_fields.push(k);
+                }
+            }
+            if let Some(extra) = extra {
+                for key in ["header_links", "nav_links", "insights"] {
+                    if let Some(value) = extra.get(key) {
+                        if key == "insights" {
+                            if !value.as_object().is_some_and(|m| m.values().all(Value::is_string)) {
+                                return Err(HarnessError::new("洞察需为文字"));
+                            }
+                        } else if !value.as_array().is_some_and(|items| items.iter().all(|item|
+                            item["label"].is_string() && item["url"].is_string())) {
+                            return Err(HarnessError::new("请填写链接名称与地址"));
+                        }
+                        obj.insert(key.into(), value.clone());
+                        updated_fields.push(key);
+                    }
                 }
             }
             if let Some(sm) = section_meta {
@@ -570,7 +587,7 @@ impl<'a> PageManager<'a> {
     }
 
     pub fn upsert_metric_tree(
-        &self,
+        &mut self,
         payload: &Value,
         metric_id: Option<&str>,
     ) -> HarnessResult<Value> {
@@ -582,7 +599,9 @@ impl<'a> PageManager<'a> {
         let eff_date = resolve_project_data_date(Some(&self.project), Some(&page));
 
         let mut mt = if let Some(mid) = metric_id {
-            let mut cur = if mt_path.is_file() {
+            let mut cur = if page["metric_tree"].is_object() {
+                page["metric_tree"].clone()
+            } else if self.project.document_id.is_empty() && mt_path.is_file() {
                 serde_json::from_str::<Value>(&fs::read_to_string(&mt_path)?)?
             } else {
                 json!({
@@ -660,7 +679,14 @@ impl<'a> PageManager<'a> {
             meta.insert("clarify".into(), json!(clarify));
             meta.entry("mappings").or_insert_with(|| json!(mappings));
         }
-        replace_json(&mt_path, &mt)?;
+        if self.project.document_id.is_empty() {
+            replace_json(&mt_path, &mt)?;
+        } else {
+            self.state_mgr.enforce_patch_scope_for_page_init()?;
+            let mut page = page;
+            page["metric_tree"] = mt;
+            self.save_page(page, None)?;
+        }
         emit_event(
             self.workspace,
             "metric_tree_updated",
@@ -668,7 +694,7 @@ impl<'a> PageManager<'a> {
         );
         Ok(json!({
             "status": "ok",
-            "path": mt_path.to_string_lossy(),
+            "path": if self.project.document_id.is_empty() { mt_path } else { self.project.page_path() },
             "metric_id": metric_id,
             "total_metrics": total,
             "non_additive": non_additive,

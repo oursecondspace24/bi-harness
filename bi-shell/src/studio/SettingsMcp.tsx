@@ -1,3 +1,4 @@
+import { Tags } from './VisualFields';
 import { Button, Switch } from '@crackrammer/prism-design-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Select } from '../components/ui';
@@ -13,7 +14,7 @@ export function SettingsMcp({ enabled, projectId }: { enabled: boolean; projectI
     [tools, setTools] = useState<Registry['cached_tools']>({});
   const [name, setName] = useState(''),
     [command, setCommand] = useState(''),
-    [args, setArgs] = useState('');
+    [args, setArgs] = useState<string[]>([]);
   const [busy, toggle] = useState(false),
     [notice, report] = useState(''),
     [ready, loaded] = useState(false);
@@ -189,16 +190,14 @@ export function SettingsMcp({ enabled, projectId }: { enabled: boolean; projectI
           e.preventDefault();
           void run(async () => {
             if (Object.hasOwn(servers, name.trim())) throw Error('服务名称已存在');
-            const params = args.trim().startsWith('[') ? JSON.parse(args) : args.trim().split(/\s+/).filter(Boolean);
-            if (!Array.isArray(params) || !params.every((v) => typeof v === 'string'))
-              throw Error('参数需为字符串数组');
+            const params = args;
             await update({
               ...servers,
               [name.trim()]: { command: command.trim(), args: params, env: {}, enabled: false, source: 'manual' },
             });
             setName('');
             setCommand('');
-            setArgs('');
+            setArgs([]);
           });
         }}
       >
@@ -212,14 +211,7 @@ export function SettingsMcp({ enabled, projectId }: { enabled: boolean; projectI
             <input placeholder="如 npx 或 uvx" value={command} onChange={(e) => setCommand(e.target.value)} required />
           </label>
         </div>
-        <label>
-          命令参数
-          <input
-            value={args}
-            placeholder="空格分隔，或 JSON 数组以保留路径中的空格"
-            onChange={(e) => setArgs(e.target.value)}
-          />
-        </label>
+        <div className="vf"><Tags value={args} set={setArgs} title="命令参数"/></div>
         <Button type="submit" preset="secondary" disabled={disabled || !name.trim() || !command.trim()}>
           添加服务（默认关闭）
         </Button>

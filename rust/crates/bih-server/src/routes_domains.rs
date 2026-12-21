@@ -658,7 +658,7 @@ fn build_project_snapshot(
         "revisions": changes::revisions(page_opt)?,
         "history": changes::history_state(&p)?,
         "catalog": CatalogManager::new(ws, Some(&p)).list_all(),
-        "metric_tree": metric_tree,
+        "metric_tree": page.get("metric_tree").unwrap_or(&metric_tree),
         "data_docs": data_docs,
         "relations": relations,
         "views": views_list,

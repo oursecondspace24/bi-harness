@@ -148,12 +148,29 @@ impl Session {
             widgets.push(json!({"id":id,"title":w["title"],"type":w["type"],"label":w["label_field"],"value":w["value_field"],"data":data}));
         }
         Ok(
-            json!({"path":name,"documentId":info["document_id"],"revision":info["revision"],"dirty":info["dirty"],"title":page["title"],"widgets":widgets,"filters":page["global_filters"]}),
+            json!({"path":name,"documentId":info["document_id"],"revision":info["revision"],"dirty":info["dirty"],"title":page["title"],"widgets":widgets,"filters":page["global_filters"],
+                "professional":page["metric_tree"].is_object() || page["section_controls"].as_object().is_some_and(|v|!v.is_empty()) ||
+                    ["nav_links","header_links","nav_groups"].iter().any(|k|page[*k].as_array().is_some_and(|v|!v.is_empty()))}),
         )
     }
     fn call(&self, method: &str, p: &Value) -> Result<Value> {
         let a = &p["args"];
         match method {
+            "boards" => {
+                let mut drafts = vec![];
+                for item in documents::listing(&self.project)? {
+                    let Some(path) = item["path"].as_str().map(Path::new) else { continue };
+                    let Ok(relative) = path.strip_prefix(&self.root) else { continue };
+                    if ext(path) != "bihx" || !relative.components().all(|c| matches!(c,Component::Normal(_))) { continue; }
+                    if path.try_exists()? && !item["dirty"].as_bool().unwrap_or(false) { continue; }
+                    drafts.push(json!({"path":relative,"documentId":item["document_id"],"revision":item["revision"],"missing":!path.exists()}));
+                }
+                let catalog = bih_page::CatalogManager::new(&self.ws, Some(&self.project)).list_all();
+                let templates: Vec<_> = ["builtin_templates","custom_templates"].iter()
+                    .flat_map(|key| catalog[*key].as_array().into_iter().flatten())
+                    .map(|t| json!({"id": t["id"], "name":t["name"]})).collect();
+                Ok(json!({"drafts":drafts,"templates":templates}))
+            }
             "history" => studio::history(self, a),
             "studio" => self.studio.call(self, a),
             "model" | "view" | "edit" | "insert" | "tree" | "board_query" | "inspect_board"

@@ -40,6 +40,7 @@ type Board = {
   documentId: string;
   path: string;
   title: string;
+  professional?: boolean;
   revision: string;
   dirty: boolean;
   filters: State[];
@@ -116,6 +117,17 @@ function Results({ data }: { data: Rows }) {
 }
 function Data({ api }: Props) {
   const [legacy, includeLegacy] = useState(false);
+  const [template, pickTemplate] = useState("");
+  const [recover, renameDraft] = useState<Record<string, string>>({});
+  const [boards, setBoards] = useState<{
+    templates: { id: string; name?: string }[];
+    drafts: {
+      path: string;
+      documentId: string;
+      revision: string;
+      missing: boolean;
+    }[];
+  }>({ templates: [], drafts: [] });
   const [name, setName] = useState(""),
     [datasets, embed] = useState<string[]>([]);
   const [files, setFiles] = useState<string[]>([]),
@@ -141,10 +153,12 @@ function Data({ api }: Props) {
     }
   };
   async function list() {
-    const [names, fields] = await Promise.all([
+    const [names, fields, library] = await Promise.all([
       api.call<string[]>("bi.sources"),
       api.call<State[]>("bi.schema"),
+      api.call<typeof boards>("bi.boards"),
     ]);
+    setBoards(library);
     setFiles(names);
     setSchema(fields);
   }
@@ -189,6 +203,20 @@ function Data({ api }: Props) {
       </div>
       <details>
         <summary>新建看板</summary>
+        {!legacy && (
+          <Select
+            aria-label="看板模板"
+            value={template}
+            onChange={(e) => pickTemplate(e.target.value)}
+          >
+            <option value="">空白看板</option>
+            {boards.templates.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name || t.id}
+              </option>
+            ))}
+          </Select>
+        )}
         <Input
           aria-label="看板名称"
           placeholder="名称（自动添加 .bihx）"
@@ -229,7 +257,13 @@ function Data({ api }: Props) {
             task(async () => {
               const title = name.trim().replace(/\.bihx$/i, ""),
                 path = title + ".bihx";
-              await api.call("bi.new", { path, title, datasets, legacy });
+              await api.call("bi.new", {
+                path,
+                title,
+                datasets,
+                legacy,
+                ...(!legacy && template ? { template } : {}),
+              });
               api.state.set("view:" + path, { mode: "studio" });
               api.open(path);
             })
@@ -239,6 +273,47 @@ function Data({ api }: Props) {
         </Button>
       </details>
       <section>
+        {boards.drafts.length > 0 && (
+          <details open>
+            <summary>本地草稿 · {boards.drafts.length}</summary>
+            {boards.drafts.map((d) => (
+              <div key={d.documentId}>
+                <p>
+                  {d.path} · {d.missing ? "原件失联" : "有未保存修改"}
+                </p>
+                {!d.missing && (
+                  <Button onClick={() => api.open(d.path)}>继续编辑</Button>
+                )}
+                <Input
+                  aria-label={"恢复文件名 " + d.path}
+                  placeholder="填写新的 .bihx 文件名"
+                  value={recover[d.documentId] || ""}
+                  onChange={(e) =>
+                    renameDraft({ ...recover, [d.documentId]: e.target.value })
+                  }
+                />
+                <Button
+                  disabled={busy || !recover[d.documentId]?.endsWith(".bihx")}
+                  onClick={() =>
+                    task(async () => {
+                      const { path, documentId, revision } = d,
+                        saveAs = recover[documentId];
+                      await api.call("bi.save", {
+                        path,
+                        documentId,
+                        revision,
+                        saveAs,
+                      });
+                      api.open(saveAs);
+                    })
+                  }
+                >
+                  另存草稿
+                </Button>
+              </div>
+            ))}
+          </details>
+        )}
         <StudioHistory api={api} />
         <h3>工作区文件</h3>
         <Select
@@ -360,6 +435,7 @@ function Data({ api }: Props) {
   );
 }
 function Dashboard(props: Props) {
+  const [pending, mark] = useState(false);
   const [pro, show] = useState(
     props.api.state.get("view:" + props.editor!.path)?.mode === "studio",
   );
@@ -377,11 +453,14 @@ function Dashboard(props: Props) {
       >
         <Professional
           {...props}
+          pending={mark}
           update={update}
           topic={key(props.api)}
           refresh={refresh}
         />
         <button
+          disabled={pending}
+          title={pending ? "请先应用或取消编辑" : undefined}
           style={{ alignSelf: "flex-start", margin: 4 }}
           onClick={() => {
             props.api.state.set("view:" + props.editor!.path, {
@@ -419,7 +498,8 @@ function Quick({ api, editor, advanced }: Props & { advanced: () => void }) {
       if (n !== generation.current) return;
       if (
         api.state.get("view:" + doc.path)?.mode !== "quick" &&
-        (!b.widgets.length ||
+        (b.professional ||
+          !b.widgets.length ||
           b.widgets.some(
             (w) => !["horizontal_bar", "data_table"].includes(w.type),
           ))
@@ -593,8 +673,30 @@ export default {
   manifest: {
     id: "bi",
     name: "BI Harness",
-    version: "1.1.0",
-    engines: { rover: "^1.1.0" },
+    version: "1.2.0",
+    engines: { rover: "^1.2.0" },
+    prompts: Object.entries({
+      breakdown: "维度拆解",
+      dashboard: "设计看板",
+      funnel: "漏斗分析",
+      gap: "差距分析",
+      "html-to-bihx": "HTML 转看板",
+      profile: "数据画像",
+      reconcile: "数据核对",
+      retention: "留存分析",
+      trend: "趋势分析",
+      "saas-revenue-audit": "SaaS 收入审计",
+    }).map(([name, description]) => ({
+      name,
+      description,
+      text:
+        "请调用 bi__skill 加载 " +
+        name +
+        " 技能，按其流程进行" +
+        description +
+        "。",
+      providers: ["bi.analyst", "bi.audit"],
+    })),
     activationEvents: ["onStartup"],
     surfaces: ["desktop"],
     commands: [{ id: "bi.data", title: "数据与查询", shortcut: "Mod+Shift+D" }],

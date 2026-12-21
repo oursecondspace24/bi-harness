@@ -53,6 +53,7 @@ fn configure(s: &Session, d: &ProjectPaths, v: &Value) -> Result<Value> {
             m["caliber_note"].as_str(),
             m.get("section_meta").cloned(),
             m.get("nav_groups").cloned(),
+            Some(m),
         )?;
     } else {
         return Err(Error::new("未知看板设置"));
@@ -64,7 +65,14 @@ pub(super) fn create(s: &Session, a: &Value) -> Result<Value> {
     let name = field(a, "path")?;
     let path = s.path(name, true)?;
     let tables: Vec<String> = serde_json::from_value(a["datasets"].clone())?;
-    let legacy = if a["legacy"] == true {
+    let legacy = if let Some(id) = a["template"].as_str() {
+        let mut t = CatalogManager::new(&s.ws, Some(&s.project)).get_template(id)
+            .ok_or_else(|| Error::new("模板不存在"))?;
+        t["template"] = json!(id);
+        if t["default_theme"].is_string() { t["theme"] = t["default_theme"].clone(); }
+        if t.get("widgets").is_none() { t["widgets"] = json!([]); }
+        Some(t)
+    } else if a["legacy"] == true {
         let file = s.path(
             if s.root.join(".bih/page.json").is_file() {
                 ".bih/page.json"
@@ -99,6 +107,12 @@ pub(super) fn create(s: &Session, a: &Value) -> Result<Value> {
         for key in [
             "theme",
             "subtitle",
+            "template",
+            "header_links",
+            "nav_links",
+            "insights",
+            "metric_tree",
+            "data_date",
             "org_badge",
             "global_filters",
             "nav_groups",
@@ -278,13 +292,57 @@ impl Studio {
                 let page = pm.load_page()?;
                 let mut model = models::describe(d)?;
                 model["path"] = r["path"].clone();
-                let tree = fs::read(d.metric_tree_path())
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                let tree = page.get("metric_tree");
                 return Ok(json!({"project_id":pid,"document_id":did,"page":page,
                   "change_cursor":changes::cursor(d)?,"metadata_revision":changes::metadata_revision(Some(&page))?,
                   "revisions":changes::revisions(Some(&page))?,"history":changes::history_state(d)?,
                   "catalog":CatalogManager::new(&s.ws,Some(d)).list_all(),"model":model,"metric_tree":tree}));
+            }
+            ("GET", ["legacy-tree"]) => {
+                let name = if s.root.join(".bih/metric_tree.json").is_file() {
+                    ".bih/metric_tree.json"
+                } else {
+                    "metric_tree.json"
+                };
+                let file = s.path(name, false).map_err(|_| Error::new("当前项目没有旧指标树"))?;
+                if file.metadata()?.len() > 4 * 1024 * 1024 { return Err(deny()); }
+                let tree: Value = serde_json::from_slice(&fs::read(file)?)?;
+                if !tree["meta"].is_object() || !tree["metrics"].is_object() { return Err(deny()); }
+                return Ok(tree);
+            }
+            ("GET", ["data-files"]) => {
+                let mut files = Vec::new();
+                for f in fs::read_dir(&s.root)?.flatten().take(10000) {
+                    if f.file_type()?.is_file() && source(&f.path()) {
+                        files.push(f.file_name().to_string_lossy().into_owned());
+                    }
+                }
+                files.sort();
+                return Ok(json!(files));
+            }
+            ("GET", ["decisions"]) => {
+                let state = bih_core::StateManager::new(project.clone());
+                return Ok(json!({"phase":state.get_phase(),"record":state.get_decisions()}));
+            }
+            ("POST", ["decisions"]) => {
+                // Project decisions are independent of individual BIHX documents.
+                // Never replay an import to update its approval.
+                let state = bih_core::StateManager::new(project.clone());
+                if body.get("previous") != Some(&state.get_decisions().unwrap_or(Value::Null)) {
+                    return Err(Error::revision_conflict("项目口径已更新，请重新载入核对"));
+                }
+                if !body["decisions"].is_object() || body["confirmed"] != true {
+                    return Err(Error::new("需要确认项目口径"));
+                }
+                let saved = state.approve_gate(
+                    Some(body["decisions"].clone()), "analyst", false,
+                    body["note"].as_str().unwrap_or_default(),
+                )?;
+                let synced = ProjectMemoryManager::new(&s.ws, project.clone()).refresh_memory_md().is_ok();
+                return Ok(json!({"phase":state.get_phase(),"record":saved["decisions"],"synced":synced}));
+            }
+            ("POST", ["materialize"]) if body["unlock_phase_2"] == true => {
+                return Err(Error::new("请先在项目口径页确认，再单独导入数据"));
             }
             ("GET", ["project"]) => {
                 return Ok(json!({

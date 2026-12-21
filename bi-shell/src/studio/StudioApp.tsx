@@ -1,3 +1,4 @@
+import { Decisions } from './LibraryEditor';
 import { Button, Checkbox } from '@crackrammer/prism-design-react';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { registerCustomThemes } from '../themes/tokens';
@@ -362,9 +363,7 @@ export function StudioApp() {
 
   // Materialize & Gate Wizard state
   const [matRows, setMatRows] = useState<MaterializeRowSpec[]>([]);
-  const [gateDecisionsText, setGateDecisionsText] = useState(
-    '{\n  "exclude_test_accounts": true,\n  "deduplicate_orders_by": "updated_at_desc",\n  "revenue_caliber": "net_gmv_minus_refunds"\n}',
-  );
+  const [gateDecisions, setGateDecisions] = useState<Record<string,unknown>>({});
   const [gateNote, setGateNote] = useState('已完成前期探查与口径核对，执行物理建表并进入 BI 阶段。');
   const [matBusy, setMatBusy] = useState(false);
 
@@ -1751,21 +1750,15 @@ export function StudioApp() {
       for (const c of overview.memory.calibers) {
         dec[c.metric] = c.confirmed_formula || c.diff_summary || c.status;
       }
-      setGateDecisionsText(JSON.stringify(dec, null, 2));
-    }
+      setGateDecisions(dec);
+    } else setGateDecisions({});
     setMatError('');
     setMaterializeModalOpen(true);
   };
 
   const handleExecuteMaterialize = async (unlockPhase2: boolean) => {
     if (!selectedProjectId) return;
-    let parsedDecisions: Record<string, unknown> = {};
-    try {
-      parsedDecisions = JSON.parse(gateDecisionsText || '{}');
-    } catch {
-      setMatError('决策 JSON 格式有误，请检查。');
-      return;
-    }
+    const parsedDecisions = gateDecisions;
     setMatBusy(true);
     try {
       const specs = matRows
@@ -2945,15 +2938,7 @@ export function StudioApp() {
         )}
         {!board && (
           <>
-            <label className="cdx-field" style={{ marginTop: '6px' }}>
-              <span> 口径决策 JSON（同步至 decisions.json 与 MEMORY.md）</span>
-              <textarea
-                className="cdx-textarea"
-                style={{ fontFamily: 'var(--bih-font-mono)', minHeight: '90px' }}
-                value={gateDecisionsText}
-                onChange={(e) => setGateDecisionsText(e.target.value)}
-              />
-            </label>
+            <Decisions value={gateDecisions} set={setGateDecisions}/>
             <input
               className="cdx-input"
               value={gateNote}

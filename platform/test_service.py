@@ -1,6 +1,7 @@
 """Real DuckDB/BIHX smoke. Run with the packaged service binary."""
 
 import json
+import zipfile
 import subprocess
 import sys
 import tempfile
@@ -184,6 +185,22 @@ if __name__ == "__main__":
                 return out["data"]
 
         assert studio("snapshot")["model"]["relations"]
+        assert "orders.csv" in studio("data-files")
+        prior = studio("decisions")["record"]
+        choice = {
+            "previous": prior,
+            "confirmed": True,
+            "note": "net revenue",
+            "decisions": {"exclude_test_accounts": True},
+        }
+        studio("decisions", dict(choice, confirmed=False), reject=True)
+        result = studio("decisions", choice)
+        assert result["phase"] == "phase_2_modeling" and result["synced"]
+        assert studio("decisions")["record"]["decisions"] == choice["decisions"]
+        studio("decisions", choice, reject=True)
+        print(
+            "Workspace file list, decisions, explicit approval and stale rejection OK"
+        )
         assert studio("schemas/data_table")["minimal_example"]
         assert (
             studio("feed", {"after": studio("snapshot")["change_cursor"]}, "GET")[
@@ -272,6 +289,114 @@ if __name__ == "__main__":
         studio("configure", {"meta": {"title": "Annual report"}})
         assert studio("snapshot")["page"]["title"] == "Annual report"
         rpc("save", ref)
+        old_rev = ref["revision"]
+        metric = {
+            "name": "Revenue",
+            "id": "rev",
+            "formula": "sum(amount)",
+            "nonAdditive": True,
+        }
+        tree = {
+            "meta": {"title": "Finance"},
+            "metrics": {"rev": metric},
+            "groups": [],
+            "sections": [],
+        }
+        (data / ".bih" / "metric_tree.json").write_text(json.dumps(tree))
+        assert studio("legacy-tree") == tree
+        assert not studio("snapshot")["metric_tree"]
+        studio("configure", {"metric_tree": tree})
+        assert ref["revision"] != old_rev
+        assert rpc("open", {"path": ref["path"]})["dirty"]
+        assert studio("snapshot")["metric_tree"]["meta"]["non_additive"] == 1
+        studio("changes/undo", {})
+        assert not studio("snapshot")["metric_tree"]
+        studio("changes/redo", {})
+        assert studio("snapshot")["metric_tree"]["metrics"]["rev"] == metric
+        links = [{"label": "Overview", "url": "#report"}]
+        studio(
+            "configure",
+            {
+                "meta": {
+                    "header_links": links,
+                    "nav_links": links,
+                    "insights": {"overview": "Done"},
+                }
+            },
+        )
+        studio(
+            "configure",
+            {
+                "section_controls": {
+                    "00": [
+                        {
+                            "id": "fy",
+                            "label": "FY",
+                            "type": "date_range",
+                            "default": "ytd",
+                        }
+                    ]
+                }
+            },
+        )
+        rpc("save", ref)
+        with zipfile.ZipFile(data / "test.bihx") as package:
+            dashboard = json.loads(package.read("dashboard.json"))
+            assert dashboard["metric_tree"]["metrics"]["rev"] == metric
+            assert (
+                dashboard["insights"]["overview"] == "Done"
+                and dashboard["nav_links"] == links
+            )
+            assert dashboard["section_controls"]["00"][0]["default"] == "ytd"
+            assert (
+                json.loads(package.read("snapshot.json"))["metric_tree"]
+                == dashboard["metric_tree"]
+            )
+        tpl = {
+            "name": "Report",
+            "id": "report",
+            "widgets": [
+                {
+                    "id": "memo",
+                    "type": "insight_markdown",
+                    "title": "Memo",
+                    "markdown": "test",
+                }
+            ],
+        }
+        studio("library", {"name": "template", "spec": tpl})
+        assert {"id": "report", "name": "Report"} in rpc("boards")["templates"]
+        rpc(
+            "new",
+            {
+                "template": "report",
+                "path": "from-template.bihx",
+                "title": "Copy",
+                "datasets": [],
+            },
+        )
+        assert rpc("open", {"path": "from-template.bihx"})["widgets"][0]["id"] == "memo"
+        assert not rpc(
+            "studio",
+            {
+                "request": {
+                    "path": "from-template.bihx",
+                    "route": "snapshot",
+                    "method": "GET",
+                }
+            },
+        )["data"]["metric_tree"]
+        (data / "from-template.bihx").rename(data / "moved.bihx")
+        lost = next(
+            d for d in rpc("boards")["drafts"] if d["path"] == "from-template.bihx"
+        )
+        assert lost.pop("missing")
+        rpc("save", dict(lost, saveAs="moved.bihx"), reject=True)
+        rpc("save", dict(lost, saveAs="restored.bihx"))
+        assert rpc("open", {"path": "restored.bihx"})["title"] == "Copy"
+        print(
+            "Metric isolation, history, navigation, template, missing-original recovery OK"
+        )
         for mode in ("snapshot", "wasm"):
             settings = {
                 "filename": mode + ".html",

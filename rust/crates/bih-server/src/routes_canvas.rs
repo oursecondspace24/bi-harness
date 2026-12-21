@@ -92,7 +92,9 @@ async fn canvas_display(
         let spec = PageManager::new(&ws, p.clone()).load_page()?;
         let catalog = CatalogManager::new(&ws, Some(&p));
         let mt_path = p.metric_tree_path();
-        let metric_tree: Value = if mt_path.is_file() {
+        let metric_tree: Value = if spec["metric_tree"].is_object() {
+            spec["metric_tree"].clone()
+        } else if mt_path.is_file() {
             std::fs::read_to_string(&mt_path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -187,6 +189,7 @@ async fn canvas_update_info(
             None,
             Some(&body.data_range),
             Some(&body.caliber_note),
+            None,
             None,
             None,
         )

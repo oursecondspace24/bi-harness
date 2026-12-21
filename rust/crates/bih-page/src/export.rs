@@ -194,7 +194,9 @@ pub fn export_with_options(
     if options.with_lineage && project.lineage_path().is_file() {
         payload["lineage"] = serde_json::from_slice(&fs::read(project.lineage_path())?)?;
     }
-    if project.metric_tree_path().is_file() {
+    if payload["page"]["metric_tree"].is_object() {
+        payload["metric_tree"] = payload["page"]["metric_tree"].clone();
+    } else if project.document_id.is_empty() && project.metric_tree_path().is_file() {
         payload["metric_tree"] = serde_json::from_slice(&fs::read(project.metric_tree_path())?)?;
     }
     let mut parquet_bytes = 0;

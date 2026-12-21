@@ -127,13 +127,14 @@ def profile():
         "data.read",
         optional="session offset",
     )
+    method("boards", "获取项目模板与可恢复看板", "data.read")
     method("studio", "专业编辑器操作", "studio.edit", "request", risk="write")
     method(
         "new",
         "创建空白 BIHX，嵌入选中表",
         "document.save",
         "path title datasets",
-        "legacy",
+        "legacy template",
         risk="write",
     )
 
@@ -212,7 +213,7 @@ def profile():
     return {
         "productId": "bi-harness-workbench",
         "name": "BI Harness",
-        "version": "0.4.0",
+        "version": "0.5.0",
         "identifier": "com.oursecondspace.bihworkbench",
         "description": "Local data analysis and interactive dashboards",
         "category": "Business",
@@ -220,7 +221,7 @@ def profile():
         "defaultWorkspace": "bi.data",
         "workspaceKinds": ["bi.data"],
         "defaultAgent": "bi.analyst",
-        "platform": "1.1.0",
+        "platform": "1.2.0",
         "viewAssets": {
             "business": {
                 "professional.html": str(

@@ -2,7 +2,7 @@ import { Button, Checkbox } from '@crackrammer/prism-design-react';
 import { useEffect, useState } from 'react';
 import { Dialog, Select } from '../components/ui';
 import { IconFolder, IconPlus, IconRefresh } from '../components/Icons';
-import { confirmAction, isTauriRuntime } from '../platform/bridge';
+import { confirmAction, isTauriRuntime, embedded } from '../platform/bridge';
 import type { Board } from './Harness';
 import { path, request } from './canvasStore';
 import './external-data.css';
@@ -70,6 +70,15 @@ export function ExternalDataDialog({
   const [error, fail] = useState('');
   const [busy, work] = useState(false);
   const [picker, pick] = useState<Picker>();
+  const [localFiles, showFiles] = useState<string[]>([]);
+  useEffect(() => {
+    if (!embedded || !picker || picker.kind === 'directory') return;
+    const ctrl = new AbortController();
+    request<string[]>(path(pid, board.document_id) + '/data-files', 'GET', undefined, ctrl.signal)
+      .then(files => { if (!ctrl.signal.aborted) showFiles(files); })
+      .catch(e => { if (!ctrl.signal.aborted) fail(String(e)); });
+    return () => ctrl.abort();
+  }, [pid,board.document_id,picker]);
   const [location, locate] = useState('');
   const [tables, list] = useState<(Table & { selected: boolean })[]>([]);
   const [batch, setBatch] = useState('snapshot');
@@ -243,6 +252,7 @@ export function ExternalDataDialog({
                 className="cdx-input"
                 autoFocus
                 aria-label="数据路径"
+                list={picker.kind !== 'directory' && localFiles.length ? 'project-source-files' : undefined}
                 placeholder={picker.kind === 'directory' ? '输入目录路径' : '输入本机或项目内的数据文件路径'}
                 value={location}
                 disabled={busy}
@@ -251,6 +261,7 @@ export function ExternalDataDialog({
                   list([]);
                 }}
               />
+              {localFiles.length>0 && <datalist id="project-source-files">{localFiles.map(f=><option value={f} key={f}/>)}</datalist>}
               {isTauriRuntime() && (
                 <Button preset="secondary" disabled={busy} onClick={() => void browse()}>
                   <IconFolder /> 浏览…

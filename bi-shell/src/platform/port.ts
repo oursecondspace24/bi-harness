@@ -7,6 +7,11 @@ type Reply = {
   documentId: string;
   dirty: boolean;
 };
+let formDirty = false;
+export function setFormDirty(dirty: boolean) {
+  formDirty = dirty;
+  send("editing", dirty || !!document.querySelector("[data-vf-pending=true]"));
+}
 let port: MessagePort,
   seq = 0;
 const pending = new Map<
@@ -41,6 +46,20 @@ async function payload(v: RequestInit["body"]) {
 }
 export function connect(channel: MessagePort, reload: () => void) {
   port = channel;
+  let buffered = false;
+  const pendingForms = new MutationObserver(() => {
+    const changed = !!document.querySelector("[data-vf-pending=true]");
+    if (changed !== buffered) {
+      buffered = changed;
+      setFormDirty(formDirty);
+    }
+  });
+  pendingForms.observe(document.body, {
+    childList: true,
+    attributes: true,
+    subtree: true,
+    attributeFilter: ["data-vf-pending"],
+  });
   port.onmessage = async ({ data }) => {
     if (data.reload) {
       reload();
@@ -48,6 +67,8 @@ export function connect(channel: MessagePort, reload: () => void) {
     }
     if (data.flush) {
       try {
+        if (formDirty || document.querySelector("[data-vf-pending=true]"))
+          throw Error("请先应用或取消表单中的修改");
         if (!(await settleCanvas())) throw Error("请先处理看板冲突");
         port.postMessage({ flushed: data.flush });
       } catch (e) {

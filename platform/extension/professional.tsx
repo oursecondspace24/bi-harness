@@ -25,6 +25,7 @@ export function Professional(
     update: (frame: Frame, s?: State) => void;
     refresh: EventTarget;
     topic: string;
+    pending: (value: boolean) => void;
   },
 ) {
   const frame = useRef<HTMLIFrameElement>(null),
@@ -37,6 +38,8 @@ export function Professional(
     let alive = true,
       version: Revision | undefined,
       selection: State = {},
+      editing = false,
+      documentDirty = false,
       saving = 0,
       chain = Promise.resolve();
     const { port1: port, port2 } = new MessageChannel();
@@ -69,6 +72,7 @@ export function Professional(
       api.notify("已保存 BIHX");
       if (other) api.open(other);
       else {
+        documentDirty = false;
         doc.change();
         reload();
       }
@@ -95,12 +99,26 @@ export function Professional(
         const { api, editor } = latest.current;
         if (action) {
           try {
+            if (action === "editing") {
+              editing = !!value;
+              latest.current.pending(editing);
+              editor!.change(documentDirty || editing ? version : undefined);
+            }
             if (action === "selection") {
               selection = value;
               publish();
             }
             if (action === "save")
               void editor!.save(value).catch((e) => fail(String(e)));
+            if (action === "browse") {
+              const url = new URL(String(value));
+              if (
+                ["http:", "https:"].includes(url.protocol) &&
+                !url.username &&
+                !url.password
+              )
+                api.browser(url.href);
+            }
             if (action === "compose") api.compose(value);
             if (action === "attach") {
               const raw = String(value.png).split(",").pop()!;
@@ -143,7 +161,8 @@ export function Professional(
                 documentId: result.documentId,
                 revision: result.revision,
               };
-              editor!.change(result.dirty ? version : undefined);
+              documentDirty = result.dirty;
+              editor!.change(documentDirty || editing ? version : undefined);
               publish();
               fail("");
             }
