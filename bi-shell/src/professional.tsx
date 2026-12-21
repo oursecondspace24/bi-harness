@@ -221,17 +221,7 @@ function Editor() {
   const [proposals, list] = useState<
     { proposal_id: string; status: string; title: string; content?: string }[]
   >([]);
-  const {
-    page,
-    filters,
-    target,
-    targetSubcard,
-    selected,
-    history,
-    focus,
-    documentId,
-    pid,
-  } = useCanvas();
+  const { page, filters, history, focus, documentId, pid } = useCanvas();
   const open = async () => {
     const { data: s } = await call("snapshot");
     registerCustomThemes(s.catalog.custom_themes || []);
@@ -269,7 +259,7 @@ function Editor() {
       focus: false,
       targetSubcard: null,
     });
-    send("compose", "");
+    send("reference", { widgetId: w.id, title: w.title, filters });
   };
   const visit = async (next: Section) => {
     if (next === panel || busy) return;
@@ -323,21 +313,25 @@ function Editor() {
         send("save");
       }
     };
+    const referenceHtml = () => {
+      const { target, targetSubcard, byId, filters } = useCanvas.getState();
+      if (target && byId[target])
+        send("reference", {
+          widgetId: target,
+          subcardId: targetSubcard?.id,
+          title: targetSubcard?.title || byId[target].title,
+          filters,
+        });
+    };
+    window.addEventListener("bih-html-reference", referenceHtml);
     window.addEventListener("keydown", keys);
     window.addEventListener("bih-board-changed", refresh);
     return () => {
+      window.removeEventListener("bih-html-reference", referenceHtml);
       window.removeEventListener("keydown", keys);
       window.removeEventListener("bih-board-changed", refresh);
     };
   }, []);
-  useEffect(() => {
-    if (documentId)
-      send("selection", {
-        widgetId: target || selected,
-        subcardId: targetSubcard?.id,
-        filters,
-      });
-  }, [documentId, filters, target, targetSubcard, selected]);
   useEffect(() => {
     setFormDirty(dirty);
     return () => setFormDirty(false);
@@ -389,6 +383,14 @@ function Editor() {
               原始看板
             </button>
           )}
+          <button
+            disabled={!page || busy}
+            onClick={() =>
+              send("reference", { title: page?.title || "看板", filters })
+            }
+          >
+            引用看板
+          </button>
           <button onClick={() => send("display")}>独立展示</button>
           <button
             className="primary"

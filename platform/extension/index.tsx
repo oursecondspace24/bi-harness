@@ -1,12 +1,6 @@
 import { StudioHistory } from "./history";
-import { Professional } from "./professional";
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { insertReference, Professional } from "./professional";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Button,
   Input,
@@ -53,21 +47,8 @@ type Board = {
     data: Rows;
   }[];
 };
-const active = new Map<string, State>();
-const listeners = new Set<() => void>();
 const key = (api: Frame) =>
   JSON.stringify([api.workspace?.hostId, api.workspace?.id, api.path]);
-function update(api: Frame, value?: State) {
-  if (value) active.set(key(api), value);
-  else active.delete(key(api));
-  listeners.forEach((fn) => fn());
-}
-function subscribe(fn: () => void) {
-  listeners.add(fn);
-  return () => {
-    listeners.delete(fn);
-  };
-}
 const refresh = new EventTarget();
 const project = (f: Frame) =>
   !!f.workspace && !f.workspace.remote && !f.readOnly;
@@ -454,7 +435,6 @@ function Dashboard(props: Props) {
         <Professional
           {...props}
           pending={mark}
-          update={update}
           topic={key(props.api)}
           refresh={refresh}
         />
@@ -487,7 +467,6 @@ function Quick({ api, editor, advanced }: Props & { advanced: () => void }) {
   const doc = editor!;
   const [board, set] = useState<Board>(),
     [error, fail] = useState(""),
-    [selected, select] = useState(""),
     [filters, filter] = useState<State>({}),
     [as, saveAs] = useState("");
   const generation = useRef(0);
@@ -544,13 +523,6 @@ function Quick({ api, editor, advanced }: Props & { advanced: () => void }) {
       }),
     [board, load, doc.draft],
   );
-  useEffect(() => {
-    if (board && selected && board.widgets.some((w) => w.id === selected)) {
-      const { documentId, revision, path } = board;
-      update(api, { documentId, revision, path, widgetId: selected, filters });
-    }
-    return () => update(api);
-  }, [selected, board, filters]);
   return (
     <div className="bi bi-page">
       <div className="bi-row">
@@ -570,7 +542,7 @@ function Quick({ api, editor, advanced }: Props & { advanced: () => void }) {
         <>
           <p>
             {board.dirty ? "草稿尚未保存 · " : ""}
-            点选图表，将当前版本与筛选条件带入对话。
+            点击图表标题，在光标处引用当前版本和筛选条件。
           </p>
           {board.filters.map((f, i) => {
             const id = String(f.id ?? f.key ?? i);
@@ -580,7 +552,6 @@ function Quick({ api, editor, advanced }: Props & { advanced: () => void }) {
                 placeholder={String(f.label ?? id)}
                 value={String(filters[id] ?? "")}
                 onChange={(e) => {
-                  select("");
                   filter({ ...filters, [id]: e.target.value });
                 }}
               />
@@ -593,12 +564,31 @@ function Quick({ api, editor, advanced }: Props & { advanced: () => void }) {
                 ...rows.map((r) => Math.abs(Number(r[w.value]) || 0)),
               );
             return (
-              <section key={w.id} className={selected === w.id ? "picked" : ""}>
+              <section key={w.id}>
                 <Button
-                  aria-pressed={selected === w.id}
-                  onClick={() => select(selected === w.id ? "" : w.id)}
+                  title="引用到对话"
+                  onClick={() => {
+                    try {
+                      insertReference(
+                        api,
+                        doc.path,
+                        w.title ||
+                          (w.type === "data_table"
+                            ? "未命名表格"
+                            : "未命名图表"),
+                        {
+                          documentId: board.documentId,
+                          revision: board.revision,
+                          widgetId: w.id,
+                          filters,
+                        },
+                      );
+                    } catch (e) {
+                      api.notify(String(e), true);
+                    }
+                  }}
                 >
-                  {w.title || w.id}
+                  {w.title || "未命名组件"}
                 </Button>
                 {w.type === "horizontal_bar" ? (
                   rows.map((r, i) => (
@@ -642,15 +632,6 @@ function Quick({ api, editor, advanced }: Props & { advanced: () => void }) {
     </div>
   );
 }
-function Reference({ api }: Props) {
-  const item = useSyncExternalStore(subscribe, () => active.get(key(api)));
-  return item ? (
-    <small className="bi bi-ref">
-      <ChartNoAxesCombined size={14} />
-      {api.path} · {String(item.subcardId || item.widgetId || "看板")}
-    </small>
-  ) : null;
-}
 function Resource({ api, event }: Props) {
   const p = (
     event as { payload: { toolName: string; ok: boolean; filePath?: string } }
@@ -673,8 +654,8 @@ export default {
   manifest: {
     id: "bi",
     name: "BI Harness",
-    version: "1.4.0",
-    engines: { rover: "^1.4.0" },
+    version: "1.5.0",
+    engines: { rover: "^1.5.0" },
     prompts: Object.entries({
       breakdown: "维度拆解",
       dashboard: "设计看板",
@@ -723,12 +704,6 @@ export default {
       component: Resource,
       when: project,
     });
-    ctx.views.register({
-      id: "bi.reference",
-      location: "composer",
-      component: Reference,
-      when: project,
-    });
     ctx.documents.registerEditor({
       id: "bi.dashboard",
       extensions: [".bihx"],
@@ -744,7 +719,9 @@ export default {
       component: Data,
       when: project,
     });
-    ctx.context.register("bi.selection", (f) => active.get(key(f)));
-    ctx.cleanup(() => active.clear());
+    ctx.context.register("bi.selection", (_, refs) => {
+      if (refs.length > 1) return { references: refs };
+      return refs[0];
+    });
   },
 } satisfies Extension;

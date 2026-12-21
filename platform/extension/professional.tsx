@@ -1,7 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import type { Props, State, Frame } from "@prism-rover/extension-api";
+import type { Props, State, Workbench } from "@prism-rover/extension-api";
 type Revision = { documentId: string; revision: string };
 type Reply = Revision & { data: unknown; dirty: boolean };
+export function insertReference(
+  api: Workbench,
+  path: string,
+  title: string,
+  snapshot: State,
+) {
+  if (!api.reference) throw Error("需要 PrismRover Platform 1.5 或更高版本");
+  const file = path.split(/[\\/]/).pop() || "看板";
+  const label = title?.trim() || (snapshot.widgetId ? "未命名图表" : "看板");
+  api.reference("bi.selection", label + " · " + file, { ...snapshot, path });
+}
 export function displayRequest(r: State) {
   if (
     r.method === "GET" &&
@@ -22,7 +33,6 @@ export function displayRequest(r: State) {
 }
 export function Professional(
   props: Props & {
-    update: (frame: Frame, s?: State) => void;
     refresh: EventTarget;
     topic: string;
     pending: (value: boolean) => void;
@@ -37,17 +47,12 @@ export function Professional(
     const iframe = frame.current!;
     let alive = true,
       version: Revision | undefined,
-      selection: State = {},
       editing = false,
       documentDirty = false,
       saving = 0,
       chain = Promise.resolve();
     const { port1: port, port2 } = new MessageChannel();
-    const { topic, update, refresh } = props;
-    const publish = () => {
-      if (alive && version)
-        update(props.api, { ...version, path: doc.path, ...selection });
-    };
+    const { topic, refresh } = props;
     const reload = () => port.postMessage({ reload: true });
     const displays = new Set<() => void>();
     const off = doc.onChange(reload);
@@ -104,9 +109,15 @@ export function Professional(
               latest.current.pending(editing);
               editor!.change(documentDirty || editing ? version : undefined);
             }
-            if (action === "selection") {
-              selection = value;
-              publish();
+            if (action === "reference") {
+              if (!version) throw Error("看板尚未就绪");
+              const { widgetId, subcardId, filters, title } = value;
+              insertReference(api, doc.path, title, {
+                ...version,
+                widgetId,
+                subcardId,
+                filters,
+              });
             }
             if (action === "save")
               void editor!.save(value).catch((e) => fail(String(e)));
@@ -127,7 +138,7 @@ export function Professional(
                 "chart.png",
                 { type: "image/png" },
               );
-              api.compose("图表 " + value.widgetId + " ", image);
+              api.compose("", image);
             }
             if (action === "display")
               void api
@@ -163,7 +174,6 @@ export function Professional(
               };
               documentDirty = result.dirty;
               editor!.change(documentDirty || editing ? version : undefined);
-              publish();
               fail("");
             }
             port.postMessage({ id, result });
@@ -181,7 +191,6 @@ export function Professional(
       refresh.removeEventListener(topic, reload);
       port.close();
       iframe.onload = null;
-      update(props.api);
       for (const f of flushes.values()) f("看板已关闭");
       for (const close of displays) close();
     };

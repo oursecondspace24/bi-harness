@@ -22,7 +22,6 @@
   padding-top: 18px;
 }
 .bi .bi-row,
-.bi.bi-ref,
 .bi button {
   display: flex;
   align-items: center;
@@ -77,10 +76,6 @@
   background: var(--bg-surface);
   grid-template-columns: minmax(0, 1fr);
 }
-.bi section.picked {
-  border-color: var(--accent-sky);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-sky) 12%, transparent);
-}
 .bi h2,
 .bi h3 {
   font-weight: 600;
@@ -91,11 +86,13 @@
   font-size: 16px;
 }
 .bi p,
-.bi summary,
-.bi-ref {
+.bi summary {
   color: var(--text-secondary);
   line-height: 1.65;
   margin: 8px 0;
+}
+[data-rover-ref="extension"]::before {
+  --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 20v-5m6 5v-9m6 9v-6m6 6V8M3 10l6-6 6 4 6-6'/%3E%3C/svg%3E");
 }
 .bi summary {
   cursor: pointer;

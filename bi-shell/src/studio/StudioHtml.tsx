@@ -37,6 +37,7 @@ export function StudioHtml({
             selected: widgetId,
             focus: false,
           });
+          window.dispatchEvent(new Event('bih-html-reference'));
           if (payload.withScreenshot) {
             if (payload.png) {
               void uploadAndAttachCardPng({

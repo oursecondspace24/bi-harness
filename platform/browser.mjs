@@ -322,8 +322,21 @@ try {
   assert.equal(history.length, 0);
   await box.fill("");
   console.log("PASS slash skill inserts an editable unsent draft");
+  const inline = box.locator('[data-rover-ref="extension"]');
+  async function expectReference(title, file) {
+    await inline.getByText(title + " · " + file, { exact: true }).waitFor();
+    assert.equal(await inline.count(), 1);
+    assert.equal(await page.locator(".prompt-box .bi-ref").count(), 0);
+  }
+  async function chooseChart(title) {
+    await page.locator(".bi section").getByRole("button", { name: title, exact: true }).first().click();
+    await expectReference(title, "report.bihx");
+  }
   async function send(text) {
-    await box.fill(text);
+    if (await inline.count()) {
+      await box.press("Control+End");
+      await page.keyboard.insertText(text);
+    } else await box.fill(text);
     await box.press("Enter");
   }
   async function approve(tool) {
@@ -424,20 +437,17 @@ try {
       ["bi.create"],
     );
     await click("打开看板 · report.bihx");
-    await page
-      .locator(".bi section")
-      .getByRole("button", { name: "分区销售额" })
-      .first()
-      .click();
-    await page.locator(".bi-ref").waitFor();
+    await chooseChart("分区销售额");
     await turn("仅使用一次 bi__patch 工具把已选中图表标题改为 分区收入。", [
       "bi.patch",
     ]);
-    await page.getByText("分区收入", { exact: true }).last().waitFor();
+    await inline.waitFor({ state: "detached" });
+    await page.locator(".bi section").getByRole("button", { name: "分区收入" }).first().waitFor();
     await click("保存");
     await page.getByText("已保存 BIHX").first().waitFor();
     const saved = await call("open", { path: "report.bihx" });
     assert(!saved.dirty && saved.widgets[0].title === "分区收入");
+    await chooseChart("分区收入");
     await turn(
       '在刚才选中的看板内只调用一次 bi__view。参数为 {"name":"live_total","sql":"SELECT sum(amount) AS revenue FROM orders"}。不要调用其他工具。',
       ["bi.view"],
@@ -484,29 +494,46 @@ try {
     }
     assert(history[2].messages.at(-1).content.includes("16"));
     await click("打开看板 · report.bihx");
-    await page
-      .locator(".bi section")
-      .getByRole("button", { name: "分区销售额" })
-      .first()
-      .click();
-    await page.locator(".bi-ref").waitFor();
+    await box.fill("请将标题改为分区收入");
+    // Wait out ProseMirror's initial focus selection repair in Chromium.
+    await delay(350);
+    await box.press("Home");
+    await box.press("ArrowRight");
+    await box.press("ArrowRight");
+    await chooseChart("分区销售额");
+    assert.match(await box.innerText(), /^请将分区销售额 · report.bihx\s*标题改为分区收入/);
     await shot("dashboard");
-    await send("将选中图表标题改为分区收入");
+    await box.press("Enter");
     await approve("bi.patch");
     await page.getByText("已更新标题").first().waitFor();
     assert(history[4].messages.at(-1).content.includes('"widgetId":"chart"'));
-    await page.getByText("分区收入", { exact: true }).last().waitFor();
+    await inline.waitFor({ state: "detached" });
+    await page.locator(".bi section").getByRole("button", { name: "分区收入" }).first().waitFor();
     await click("保存");
     await page.getByText("已保存 BIHX").first().waitFor();
     const result = await call("open", { path: "report.bihx" });
     assert.equal(result.dirty, false);
     assert.equal(result.widgets[0].title, "分区收入");
     assert.deepEqual(errors, []);
+    const prompt = history[4].messages.at(-1).content;
+    assert.match(prompt, /请将\[.*?分区销售额.*?\]\s*标题改为分区收入/s);
+    await page.getByRole("button", { name: "重新编辑", exact: true }).last().click();
+    await expectReference("分区销售额", "report.bihx");
+    assert.match(await box.innerText(), /^请将分区销售额 · report.bihx\s*标题改为分区收入/);
+    await click("取消编辑");
+    await chooseChart("分区收入");
     await shot("saved");
+    await box.press("Control+End");
+    await box.press("Backspace");
+    await box.press("Backspace");
+    await inline.waitFor({ state: "detached" });
+    console.log("PASS inline insertion, model order, re-edit and deletion");
     // Queue under an active request, then switch the visible document before
     // the next turn is allowed to start.
     await send("检查数据结构");
     for (let i = 0; i < 50 && history.length < 7; i++) await delay(80);
+    assert(!history[6].messages.at(-1).content.includes("bi.selection"));
+    await chooseChart("分区收入");
     await send("只改已选图表标题为原始看板");
     for (let i = 0; i < 60; i++) {
       const { desk } = await rpc("thread.list");
@@ -609,6 +636,12 @@ try {
   await display.close();
   await press("编辑布局");
   await f.getByLabel("卡片层级").waitFor();
+  const title = live ? "分区收入" : "原始看板";
+  await f.locator('[data-widget-id="chart"]').first().click();
+  await f.getByTitle("引用卡片 " + title, { exact: true }).first().click();
+  await expectReference(title, live ? "report.bihx" : "rescued.bihx");
+  await box.fill("");
+  console.log("PASS readable references across rename, save and professional editor");
   await shot("advanced");
   await press("组件");
   await f.locator("label.prop input[placeholder]").first().fill("明细");

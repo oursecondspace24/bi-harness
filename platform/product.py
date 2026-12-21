@@ -224,7 +224,7 @@ def profile():
         "workspaceKinds": ["bi.data"],
         "defaultAgent": "api",
         "defaultRole": "bi.analyst",
-        "platform": "1.4.0",
+        "platform": "1.5.0",
         "viewAssets": {
             "business": {
                 "professional.html": str(
