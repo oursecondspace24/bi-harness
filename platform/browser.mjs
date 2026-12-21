@@ -323,51 +323,80 @@ try {
     }
     throw Error("Missing permission " + tool);
   }
-  if (live) {
-    async function turn(text, tools) {
-      const start = (await rpc("thread.get", { threadId: thread.id })).thread
-        .turnCount;
-      await send(text);
-      let seen = [];
-      for (let i = 0; i < 600; i++) {
-        await delay(250);
-        const state = await rpc("thread.get", { threadId: thread.id });
-        for (const perm of state.pendingPermissions) {
-          assert(
-            tools.includes(perm.toolName) && seen.length < 7,
-            perm.toolName,
-          );
-          seen.push(perm.toolName);
-          console.log("model requested", perm.toolName);
-          await rpc("permission.resolve", {
-            permissionId: perm.id,
-            decision: "allow_once",
-          });
-        }
-        if (
-          state.thread.turnCount > start &&
-          ["idle", "error"].includes(state.thread.status)
-        ) {
-          console.log(
-            "turn",
-            state.thread.status,
-            state.thread.inputTokens,
-            state.thread.outputTokens,
-            state.events
-              .slice(-2)
-              .map((e) => [e.kind, JSON.stringify(e.payload).slice(0, 180)]),
-          );
-          assert.equal(state.thread.status, "idle");
-          for (const name of tools) assert(seen.includes(name), name);
-          return;
-        }
+  // Use the actual service and completion events. A tool request by itself
+  // is not evidence that the operation succeeded or the model used its result.
+  async function turn(text, tools, target = thread.id, viaUI = true) {
+    const get = () => rpc("thread.get", { threadId: target });
+    const before = await get();
+    if (viaUI) await send(text);
+    else await rpc("thread.prompt", { threadId: target, text });
+    const seen = [];
+    const deadline = Date.now() + 180_000;
+    while (Date.now() < deadline) {
+      await delay(250);
+      const state = await get();
+      for (const perm of state.pendingPermissions) {
+        assert(
+          perm.toolName.startsWith("bi.") &&
+            tools.includes(perm.toolName) &&
+            seen.length < 7,
+          "unexpected approval: " + perm.toolName,
+        );
+        seen.push(perm.toolName);
+        console.log("model requested", perm.toolName);
+        await rpc("permission.resolve", {
+          permissionId: perm.id,
+          decision: "allow_once",
+        });
       }
-      throw Error("Model timed out");
+      if (
+        state.thread.turnCount <= before.thread.turnCount ||
+        !["idle", "error"].includes(state.thread.status)
+      )
+        continue;
+      assert.equal(state.thread.status, "idle");
+      const events = state.events.slice(before.events.length);
+      const response = events.findLast(
+        (e) => e.kind === "assistant_message",
+      )?.payload;
+      console.log(
+        "completed",
+        state.thread.provider,
+        state.thread.turnCount,
+        response?.inputTokens,
+        response?.outputTokens,
+        response?.contextTokens,
+      );
+      assert(response?.text?.trim(), "missing final answer");
+      assert(
+        response.inputTokens > 0 &&
+          response.outputTokens > 0 &&
+          response.contextTokens > 0,
+        "stream returned no usage",
+      );
+      for (const name of tools) {
+        assert(seen.includes(name), name);
+        assert(
+          events.some(
+            (e) =>
+              e.kind === "tool_result" &&
+              e.payload.toolName === name.replaceAll(".", "__") &&
+              e.payload.ok,
+          ),
+          "missing successful result for " + name,
+        );
+      }
+      return response.text;
     }
-    await turn(
+    throw Error("Model timed out");
+  }
+  if (live) {
+    const answer = await turn(
       "请实际调用 bi__schema 查表，然后调用 bi__query 执行 SELECT sum(amount) AS revenue FROM orders，回复销售总额。只调用这两个工具。",
       ["bi.schema", "bi.query"],
     );
+    assert.match(answer, /\b16(?:\.0+)?\b/);
+    console.log("PASS analyst revenue 16 with measured usage");
     await turn(
       '我确认允许嵌入完整 orders 表。只调用一次 bi__create 新建看板，参数为 {"path":"report.bihx","table":"orders","label":"region","value":"amount","title":"分区销售额"}。',
       ["bi.create"],
@@ -421,7 +450,11 @@ try {
     for (const request of history) {
       const names = request.tools.map((t) => t.function.name);
       assert.equal(names.filter((name) => name === "local_action").length, 1);
-      assert(names.every((name) => name.startsWith("bi__") || name === "local_action"));
+      assert(
+        names.every(
+          (name) => name.startsWith("bi__") || name === "local_action",
+        ),
+      );
     }
     assert(history[2].messages.at(-1).content.includes("16"));
     await click("打开看板 · report.bihx");
@@ -665,7 +698,10 @@ try {
   await f.getByText("已确认项目口径", { exact: true }).first().waitFor();
   await press("看板");
   await press("口径");
-  await f.getByText(/上次确认/).first().waitFor();
+  await f
+    .getByText(/上次确认/)
+    .first()
+    .waitFor();
   assert.equal(await field("决策备注").inputValue(), "test scope");
   const decisionState = (
     await call("studio", {
@@ -679,21 +715,40 @@ try {
   if (!live) {
     await writeFile(join(home, "outside.txt"), "synthetic-external-text");
     await send("请读取上一级目录的测试文件");
-    await page.getByText(/outside\.txt/).first().waitFor();
+    await page
+      .getByText(/outside\.txt/)
+      .first()
+      .waitFor();
     await click("拒绝");
     await click("确认拒绝");
     for (let i = 0; i < 100 && history.length < 12; i++) await delay(100);
     assert.match(history[11].messages.at(-1).content, /permission denied/);
     assert(!JSON.stringify(history).includes("synthetic-external-text"));
     console.log("PASS external read refused without exposing file contents");
+  }
 
+  {
     const archive = join(path, ".bih", "sessions", "archive");
     await mkdir(archive, { recursive: true });
     const journal = join(archive, "events.jsonl");
-    const text = [
-      { seq: 1, kind: "turn_start", turn_id: "s1", message: "Quarterly audit" },
-      { seq: 2, kind: "turn_end", turn_id: "s1", status: "ok", assistant_message: "Revenue 16" },
-    ].map((row) => JSON.stringify(row)).join("\n") + "\n";
+    const text =
+      [
+        {
+          seq: 1,
+          kind: "turn_start",
+          turn_id: "s1",
+          message: "Quarterly audit",
+        },
+        {
+          seq: 2,
+          kind: "turn_end",
+          turn_id: "s1",
+          status: "ok",
+          assistant_message: "Revenue 16. Audit reference LARCH-7842.",
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n") + "\n";
     await writeFile(journal, text);
     await click("数据与查询");
     await click("Studio 历史会话");
@@ -701,14 +756,55 @@ try {
     await click("导入并继续对话");
     await click("创建独立会话");
     await page.getByText("已导入对话", { exact: true }).first().waitFor();
-    assert.equal(history.length, 12);
+    const { threads } = await rpc("thread.list");
+    const imported = threads.find((item) => item.title === "Studio · archive");
+    assert(imported && imported.id !== thread.id);
+    assert.equal(imported.turnCount, 1);
+    assert.equal(imported.status, "idle");
+    assert.equal(imported.policy, "auto");
+    assert.equal(
+      await page.locator(".policy-trigger").getAttribute("data-policy"),
+      "auto",
+    );
+    if (live) {
+      const reply = await turn(
+        "仅根据之前的对话回答审核编号。只输出编号，不使用工具。",
+        [],
+        imported.id,
+      );
+      assert(reply.includes("LARCH-7842"));
+      await shot("real-import");
+    } else {
+      assert.equal(history.length, 12);
+      await send("继续核对");
+      for (let i = 0; i < 100 && history.length < 13; i++) await delay(100);
+      const context = JSON.stringify(history[12].messages);
+      assert(
+        context.includes("Quarterly audit") && context.includes("Revenue 16"),
+      );
+    }
     assert.equal(await readFile(journal, "utf8"), text);
-    assert.equal(await page.locator(".policy-trigger").getAttribute("data-policy"), "auto");
-    await send("继续核对");
-    for (let i = 0; i < 100 && history.length < 13; i++) await delay(100);
-    const context = JSON.stringify(history[12].messages);
-    assert(context.includes("Quarterly audit") && context.includes("Revenue 16"));
-    console.log("PASS manual Studio import, unchanged journal, explicit continuation");
+    console.log(
+      "PASS manual Studio import, unchanged journal, explicit continuation",
+    );
+  }
+  if (live) {
+    const { thread: audit } = await rpc("thread.create", {
+      title: "独立复核",
+      provider: "bi.audit",
+      worktreeId,
+      profileId: profile.id,
+      model: profile.model,
+    });
+    const result = await turn(
+      "请实际调用 bi__schema 查表，然后调用 bi__query 执行 SELECT count(*) AS entries, sum(amount) AS revenue FROM orders，回复行数和销售总额。只调用这两个工具。",
+      ["bi.schema", "bi.query"],
+      audit.id,
+      false,
+    );
+    assert.match(result, /\b3\b/);
+    assert.match(result, /\b16(?:\.0+)?\b/);
+    console.log("PASS independent BI auditor verified 3 rows and revenue 16");
   }
   if (rover) assert.equal(rover.exitCode, null);
   assert.deepEqual(errors, []);

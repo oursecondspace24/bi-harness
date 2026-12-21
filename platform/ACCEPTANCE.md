@@ -1,6 +1,6 @@
 # BI Harness 工作台 0.6.0 验收
 
-2026-12-21 在 Linux x86_64 上构建和验证。平台基线为 [PrismRover 82d7ce7](https://github.com/CRACKRAMMER/PrismRover/commit/82d7ce7e2c3526a0e71b53d48accd0f567eee260)。按 [platform.lock.json](platform.lock.json) 从 Git 重新生成 Platform 1.3.0 归档，SHA-256 与安装包使用的本地归档一致。参考[使用与复测步骤](README.md)和[上版对照记录](ACCEPTANCE-0.5.md)。
+2026-12-21 在 Linux x86_64 上构建和验证。平台基线为 [PrismRover 04e065a](https://github.com/CRACKRAMMER/PrismRover/commit/04e065a74f932e92c8ce908324af01ab2a940986)。按 [platform.lock.json](platform.lock.json) 从 Git 重新生成 Platform 1.3.0 归档，SHA-256 与安装包使用的本地归档一致。参考[使用与复测步骤](README.md)和[上版对照记录](ACCEPTANCE-0.5.md)。
 
 ## 运行边界
 
@@ -11,7 +11,7 @@
 
 ## 安装包和交互检查
 
-原生检查使用从最终 AppImage 解包的 AppRun、Tauri WebKitGTK、虚拟 KWin Wayland 和隔离的数据目录。测试模块仅在验收进程中加载，控制 WebView 内的按钮和输入框。模型请求由本机固定响应驱动，实际主机、权限、Shell、Python、SQL、文档读写和导出均使用随包程序。
+原生检查使用从最终 AppImage 解包的 AppRun、Tauri WebKitGTK、虚拟 KWin Wayland 和隔离的数据目录。测试模块仅在验收进程中加载，控制 WebView 内的按钮和输入框。首轮使用本机固定响应验证确定性场景，随后使用真实模型复测。主机、权限、工具、数据库、文档读写和导出均走随包程序。下表保留首轮和自动化回归的覆盖范围，真实模型结果单列。
 
 | 场景 | 结果 |
 | --- | --- |
@@ -25,11 +25,41 @@
 | 业务服务 | 分别检查 deb 和 AppImage 内的服务。通过 Excel、DuckDB、快照、SQL、旧日志状态与版本、技能、草稿恢复、冲突保护、重新打开和 HTML/WASM 导出测试。 |
 | 浏览器回归 | 使用 Chromium 和打包主机验证并行产品隔离、斜线指令草稿、排队上下文、审批、外部变更另存及专业编辑。另验证拒绝外部读取时未发送文件内容，以及导入后仅在手动发送时携带旧对话。 |
 
-本次未对 0.6.0 运行真实 BI 模型。PrismRover 的真实 Codex Android 测试单独记录在其仓库。未执行 Windows、macOS、实体手机或 BI 移动版测试。没有发布标签或自动更新。
+## 真实模型验收
+
+在独立的本机 Ollama 进程运行 qwen3:4b-instruct（模型 ID 0edcdef34593，服务上下文设为 16384）。测试项目只有合成订单和测试日志。官方 Codex CLI 0.179.0 的 gpt-6-luna 单独核算三行订单，返回 East 7、West 9、revenue 16、rows 3，与 DuckDB 和两个 BI 助手的核算一致。Codex 只作独立对照。BI 仍关闭编程 CLI 入口，不使用其他产品的凭据。
+
+### 最终 AppImage 主机与 Chromium
+
+用最终安装包中的主机和本轮编译的工作台前端运行 platform/browser.mjs。脚本只批准当轮预期的 BI 工具，逐项检查成功事件、非空回答和模型用量。以下数据来自最后一次运行。输入和输出为当轮多次模型请求之和，上下文为当轮最后一次请求的输入加输出。
+
+| 实际任务 | 验收结果 | 输入 | 输出 | 上下文 |
+| --- | --- | ---: | ---: | ---: |
+| 分析师查表并汇总 | bi.schema 与 bi.query 返回总额 16 | 7873 | 53 | 2695 |
+| 创建 report.bihx | bi.create 创建按地区分组的看板 | 5577 | 101 | 2875 |
+| 修改选中图表 | bi.patch 保存后重新打开，标题为分区收入 | 6086 | 72 | 3118 |
+| 创建视图 | bi.view 创建 live_total，独立 SQL 查询结果为 16 | 6691 | 153 | 3523 |
+| Studio 手动导入与续聊 | 新会话初始自动权限，无自动续跑。后续问题未包含编号，回答包含 LARCH-7842。原日志逐字节相同 | 2602 | 8 | 2610 |
+| 新建只读审计师会话 | 独立调用 bi.schema 与 bi.query，确认 3 行、合计 16 | 4377 | 79 | 1552 |
+
+同轮还通过双主机隔离、斜线技能插入未发送草稿、链式视图、撤销重做、HTML 导出、展示、可视化设置与口径持久化。排队冻结和外部修改冲突使用固定响应重现。
+
+### 最终 AppImage 原生 WebKitGTK
+
+1. 在工作台导入 orders.csv，手工分组核对 7 和 9。通过聊天发起查表和查询，点击两次单次授权，模型回答总额 16。
+2. 在自动模式核对并单次允许 Python 执行 print(1587+249)，回答 1836。普通工具事件不包含代码和原始输出，审批仍能显示命令。用户消息、审批记录和模型答复可能保留敏感内容。
+3. 拒绝读取上级目录的合成文件，模型停止且回复访问被拒绝。显式切换到完全访问并重新授权测试读取后，无额外弹窗，回答与文件中的 QA-EXTERNAL-5371 一致。测试后切回自动。
+4. 手动导入并续聊，准确回答 LARCH-7842。单次批准 bi.skill 后，模型使用 trend 技能列出时间范围、对比周期、维度、筛选和缺失值处理要求。
+
+### 发现及修复
+
+真实模型首轮能答对总额，但输入、输出和上下文全部为 0。平台现在向支持用量统计的流式服务请求并读取使用量。普通工具事件和终端镜像隐藏本机命令、路径和原始结果。空响应流、流内错误和 20 步预算用尽会明确报告失败。主机 Go 测试和以上回归均通过。
+
+覆盖范围为 Linux x86_64 及上述模型和样例。未重新验收 Windows、macOS、Android、其他模型或旧 Studio 的独立 MCP 服务端。没有发布标签或自动更新。
 
 ## SHA-256
 
 ```
-ce2326b289cb828769d9feaee1126571f87c2ba943ebfe1f421547f4bff14a7a  BI-Harness-0.6.0-linux-x86_64.deb
-bd1adf6fc298e9f0b452f16c79abb591694ee1f308fc6421e93fdb471b837002  BI-Harness-0.6.0-linux-x86_64.AppImage
+f717fabfe053c7983bd586a5a72cac37ce08f44e1ccbe33f752f2590edcadea8  BI-Harness-0.6.0-linux-x86_64.deb
+f7c48972be38b7abb629da2583259f9c1c3c1397598db0ba87e567f044059f28  BI-Harness-0.6.0-linux-x86_64.AppImage
 ```
